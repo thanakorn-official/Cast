@@ -431,6 +431,8 @@ impl Mft {
                 CODECAPI_AVEncMPVGOPSize,
                 config.fps * KEYFRAME_SECONDS,
             ),
+            // Some decoders hold back a picture for every frame that may be referred to.
+            ("one reference frame", CODECAPI_AVEncVideoMaxNumRefFrame, 1),
         ] {
             if let Err(e) = set(key, value.into()) {
                 eprintln!("{}: {what} rejected: {e}", self.name);

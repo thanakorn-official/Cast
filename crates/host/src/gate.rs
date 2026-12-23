@@ -41,6 +41,18 @@ impl FrameGate {
         }
     }
 
+    /// The device starts over: it gets the latest image at once, and what was in flight no
+    /// longer counts. The numbering goes on, so that a late acknowledgement of an old
+    /// frame cannot be mistaken for one of a new frame.
+    pub fn restart(&mut self) {
+        *self = Self {
+            interval: self.interval,
+            next_seq: self.next_seq,
+            pending: true,
+            ..Self::new(1)
+        };
+    }
+
     /// The screen produced a new image.
     pub fn offer(&mut self) {
         self.pending = true;
@@ -234,6 +246,27 @@ mod tests {
         gate.ack(0);
         gate.offer();
         assert_eq!(gate.poll(last + ms(60)), None);
+    }
+
+    #[test]
+    fn restart_forgets_frames_in_flight_but_keeps_counting() {
+        let (mut gate, last) = full_gate(Instant::now());
+        gate.restart();
+        // At once, although the slot after `last` has not come yet.
+        let now = last + ms(1);
+        assert_eq!(gate.poll(now), Some(3));
+        for seq in 4..6 {
+            gate.offer();
+            assert_eq!(gate.poll(now + ms(20) * seq), Some(seq));
+        }
+        // Late, from before the restart: these are not the frames that wait now.
+        for old in 0..3 {
+            gate.ack(old);
+        }
+        gate.offer();
+        assert_eq!(gate.poll(now + ms(1000)), None);
+        gate.ack(3);
+        assert_eq!(gate.poll(now + ms(1000)), Some(6));
     }
 
     #[test]

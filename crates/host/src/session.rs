@@ -1,0 +1,715 @@
+//! Shows the screen on one device: opens the app there, sends it frames, and measures.
+
+use std::collections::VecDeque;
+use std::fmt;
+use std::hint::black_box;
+use std::io::{self, BufReader, ErrorKind, Read, Write};
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::os::windows::io::AsRawSocket;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, anyhow, ensure};
+use castnoah_proto::{Message, VERSION, read_message, write_message};
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
+use windows::Win32::System::IO::CancelIoEx;
+
+use crate::adb::{Adb, AdbError, DeviceState};
+use crate::alarm::Alarm;
+use crate::encoder::EncodedFrame;
+use crate::gate::FrameGate;
+use crate::layout::encode_size;
+use crate::screen::PrimaryDisplay;
+use crate::stats::{DeviceClock, Sample, Stats, StatsSnapshot};
+
+pub const FPS: u32 = 60;
+/// The first launch after an install took 6.9 s on one phone.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a program that connects may take to say who it is.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
+/// Header, version, token, width and height.
+const HELLO_LEN: usize = 5 + 2 + 16 + 4 + 4;
+const TICK: Duration = Duration::from_secs(1);
+/// A device that says nothing for this long, or takes nothing, is lost.
+const SILENCE: Duration = Duration::from_secs(3);
+
+/// Far more frames than a device can hold. Only one that never shows any gets here.
+const MAX_SENT: usize = 256;
+
+const GO_AGAIN: &str = "แล้วกด \"เริ่ม\" อีกครั้ง";
+/// For errors that the user can do nothing else about.
+const UNEXPECTED: &str = "CastNoah ทำงานผิดพลาด ปิดแล้วเปิดโปรแกรมใหม่ แล้วกด \"เริ่ม\" อีกครั้ง";
+
+/// Where the frames come from. Errors are shown to the user, so they are in Thai.
+pub trait FrameSource: Send {
+    /// Sets the size of the encoded picture. The next frame is a keyframe.
+    fn configure(&mut self, out: (u32, u32)) -> anyhow::Result<()>;
+    /// `wake` is to be called, from any thread, whenever there is a new image. Called once,
+    /// before anything else.
+    fn on_new_frame(&mut self, wake: Box<dyn Fn() + Send + Sync>);
+    /// When the newest image was captured, unless that one has been encoded already.
+    fn new_frame(&mut self) -> Option<Instant>;
+    /// Encodes the newest image, new or not. Returns at least one frame.
+    fn encode(&mut self) -> anyhow::Result<Vec<EncodedFrame>>;
+    /// Fails if no new images can come any more. Called about once a second.
+    fn check(&mut self) -> anyhow::Result<()>;
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum SessionState {
+    #[default]
+    Connecting,
+    Streaming,
+    /// The app is in the background.
+    Paused,
+    /// With a text for the user, in Thai, unless it was asked to stop.
+    Ended(Option<String>),
+}
+
+/// How the connection to the device can end from its side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lost {
+    /// By the app, or because the device is gone.
+    Closed,
+    Silent,
+    /// Something else than our app answers, or another version of it.
+    Garbled,
+}
+
+impl fmt::Display for Lost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Lost::Closed => write!(f, "แอปบนอุปกรณ์ถูกปิดแล้ว กด \"เริ่ม\" เพื่อแสดงภาพอีกครั้ง"),
+            Lost::Silent => write!(f, "อุปกรณ์ไม่ตอบเกิน 3 วินาที ตรวจสาย USB {GO_AGAIN}"),
+            Lost::Garbled => write!(
+                f,
+                "แอปบนอุปกรณ์ส่งข้อมูลที่อ่านไม่ได้ ถอนการติดตั้ง CastNoah บนอุปกรณ์ {GO_AGAIN}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Lost {}
+
+impl From<io::Error> for Lost {
+    fn from(e: io::Error) -> Lost {
+        match e.kind() {
+            ErrorKind::InvalidData => Lost::Garbled,
+            ErrorKind::TimedOut | ErrorKind::WouldBlock => Lost::Silent,
+            _ => Lost::Closed,
+        }
+    }
+}
+
+/// What a running session shows to other threads.
+#[derive(Default)]
+pub struct Shared {
+    state: Mutex<SessionState>,
+    stats: Mutex<Stats>,
+    /// The connection, while frames are sent over it.
+    stream: Mutex<Option<TcpStream>>,
+}
+
+impl Shared {
+    pub fn state(&self) -> SessionState {
+        lock(&self.state).clone()
+    }
+
+    fn set_state(&self, state: SessionState) {
+        *lock(&self.state) = state;
+    }
+
+    /// Covers the last few seconds.
+    pub fn stats(&self) -> StatsSnapshot {
+        lock(&self.stats).snapshot(Instant::now())
+    }
+
+    /// Keeps every sample from now on, for `history`.
+    pub fn keep_history(&self) {
+        lock(&self.stats).keep_history();
+    }
+
+    pub fn history(&self) -> Vec<Sample> {
+        lock(&self.stats).history().to_vec()
+    }
+
+    /// Makes `run_stream` look at its `stop` at once, even if it is stuck in a write.
+    pub fn interrupt(&self) {
+        if let Some(stream) = &*lock(&self.stream) {
+            // Both fail only if there is nothing left to end. Shutting down makes every later
+            // read and write fail, but on Windows it does not end one that is waiting.
+            _ = stream.shutdown(Shutdown::Both);
+            _ = unsafe { CancelIoEx(HANDLE(stream.as_raw_socket() as _), None) };
+        }
+    }
+}
+
+/// Nothing here is left half changed by a panic.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// ---- Connecting ----
+
+/// Waits for the app that knows `token`, and returns its connection and its window's size.
+/// Nobody else gets a single byte, and nobody can keep the app waiting.
+pub fn accept_device(
+    listener: &TcpListener,
+    token: &[u8; 16],
+    timeout: Duration,
+) -> anyhow::Result<(TcpStream, (u32, u32))> {
+    let never = AtomicBool::new(false);
+    accept_unless(&never, listener, token, timeout)?.context("not stopped")
+}
+
+/// `accept_device`, but returns `None` soon after `stop` is set.
+fn accept_unless(
+    stop: &AtomicBool,
+    listener: &TcpListener,
+    token: &[u8; 16],
+    timeout: Duration,
+) -> anyhow::Result<Option<(TcpStream, (u32, u32))>> {
+    const POLL: Duration = Duration::from_millis(10);
+    listener.set_nonblocking(true).context(UNEXPECTED)?;
+    let deadline = Instant::now() + timeout;
+    let mut callers: Vec<Caller> = Vec::new();
+    while !stop.load(SeqCst) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                callers.extend(Caller::new(stream));
+                // There may be more of them.
+                continue;
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+            // Somebody hung up before it was their turn.
+            Err(e) if e.kind() == ErrorKind::ConnectionReset => {}
+            Err(e) => return Err(e).context(UNEXPECTED),
+        }
+        let mut waiting = Vec::new();
+        for mut caller in callers {
+            match caller.listen(token) {
+                Greeting::Right(size) => {
+                    caller.stream.set_nonblocking(false).context(UNEXPECTED)?;
+                    return Ok(Some((caller.stream, size)));
+                }
+                Greeting::Unfinished => waiting.push(caller),
+                Greeting::Wrong => {}
+            }
+        }
+        callers = waiting;
+        ensure!(
+            Instant::now() < deadline,
+            "แอปบนอุปกรณ์ไม่ได้ต่อกลับมาภายใน {} วินาที ปลดล็อกหน้าจออุปกรณ์ {GO_AGAIN}",
+            timeout.as_secs()
+        );
+        thread::sleep(POLL);
+    }
+    Ok(None)
+}
+
+/// Somebody who connected and has not yet said who it is.
+struct Caller {
+    stream: TcpStream,
+    since: Instant,
+    /// Never more than the greeting, because what follows is for the session.
+    greeting: [u8; HELLO_LEN],
+    received: usize,
+}
+
+enum Greeting {
+    Unfinished,
+    Wrong,
+    /// The window's width and height.
+    Right((u32, u32)),
+}
+
+impl Caller {
+    fn new(stream: TcpStream) -> io::Result<Caller> {
+        stream.set_nonblocking(true)?;
+        Ok(Caller {
+            stream,
+            since: Instant::now(),
+            greeting: [0; HELLO_LEN],
+            received: 0,
+        })
+    }
+
+    /// Takes what has arrived, without waiting for more.
+    fn listen(&mut self, token: &[u8; 16]) -> Greeting {
+        while self.received < HELLO_LEN {
+            match self.stream.read(&mut self.greeting[self.received..]) {
+                Ok(0) => return Greeting::Wrong,
+                Ok(n) => self.received += n,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    return if self.since.elapsed() < HELLO_TIMEOUT {
+                        Greeting::Unfinished
+                    } else {
+                        Greeting::Wrong
+                    };
+                }
+                Err(_) => return Greeting::Wrong,
+            }
+        }
+        match read_message(&mut &self.greeting[..]) {
+            Ok(Message::Hello {
+                version: VERSION,
+                token: theirs,
+                width,
+                height,
+            }) if same(&theirs, token) => Greeting::Right((width, height)),
+            _ => Greeting::Wrong,
+        }
+    }
+}
+
+/// Takes equally long wherever the difference is, so that it cannot be found by guessing.
+fn same(a: &[u8; 16], b: &[u8; 16]) -> bool {
+    let difference = a.iter().zip(b).fold(0, |all, (a, b)| all | (a ^ b));
+    black_box(difference) == 0
+}
+
+fn random_token() -> anyhow::Result<[u8; 16]> {
+    let mut token = [0; 16];
+    unsafe { BCryptGenRandom(None, &mut token, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }
+        .ok()
+        .context("Windows สุ่มรหัสให้ไม่ได้ รีสตาร์ตคอมแล้วลองอีกครั้ง")?;
+    Ok(token)
+}
+
+// ---- Streaming ----
+
+/// Sends frames from `source` to a device whose window has `size`, until something fails or
+/// `stop` is set. After setting `stop`, call `Shared::interrupt` so that it is seen at once.
+pub fn run_stream(
+    stream: TcpStream,
+    size: (u32, u32),
+    mut source: Box<dyn FrameSource>,
+    stop: Arc<AtomicBool>,
+    shared: Arc<Shared>,
+) -> anyhow::Result<()> {
+    let handle = (|| {
+        stream.set_nodelay(true)?;
+        stream.set_write_timeout(Some(SILENCE))?;
+        stream.try_clone()
+    })()
+    .context(UNEXPECTED)?;
+    let alarm = Arc::new(Alarm::new().context(UNEXPECTED)?);
+    source.on_new_frame(Box::new({
+        let alarm = alarm.clone();
+        move || alarm.ring()
+    }));
+    *lock(&shared.stream) = Some(handle);
+    let (sender, incoming) = mpsc::channel();
+    let result = thread::scope(|scope| {
+        // Ends the other thread, also after a panic in this one.
+        let _hang_up = HangUp(&shared);
+        scope.spawn(|| receive(&stream, sender, &alarm));
+        let now = Instant::now();
+        Streamer {
+            stream: &stream,
+            source,
+            shared: &shared,
+            alarm: &alarm,
+            gate: FrameGate::new(FPS),
+            start: now,
+            clock: DeviceClock::default(),
+            last_heard: now,
+            new_size: Some(size),
+            paused: false,
+            started: now,
+            sent: VecDeque::new(),
+            buffer: Vec::new(),
+        }
+        .run(&incoming, &stop)
+    });
+    if stop.load(SeqCst) {
+        // `interrupt` looks like a lost connection.
+        return Ok(());
+    }
+    result
+}
+
+struct HangUp<'a>(&'a Shared);
+
+impl Drop for HangUp<'_> {
+    fn drop(&mut self) {
+        self.0.interrupt();
+        *lock(&self.0.stream) = None;
+    }
+}
+
+/// A message and when it arrived, or why no more will come.
+type Received = (Instant, Result<Message, Lost>);
+
+/// Reads until the connection ends. There is no time limit on a read: one that ran out in
+/// the middle of a message would lose the place in the stream.
+fn receive(stream: &TcpStream, sender: Sender<Received>, alarm: &Alarm) {
+    let mut reader = BufReader::new(stream);
+    loop {
+        let message = read_message(&mut reader).map_err(Lost::from);
+        let last = message.is_err();
+        if sender.send((Instant::now(), message)).is_err() {
+            break;
+        }
+        alarm.ring();
+        if last {
+            break;
+        }
+    }
+}
+
+/// The sending side of a running stream. It alone writes to the connection.
+struct Streamer<'a> {
+    stream: &'a TcpStream,
+    source: Box<dyn FrameSource>,
+    shared: &'a Shared,
+    alarm: &'a Alarm,
+    gate: FrameGate,
+    /// What the microseconds in `Ping` count from.
+    start: Instant,
+    clock: DeviceClock,
+    last_heard: Instant,
+    /// The device waits for a `Start` of this size.
+    new_size: Option<(u32, u32)>,
+    paused: bool,
+    /// When the last `Start` was sent.
+    started: Instant,
+    /// Frames since then that may still be shown, oldest first, and when their images were
+    /// captured. `None` for repeats, and for an image that is older than the `Start`: how
+    /// long that one took says nothing about the connection.
+    sent: VecDeque<(u32, Option<Instant>)>,
+    buffer: Vec<u8>,
+}
+
+impl Streamer<'_> {
+    fn run(mut self, incoming: &Receiver<Received>, stop: &AtomicBool) -> anyhow::Result<()> {
+        let mut next_tick = Instant::now();
+        loop {
+            // All of them, so that of several new sizes only the last one is used.
+            while let Ok((at, message)) = incoming.try_recv() {
+                self.last_heard = at;
+                self.handle(at, message?)?;
+            }
+            if stop.load(SeqCst) {
+                return Ok(());
+            }
+            let now = Instant::now();
+            // Android may freeze an app in the background, so then silence means nothing.
+            if !self.paused && now >= self.last_heard + SILENCE {
+                return Err(Lost::Silent.into());
+            }
+            if now >= next_tick || self.new_size.is_some() {
+                next_tick = now + TICK;
+                self.source.check()?;
+                if !self.paused {
+                    // Before `Start`, which keeps the device busy for a while.
+                    let host_us = self.micros(now) as u64;
+                    self.send(&Message::Ping { host_us })?;
+                }
+            }
+            if let Some(size) = self.new_size.take() {
+                self.restart(size)?;
+            }
+            let mut wake = next_tick;
+            if !self.paused {
+                self.send_frame()?;
+                wake = wake.min(self.last_heard + SILENCE);
+                wake = self.gate.next_deadline().map_or(wake, |due| wake.min(due));
+            }
+            self.alarm.wait_until(wake).context(UNEXPECTED)?;
+        }
+    }
+
+    fn handle(&mut self, at: Instant, message: Message) -> Result<(), Lost> {
+        match message {
+            Message::Ack { seq } => self.gate.ack(seq),
+            Message::Rendered { seq, device_us } => self.rendered(at, seq, device_us),
+            Message::Pong { host_us, device_us } => {
+                let received = self.micros(at);
+                self.clock
+                    .answered(host_us as i64, device_us as i64, received);
+            }
+            Message::Resize { width, height } => {
+                self.new_size = Some((width, height));
+                self.paused = false;
+            }
+            Message::Pause => {
+                self.new_size = None;
+                self.paused = true;
+                // The device's clock stops while it sleeps.
+                self.clock = DeviceClock::default();
+                self.shared.set_state(SessionState::Paused);
+            }
+            _ => return Err(Lost::Garbled),
+        }
+        Ok(())
+    }
+
+    fn rendered(&mut self, at: Instant, seq: u32, device_us: u64) {
+        // Not there: from before the last `Start`.
+        let Some(index) = self.sent.iter().position(|(s, _)| *s == seq) else {
+            return;
+        };
+        // Pictures are shown in order, so the ones before it were skipped.
+        let captured = self.sent.drain(..=index).next_back().and_then(|(_, c)| c);
+        let shown = self.clock.to_host(device_us as i64);
+        let latency = captured.zip(shown).map(|(captured, shown)| {
+            let micros = shown - self.micros(captured);
+            Duration::from_micros(micros.max(0) as u64)
+        });
+        lock(&self.shared.stats).rendered(Sample { at, latency });
+    }
+
+    /// The device has a new decoder, or needs one.
+    fn restart(&mut self, size: (u32, u32)) -> anyhow::Result<()> {
+        let (width, height) = encode_size(size);
+        self.source.configure((width, height))?;
+        self.gate.restart();
+        self.sent.clear();
+        self.send(&Message::Start {
+            width,
+            height,
+            fps: FPS,
+        })?;
+        self.started = Instant::now();
+        self.shared.set_state(SessionState::Streaming);
+        Ok(())
+    }
+
+    /// Encodes and sends the newest image, if it is time to.
+    fn send_frame(&mut self) -> anyhow::Result<()> {
+        let captured = self.source.new_frame();
+        if captured.is_some() {
+            self.gate.offer();
+        }
+        let Some(seq) = self.gate.poll(Instant::now()) else {
+            return Ok(());
+        };
+        if self.sent.len() == MAX_SENT {
+            self.sent.pop_front();
+        }
+        let captured = captured.filter(|at| *at >= self.started);
+        self.sent.push_back((seq, captured));
+        for EncodedFrame { keyframe, data } in self.source.encode()? {
+            self.send(&Message::Frame {
+                seq,
+                keyframe,
+                data,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// In a single write, so that it is not split into small packets.
+    fn send(&mut self, message: &Message) -> anyhow::Result<()> {
+        self.buffer.clear();
+        write_message(&mut self.buffer, message)
+            .context("ภาพใหญ่เกินไป ลดความละเอียดหน้าจอของอุปกรณ์")?;
+        self.stream.write_all(&self.buffer).map_err(Lost::from)?;
+        Ok(())
+    }
+
+    fn micros(&self, at: Instant) -> i64 {
+        match at.checked_duration_since(self.start) {
+            Some(after) => after.as_micros() as i64,
+            None => -((self.start - at).as_micros() as i64),
+        }
+    }
+}
+
+// ---- Session ----
+
+/// The folder with `castnoah.apk` and `castnoah.version`: that of this program, or `dist`
+/// when it runs from the source code.
+pub fn apk_dir() -> PathBuf {
+    let exe = std::env::current_exe().unwrap_or_default();
+    match exe.parent() {
+        Some(dir) if dir.join("castnoah.version").is_file() => dir.into(),
+        _ => "dist".into(),
+    }
+}
+
+/// Shows the primary display on one device, in a thread of its own.
+pub struct Session {
+    stop: Arc<AtomicBool>,
+    shared: Arc<Shared>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Session {
+    /// `apk_dir` holds the app to install. Returns at once.
+    pub fn start(adb: Adb, serial: String, apk_dir: PathBuf) -> Session {
+        Session::start_with(adb, serial, apk_dir, || {
+            Ok(Box::new(PrimaryDisplay::new()?))
+        })
+    }
+
+    /// Like `start`, but shows what `open_source` returns. That is called, on the session's
+    /// thread, once the device has connected.
+    pub fn start_with(
+        adb: Adb,
+        serial: String,
+        apk_dir: PathBuf,
+        open_source: impl FnOnce() -> anyhow::Result<Box<dyn FrameSource>> + Send + 'static,
+    ) -> Session {
+        let stop = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(Shared::default());
+        let thread = thread::spawn({
+            let (stop, shared) = (stop.clone(), shared.clone());
+            move || {
+                let serve = || serve(&adb, &serial, &apk_dir, open_source, &stop, &shared);
+                // Cleaning up is part of `serve`, whatever way it ends.
+                let result = catch_unwind(AssertUnwindSafe(serve));
+                let note = match result {
+                    Ok(Ok(())) => None,
+                    Ok(Err(e)) => {
+                        if e.chain().len() > 1 {
+                            // What the text for the user leaves out.
+                            eprintln!("{serial}: {e:#}");
+                        }
+                        Some(explain(&e, &adb, &serial))
+                    }
+                    Err(_) => Some(UNEXPECTED.into()),
+                };
+                // Last, because the device can be used again from here on.
+                shared.set_state(SessionState::Ended(note.filter(|_| !stop.load(SeqCst))));
+            }
+        });
+        Session {
+            stop,
+            shared,
+            thread: Some(thread),
+        }
+    }
+
+    pub fn state(&self) -> SessionState {
+        self.shared.state()
+    }
+
+    /// Covers the last few seconds.
+    pub fn stats(&self) -> StatsSnapshot {
+        self.shared.stats()
+    }
+
+    /// Keeps every sample from now on, for `history`.
+    pub fn keep_history(&self) {
+        self.shared.keep_history();
+    }
+
+    pub fn history(&self) -> Vec<Sample> {
+        self.shared.history()
+    }
+
+    /// Returns when the thread has ended and the device is cleaned up. Only a call of `adb`
+    /// that is already running can delay that.
+    pub fn stop(&mut self) {
+        self.stop.store(true, SeqCst);
+        self.shared.interrupt();
+        if let Some(thread) = self.thread.take() {
+            // It catches its own panics.
+            _ = thread.join();
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// The whole session, from installing the app to cleaning up. Errors are in Thai.
+fn serve(
+    adb: &Adb,
+    serial: &str,
+    apk_dir: &Path,
+    open_source: impl FnOnce() -> anyhow::Result<Box<dyn FrameSource>>,
+    stop: &Arc<AtomicBool>,
+    shared: &Arc<Shared>,
+) -> anyhow::Result<()> {
+    install(adb, serial, apk_dir)?;
+    if stop.load(SeqCst) {
+        return Ok(());
+    }
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .and_then(|listener| Ok((listener.local_addr()?.port(), listener)));
+    let (port, listener) = listener.context("เปิดพอร์ตบนคอมไม่ได้ รีสตาร์ตคอมแล้วลองอีกครั้ง")?;
+    // Before the entry is made: a call that seems to fail may still have made it. The port
+    // stays taken until the entry is gone, so it never leads to another program.
+    let _cleanup = Cleanup { adb, serial, port };
+    adb.reverse(serial, port).map_err(adb_failed)?;
+    if stop.load(SeqCst) {
+        return Ok(());
+    }
+    let token = random_token()?;
+    adb.launch(serial, port, &token).map_err(adb_failed)?;
+    let Some((stream, size)) = accept_unless(stop, &listener, &token, CONNECT_TIMEOUT)? else {
+        return Ok(());
+    };
+    run_stream(stream, size, open_source()?, stop.clone(), shared.clone())
+}
+
+/// Installs the app unless the device has this version of it.
+fn install(adb: &Adb, serial: &str, apk_dir: &Path) -> anyhow::Result<()> {
+    let version = std::fs::read_to_string(apk_dir.join("castnoah.version")).with_context(|| {
+        format!(
+            "ไม่พบ castnoah.version และ castnoah.apk ใน {} วางไฟล์ทั้งสองไว้ข้างโปรแกรม {GO_AGAIN}",
+            apk_dir.display()
+        )
+    })?;
+    let installed = adb.installed_version(serial).map_err(adb_failed)?;
+    if installed.as_deref() != Some(version.trim()) {
+        adb.install(serial, &apk_dir.join("castnoah.apk"))
+            .map_err(adb_failed)?;
+    }
+    Ok(())
+}
+
+/// Adds what to do about it, where `adb` itself does not say.
+fn adb_failed(e: AdbError) -> anyhow::Error {
+    match e {
+        AdbError::Failed(what) => {
+            anyhow!("{what}\nตรวจสาย USB และดูว่าหน้าจออุปกรณ์มีคำถามให้อนุญาตหรือไม่ {GO_AGAIN}")
+        }
+        e => e.into(),
+    }
+}
+
+/// The text for the user.
+fn explain(e: &anyhow::Error, adb: &Adb, serial: &str) -> String {
+    let attached = || {
+        let is_it = |d: &crate::adb::Device| d.serial == serial && d.state == DeviceState::Ready;
+        adb.devices().is_ok_and(|all| all.iter().any(is_it))
+    };
+    if e.downcast_ref() == Some(&Lost::Closed) && !attached() {
+        return format!("อุปกรณ์หลุดจากการเชื่อมต่อ ตรวจสาย USB {GO_AGAIN}");
+    }
+    e.to_string()
+}
+
+/// Takes back what a session did to the device.
+struct Cleanup<'a> {
+    adb: &'a Adb,
+    serial: &'a str,
+    port: u16,
+}
+
+impl Drop for Cleanup<'_> {
+    fn drop(&mut self) {
+        // Nothing can be done about a failure. Usually the device is gone.
+        for result in [
+            self.adb.remove_reverse(self.serial, self.port),
+            self.adb.stop_app(self.serial),
+        ] {
+            if let Err(e) = result {
+                eprintln!("{}: {e}", self.serial);
+            }
+        }
+    }
+}

@@ -1,0 +1,845 @@
+//! Runs sessions over real TCP on this PC, against a made-up device, screen and `adb`.
+
+use std::collections::VecDeque;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use castnoah_host::adb::Adb;
+use castnoah_host::encoder::EncodedFrame;
+use castnoah_host::session::{
+    FrameSource, Lost, Session, SessionState, Shared, accept_device, run_stream,
+};
+use castnoah_proto::{Message, VERSION, parse_token, read_message, write_message};
+
+const TOKEN: [u8; 16] = *b"0123456789abcdef";
+const SIZE: (u32, u32) = (1280, 800);
+const SECOND: Duration = Duration::from_secs(1);
+
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+// ---- A made-up screen ----
+
+/// Controls a `FakeSource` and sees what is asked of it.
+#[derive(Clone, Default)]
+struct Screen(Arc<ScreenState>);
+
+#[derive(Default)]
+struct ScreenState {
+    wake: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    unsent: Mutex<Option<Instant>>,
+    configured: Mutex<Vec<(u32, u32)>>,
+    encoded: AtomicUsize,
+    /// Extra bytes in every frame.
+    frame_size: AtomicUsize,
+    broken: AtomicBool,
+    panics: AtomicBool,
+}
+
+impl Screen {
+    fn draw(&self) {
+        *self.0.unsent.lock().unwrap() = Some(Instant::now());
+        if let Some(wake) = self.0.wake.get() {
+            wake();
+        }
+    }
+
+    /// Draws 200 times a second for as long as the test runs.
+    fn animate(&self) {
+        let screen = Arc::downgrade(&self.0);
+        thread::spawn(move || {
+            while let Some(state) = screen.upgrade() {
+                Screen(state).draw();
+                thread::sleep(ms(5));
+            }
+        });
+    }
+
+    fn encoded(&self) -> usize {
+        self.0.encoded.load(SeqCst)
+    }
+
+    fn source(&self) -> Box<dyn FrameSource> {
+        Box::new(FakeSource {
+            screen: self.clone(),
+            keyframe: false,
+        })
+    }
+}
+
+struct FakeSource {
+    screen: Screen,
+    keyframe: bool,
+}
+
+impl FrameSource for FakeSource {
+    fn configure(&mut self, out: (u32, u32)) -> anyhow::Result<()> {
+        assert!(!self.screen.0.panics.load(SeqCst), "told to panic");
+        self.screen.0.configured.lock().unwrap().push(out);
+        self.keyframe = true;
+        Ok(())
+    }
+
+    fn on_new_frame(&mut self, wake: Box<dyn Fn() + Send + Sync>) {
+        assert!(self.screen.0.wake.set(wake).is_ok());
+    }
+
+    fn new_frame(&mut self) -> Option<Instant> {
+        *self.screen.0.unsent.lock().unwrap()
+    }
+
+    fn encode(&mut self) -> anyhow::Result<Vec<EncodedFrame>> {
+        *self.screen.0.unsent.lock().unwrap() = None;
+        self.screen.0.encoded.fetch_add(1, SeqCst);
+        Ok(vec![EncodedFrame {
+            keyframe: std::mem::take(&mut self.keyframe),
+            data: vec![7; self.screen.0.frame_size.load(SeqCst)],
+        }])
+    }
+
+    fn check(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.screen.0.broken.load(SeqCst), "จอหาย");
+        Ok(())
+    }
+}
+
+// ---- A made-up device ----
+
+struct Device {
+    stream: TcpStream,
+    /// Everything but pings.
+    messages: Receiver<Message>,
+    answers_pings: Arc<AtomicBool>,
+    clock: DeviceClock,
+}
+
+/// Counts from another moment than the PC does.
+#[derive(Clone, Copy)]
+struct DeviceClock(Instant);
+
+impl DeviceClock {
+    fn now_us(self) -> u64 {
+        777_000_000 + self.0.elapsed().as_micros() as u64
+    }
+}
+
+impl Device {
+    fn new(stream: TcpStream) -> Device {
+        let mut reader = stream.try_clone().unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let (sender, messages) = mpsc::channel();
+        let answers_pings = Arc::new(AtomicBool::new(true));
+        let clock = DeviceClock(Instant::now());
+        let answers = answers_pings.clone();
+        thread::spawn(move || {
+            while let Ok(message) = read_message(&mut reader) {
+                if let Message::Ping { host_us } = message {
+                    if answers.load(SeqCst) {
+                        let device_us = clock.now_us();
+                        _ = write_message(&mut writer, &Message::Pong { host_us, device_us });
+                    }
+                } else if sender.send(message).is_err() {
+                    break;
+                }
+            }
+        });
+        Device {
+            stream,
+            messages,
+            answers_pings,
+            clock,
+        }
+    }
+
+    fn send(&mut self, message: Message) {
+        let mut bytes = Vec::new();
+        write_message(&mut bytes, &message).unwrap();
+        self.stream.write_all(&bytes).unwrap();
+    }
+
+    fn resize(&mut self, (width, height): (u32, u32)) {
+        self.send(Message::Resize { width, height });
+    }
+
+    fn ack(&mut self, seq: u32) {
+        self.send(Message::Ack { seq });
+    }
+
+    fn rendered(&mut self, seq: u32) {
+        let device_us = self.clock.now_us();
+        self.send(Message::Rendered { seq, device_us });
+    }
+
+    fn next(&self) -> Message {
+        self.messages.recv_timeout(SECOND).expect("no message")
+    }
+
+    /// Sequence number and whether it is a keyframe.
+    fn next_frame(&self) -> (u32, bool) {
+        match self.next() {
+            Message::Frame { seq, keyframe, .. } => (seq, keyframe),
+            other => panic!("not a frame: {other:?}"),
+        }
+    }
+
+    fn expect_start(&self, size: (u32, u32)) {
+        let (width, height) = size;
+        let fps = 60;
+        assert_eq!(self.next(), Message::Start { width, height, fps });
+    }
+
+    /// Skips frames until `Start`, acknowledging nothing.
+    fn wait_for_start(&self) -> (u32, u32) {
+        loop {
+            if let Message::Start { width, height, .. } = self.next() {
+                return (width, height);
+            }
+        }
+    }
+
+    fn expect_silence(&self, duration: Duration) {
+        if let Ok(message) = self.messages.recv_timeout(duration) {
+            panic!("unexpected: {message:?}");
+        }
+    }
+}
+
+/// Both ends of a connection: the PC's, then the device's.
+fn connection() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let device = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    device.set_nodelay(true).unwrap();
+    (listener.accept().unwrap().0, device)
+}
+
+/// A running `run_stream`.
+struct Stream {
+    screen: Screen,
+    stop: Arc<AtomicBool>,
+    shared: Arc<Shared>,
+    thread: JoinHandle<anyhow::Result<()>>,
+}
+
+impl Stream {
+    fn new(pc: TcpStream, screen: Screen) -> Stream {
+        let stop = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(Shared::default());
+        shared.keep_history();
+        let thread = thread::spawn({
+            let (stop, shared, source) = (stop.clone(), shared.clone(), screen.source());
+            move || run_stream(pc, SIZE, source, stop, shared)
+        });
+        Stream {
+            screen,
+            stop,
+            shared,
+            thread,
+        }
+    }
+
+    fn stop(&self) {
+        self.stop.store(true, SeqCst);
+        self.shared.interrupt();
+    }
+
+    /// Waits for the end, and returns how long that took.
+    fn end(self, limit: Duration) -> (anyhow::Result<()>, Duration) {
+        let start = Instant::now();
+        while !self.thread.is_finished() {
+            assert!(start.elapsed() < limit, "still running after {limit:?}");
+            thread::sleep(ms(5));
+        }
+        let took = start.elapsed();
+        (self.thread.join().unwrap(), took)
+    }
+}
+
+/// A stream whose device has been told the first size. Nothing has been drawn yet, but the
+/// first frame comes anyway: it shows what is already on the screen.
+fn streaming() -> (Stream, Device) {
+    let (pc, device) = connection();
+    let stream = Stream::new(pc, Screen::default());
+    let device = Device::new(device);
+    device.expect_start(SIZE);
+    (stream, device)
+}
+
+// ---- accept_device ----
+
+fn hello(token: [u8; 16]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let message = Message::Hello {
+        version: VERSION,
+        token,
+        width: SIZE.0,
+        height: SIZE.1,
+    };
+    write_message(&mut bytes, &message).unwrap();
+    bytes
+}
+
+struct Accepting {
+    port: u16,
+    thread: JoinHandle<anyhow::Result<(TcpStream, (u32, u32))>>,
+}
+
+impl Accepting {
+    fn new(timeout: Duration) -> Accepting {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let thread = thread::spawn(move || accept_device(&listener, &TOKEN, timeout));
+        Accepting { port, thread }
+    }
+
+    fn connect(&self) -> TcpStream {
+        let stream = TcpStream::connect((Ipv4Addr::LOCALHOST, self.port)).unwrap();
+        stream.set_read_timeout(Some(5 * SECOND)).unwrap();
+        stream
+    }
+}
+
+/// How many bytes arrive before the other side closes, and when it does.
+fn read_to_close(mut stream: TcpStream) -> (usize, Duration) {
+    let start = Instant::now();
+    let mut received = Vec::new();
+    let result = stream.read_to_end(&mut received);
+    if let Err(e) = result {
+        assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset, "{e}");
+    }
+    (received.len(), start.elapsed())
+}
+
+#[test]
+fn wrong_token_gets_nothing_and_real_device_still_connects() {
+    let accepting = Accepting::new(5 * SECOND);
+    let mut wrong = accepting.connect();
+    wrong.write_all(&hello([9; 16])).unwrap();
+    let (received, took) = read_to_close(wrong);
+    assert_eq!(received, 0);
+    assert!(took < SECOND, "{took:?}");
+    // Not our protocol at all.
+    let mut other = accepting.connect();
+    other
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    assert_eq!(read_to_close(other).0, 0);
+
+    let mut real = accepting.connect();
+    real.write_all(&hello(TOKEN)).unwrap();
+    // What follows the greeting must still be there for the session.
+    let mut bytes = Vec::new();
+    write_message(&mut bytes, &Message::Pause).unwrap();
+    real.write_all(&bytes).unwrap();
+    let (mut stream, size) = accepting.thread.join().unwrap().unwrap();
+    assert_eq!(size, SIZE);
+    assert_eq!(read_message(&mut stream).unwrap(), Message::Pause);
+}
+
+#[test]
+fn silent_client_does_not_block_accept() {
+    let accepting = Accepting::new(10 * SECOND);
+    let silent = accepting.connect();
+    let mut half = accepting.connect();
+    half.write_all(&hello(TOKEN)[..20]).unwrap();
+    let more: Vec<_> = (0..5).map(|_| accepting.connect()).collect();
+    let (received, took) = read_to_close(silent);
+    assert_eq!(received, 0);
+    assert!((ms(1800)..ms(2500)).contains(&took), "{took:?}");
+    assert_eq!(read_to_close(half).0, 0);
+    drop(more);
+
+    // Several more of them do not delay the real one.
+    let _silent: Vec<_> = (0..5).map(|_| accepting.connect()).collect();
+    let mut real = accepting.connect();
+    let start = Instant::now();
+    real.write_all(&hello(TOKEN)).unwrap();
+    accepting.thread.join().unwrap().unwrap();
+    assert!(start.elapsed() < SECOND, "{:?}", start.elapsed());
+}
+
+#[test]
+fn accept_gives_up_when_no_device_connects() {
+    let start = Instant::now();
+    let accepting = Accepting::new(ms(300));
+    let error = accepting.thread.join().unwrap().unwrap_err();
+    assert!((ms(300)..SECOND).contains(&start.elapsed()));
+    assert!(error.to_string().contains("ปลดล็อก"), "{error}");
+}
+
+// ---- run_stream ----
+
+#[test]
+fn resize_sends_start_then_keyframe() {
+    let (stream, mut device) = streaming();
+    let (first, keyframe) = device.next_frame();
+    assert!(keyframe);
+    stream.screen.animate();
+    device.ack(first);
+    let (second, keyframe) = device.next_frame();
+    assert!(!keyframe);
+    device.ack(second);
+    // Odd sizes are rounded down.
+    device.resize((801, 1281));
+    assert_eq!(device.wait_for_start(), (800, 1280));
+    let (seq, keyframe) = device.next_frame();
+    assert!(keyframe);
+    assert!(seq > second, "the numbering started over at {seq}");
+    device.ack(seq);
+    assert!(!device.next_frame().1);
+    let configured = stream.screen.0.configured.lock().unwrap().clone();
+    assert_eq!(configured, [SIZE, (800, 1280)]);
+}
+
+/// The app asks for this when its decoder failed.
+#[test]
+fn resize_to_the_same_size_sends_start_then_keyframe() {
+    let (_stream, mut device) = streaming();
+    let (first, _) = device.next_frame();
+    device.ack(first);
+    device.resize(SIZE);
+    assert_eq!(device.wait_for_start(), SIZE);
+    assert!(device.next_frame().1);
+}
+
+#[test]
+fn a_burst_of_resizes_ends_with_the_last_size() {
+    let (stream, mut device) = streaming();
+    stream.screen.animate();
+    let mut bytes = Vec::new();
+    for width in [100, 200, 300, 400] {
+        write_message(&mut bytes, &Message::Resize { width, height: 50 }).unwrap();
+    }
+    device.stream.write_all(&bytes).unwrap();
+    while device.wait_for_start() != (400, 50) {}
+    assert!(device.next_frame().1);
+}
+
+#[test]
+fn pause_stops_frames_until_resize() {
+    let (stream, mut device) = streaming();
+    stream.screen.animate();
+    for _ in 0..5 {
+        let (seq, _) = device.next_frame();
+        device.ack(seq);
+    }
+    device.send(Message::Pause);
+    // What was on its way.
+    while let Ok(message) = device.messages.recv_timeout(ms(150)) {
+        assert!(matches!(message, Message::Frame { .. }));
+    }
+    assert_eq!(stream.shared.state(), SessionState::Paused);
+    let encoded = stream.screen.encoded();
+    device.expect_silence(ms(400));
+    assert_eq!(stream.screen.encoded(), encoded);
+
+    device.resize(SIZE);
+    device.expect_start(SIZE);
+    assert!(device.next_frame().1);
+    assert_eq!(stream.shared.state(), SessionState::Streaming);
+}
+
+#[test]
+fn slow_device_never_has_more_than_three_unacked() {
+    let (stream, mut device) = streaming();
+    stream.screen.animate();
+    let mut unacked = VecDeque::new();
+    for _ in 0..3 {
+        unacked.push_back(device.next_frame().0);
+    }
+    device.expect_silence(ms(300));
+    let start = Instant::now();
+    let mut received = 0;
+    while start.elapsed() < SECOND {
+        thread::sleep(ms(20));
+        device.ack(unacked.pop_front().unwrap());
+        unacked.push_back(device.next_frame().0);
+        received += 1;
+        assert!(device.messages.try_recv().is_err(), "more than three");
+    }
+    assert!(received > 20, "only {received} frames");
+}
+
+#[test]
+fn a_late_ack_does_not_count_for_frames_after_start() {
+    let (stream, mut device) = streaming();
+    stream.screen.animate();
+    let old: Vec<u32> = (0..3).map(|_| device.next_frame().0).collect();
+    device.resize((800, 1280));
+    device.expect_start((800, 1280));
+    let new: Vec<u32> = (0..3).map(|_| device.next_frame().0).collect();
+    assert!(new[0] > old[2]);
+    for &seq in &old {
+        device.ack(seq);
+        device.rendered(seq);
+    }
+    device.expect_silence(ms(300));
+    assert!(stream.shared.history().is_empty());
+    // The real ones still count.
+    device.ack(new[0]);
+    device.rendered(new[0]);
+    device.next_frame();
+    thread::sleep(ms(50));
+    assert_eq!(stream.shared.history().len(), 1);
+}
+
+#[test]
+fn the_last_image_is_sent_when_the_screen_stops() {
+    let (stream, mut device) = streaming();
+    let (first, _) = device.next_frame();
+    device.ack(first);
+    let before = stream.screen.encoded();
+    stream.screen.draw();
+    for _ in 0..4 {
+        let (seq, _) = device.next_frame();
+        device.ack(seq);
+    }
+    device.expect_silence(ms(300));
+    // Once, and then three times to push it out of the decoder. The first image may
+    // have been repeated before.
+    assert!(stream.screen.encoded() >= before + 4);
+}
+
+#[test]
+fn latency_is_measured_on_new_images_only() {
+    let (stream, mut device) = streaming();
+    thread::sleep(ms(200)); // The repeats of the first image.
+    let mut seq = 0;
+    while let Ok(Message::Frame { seq: s, .. }) = device.messages.recv_timeout(ms(100)) {
+        device.ack(s);
+        device.rendered(s);
+        seq = s;
+    }
+    thread::sleep(ms(50));
+    let earlier = stream.shared.history();
+    assert!(earlier.iter().all(|s| s.latency.is_none()), "{earlier:?}");
+
+    stream.screen.draw();
+    let (fresh, _) = device.next_frame();
+    assert_eq!(fresh, seq + 1);
+    device.ack(fresh);
+    thread::sleep(ms(40));
+    device.rendered(fresh);
+    for _ in 0..3 {
+        let (seq, _) = device.next_frame();
+        device.ack(seq);
+        device.rendered(seq);
+    }
+    thread::sleep(ms(50));
+    let samples = &stream.shared.history()[earlier.len()..];
+    assert_eq!(samples.len(), 4);
+    let latency: Vec<Duration> = samples.iter().filter_map(|s| s.latency).collect();
+    assert_eq!(latency.len(), 1);
+    assert!((ms(38)..ms(70)).contains(&latency[0]), "{latency:?}");
+    let stats = stream.shared.stats();
+    assert_eq!(stats.latency_ms_p50, latency[0].as_secs_f32() * 1000.0);
+    assert!(stats.fps > 0.0);
+}
+
+/// It waited for the device, not for us.
+#[test]
+fn an_image_from_before_start_has_no_latency() {
+    let (stream, mut device) = streaming();
+    device.send(Message::Pause);
+    thread::sleep(ms(100));
+    stream.screen.draw();
+    thread::sleep(ms(100));
+    device.resize(SIZE);
+    device.wait_for_start();
+    let (seq, _) = device.next_frame();
+    device.ack(seq);
+    // Time for the answer to the ping, without which there is no latency at all.
+    thread::sleep(ms(50));
+    device.rendered(seq);
+    thread::sleep(ms(50));
+    let samples = stream.shared.history();
+    assert_eq!(samples.len(), 1);
+    assert_eq!(samples[0].latency, None);
+}
+
+#[test]
+fn disconnect_ends_within_three_seconds() {
+    let (stream, device) = streaming();
+    stream.screen.animate();
+    device.next_frame();
+    device.stream.shutdown(std::net::Shutdown::Both).unwrap();
+    let (result, _) = stream.end(3 * SECOND);
+    let error = result.unwrap_err();
+    assert_eq!(error.downcast_ref(), Some(&Lost::Closed), "{error:#}");
+}
+
+#[test]
+fn silent_device_ends_after_three_seconds() {
+    let (stream, device) = streaming();
+    device.answers_pings.store(false, SeqCst);
+    let (result, took) = stream.end(4 * SECOND);
+    let error = result.unwrap_err();
+    assert_eq!(error.downcast_ref(), Some(&Lost::Silent), "{error:#}");
+    assert!((ms(2500)..ms(3300)).contains(&took), "{took:?}");
+}
+
+#[test]
+fn answering_only_pings_is_enough() {
+    let (stream, device) = streaming();
+    thread::sleep(ms(3500));
+    assert_eq!(stream.shared.state(), SessionState::Streaming);
+    drop(device);
+}
+
+#[test]
+fn silence_while_paused_does_not_end_the_session() {
+    let (stream, mut device) = streaming();
+    device.answers_pings.store(false, SeqCst);
+    device.send(Message::Pause);
+    thread::sleep(ms(3700));
+    assert_eq!(stream.shared.state(), SessionState::Paused);
+    assert!(!stream.thread.is_finished());
+    device.resize(SIZE);
+    device.wait_for_start();
+    assert!(device.next_frame().1);
+    // From now on it counts again.
+    let (result, took) = stream.end(4 * SECOND);
+    assert!(result.unwrap_err().is::<Lost>());
+    assert!(took > ms(2500), "{took:?}");
+}
+
+#[test]
+fn stop_wakes_a_sleeping_stream() {
+    for paused in [false, true] {
+        let (stream, mut device) = streaming();
+        if paused {
+            device.send(Message::Pause);
+        }
+        thread::sleep(ms(150));
+        stream.stop();
+        let (result, took) = stream.end(SECOND);
+        result.unwrap();
+        assert!(took < ms(100), "{took:?}");
+    }
+}
+
+#[test]
+fn stop_interrupts_a_write_that_is_stuck() {
+    let (pc, _device_that_never_reads) = connection();
+    let screen = Screen::default();
+    screen.0.frame_size.store(7 << 20, SeqCst);
+    let stream = Stream::new(pc, screen);
+    stream.screen.animate();
+    thread::sleep(ms(500));
+    stream.stop();
+    let (result, took) = stream.end(SECOND);
+    result.unwrap();
+    assert!(took < ms(200), "{took:?}");
+}
+
+#[test]
+fn a_write_that_stays_stuck_ends_the_stream() {
+    let (pc, _device_that_never_reads) = connection();
+    let screen = Screen::default();
+    screen.0.frame_size.store(7 << 20, SeqCst);
+    let stream = Stream::new(pc, screen);
+    stream.screen.animate();
+    let (result, _) = stream.end(ms(3700));
+    let error = result.unwrap_err();
+    assert_eq!(error.downcast_ref(), Some(&Lost::Silent), "{error:#}");
+}
+
+#[test]
+fn a_broken_source_ends_the_stream() {
+    let (stream, _device) = streaming();
+    stream.screen.0.broken.store(true, SeqCst);
+    let (result, _) = stream.end(ms(1500));
+    assert_eq!(result.unwrap_err().to_string(), "จอหาย");
+}
+
+#[test]
+fn nonsense_from_the_device_ends_the_stream() {
+    let (stream, mut device) = streaming();
+    device.stream.write_all(&[99, 0, 0, 0, 0]).unwrap();
+    let (result, _) = stream.end(SECOND);
+    let error = result.unwrap_err();
+    assert_eq!(error.downcast_ref(), Some(&Lost::Garbled), "{error:#}");
+}
+
+// ---- Session ----
+
+/// A batch file in the place of `adb`, which writes down what it is asked.
+struct FakeAdb {
+    dir: PathBuf,
+}
+
+impl FakeAdb {
+    /// `on_launch` is what it does when told to open the app.
+    fn new(test: &str, on_launch: &str) -> FakeAdb {
+        let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(test);
+        _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let script = format!(
+            "@echo off\r\n\
+             >>\"%~dp0log.txt\" echo %*\r\n\
+             set \"args=%*\"\r\n\
+             if not \"%args:dumpsys=%\"==\"%args%\" echo versionName=1.0\r\n\
+             if not \"%args:devices=%\"==\"%args%\" type \"%~dp0devices.txt\"\r\n\
+             if not \"%args:am start=%\"==\"%args%\" {on_launch}\r\n\
+             exit /b 0\r\n"
+        );
+        fs::write(dir.join("adb.bat"), script).unwrap();
+        fs::write(dir.join("castnoah.version"), "1.0").unwrap();
+        fs::write(dir.join("log.txt"), "").unwrap();
+        let fake = FakeAdb { dir };
+        fake.attached(true);
+        fake
+    }
+
+    fn attached(&self, attached: bool) {
+        let device = if attached { "SERIAL device\r\n" } else { "" };
+        let list = format!("List of devices attached\r\n{device}");
+        fs::write(self.dir.join("devices.txt"), list).unwrap();
+    }
+
+    fn start(&self, screen: &Screen) -> Session {
+        let source = screen.source();
+        let adb = Adb::at(self.dir.join("adb.bat"));
+        Session::start_with(adb, "SERIAL".into(), self.dir.clone(), move || Ok(source))
+    }
+
+    fn log(&self) -> Vec<String> {
+        let log = fs::read_to_string(self.dir.join("log.txt")).unwrap();
+        log.lines().map(str::to_owned).collect()
+    }
+
+    /// The port and token in the command that opens the app, once it has been given.
+    fn launch(&self) -> (u16, [u8; 16]) {
+        let start = Instant::now();
+        loop {
+            if let Some(line) = self.log().iter().find(|line| line.contains("am start")) {
+                let after = |name: &str| {
+                    let rest = line.split_once(name).unwrap().1;
+                    rest.split_whitespace().next().unwrap().to_owned()
+                };
+                let token = parse_token(&after("--es token")).unwrap();
+                return (after("--ei port").parse().unwrap(), token);
+            }
+            assert!(start.elapsed() < 10 * SECOND, "the app was not opened");
+            thread::sleep(ms(10));
+        }
+    }
+
+    /// Plays the app that has been opened.
+    fn device(&self) -> Device {
+        let (port, token) = self.launch();
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        stream.set_nodelay(true).unwrap();
+        stream.write_all(&hello(token)).unwrap();
+        Device::new(stream)
+    }
+
+    /// The reverse entry that was made is gone, no other was touched, the app is stopped.
+    fn assert_cleaned_up(&self) {
+        let (port, _) = self.launch();
+        let log = self.log();
+        let count = |line: &str| log.iter().filter(|l| *l == line).count();
+        let made = format!("-s SERIAL reverse tcp:{port} tcp:{port}");
+        let removed = format!("-s SERIAL reverse --remove tcp:{port}");
+        assert_eq!((count(&made), count(&removed)), (1, 1), "{log:#?}");
+        let stop = "-s SERIAL shell am force-stop dev.castnoah.app";
+        assert_eq!(count(stop), 1, "{log:#?}");
+        let reverses = log.iter().filter(|l| l.contains("reverse")).count();
+        assert_eq!(reverses, 2, "{log:#?}");
+    }
+}
+
+fn wait_for_end(session: &Session) -> Option<String> {
+    let start = Instant::now();
+    loop {
+        if let SessionState::Ended(note) = session.state() {
+            return note;
+        }
+        assert!(start.elapsed() < 5 * SECOND, "{:?}", session.state());
+        thread::sleep(ms(5));
+    }
+}
+
+#[test]
+fn session_streams_and_stops() {
+    let adb = FakeAdb::new("session_streams_and_stops", "rem");
+    let screen = Screen::default();
+    let mut session = adb.start(&screen);
+    assert_eq!(session.state(), SessionState::Connecting);
+    let device = adb.device();
+    device.expect_start(SIZE);
+    assert!(device.next_frame().1);
+    assert_eq!(session.state(), SessionState::Streaming);
+    session.stop();
+    assert_eq!(session.state(), SessionState::Ended(None));
+    adb.assert_cleaned_up();
+    // The installed version is right, so there was nothing to install.
+    assert!(!adb.log().iter().any(|line| line.contains("install")));
+    session.stop();
+}
+
+#[test]
+fn closing_the_app_and_pulling_the_cable_are_told_apart() {
+    for (attached, expected) in [(true, "ถูกปิด"), (false, "สาย")] {
+        let adb = FakeAdb::new(&format!("closing_{attached}"), "rem");
+        let session = adb.start(&Screen::default());
+        let device = adb.device();
+        device.expect_start(SIZE);
+        adb.attached(attached);
+        device.stream.shutdown(std::net::Shutdown::Both).unwrap();
+        let note = wait_for_end(&session).unwrap();
+        assert!(note.contains(expected), "{note}");
+        adb.assert_cleaned_up();
+    }
+}
+
+#[test]
+fn cleans_up_when_the_app_does_not_open() {
+    let adb = FakeAdb::new("cleans_up_when_the_app_does_not_open", "exit /b 1");
+    let session = adb.start(&Screen::default());
+    let note = wait_for_end(&session).unwrap();
+    assert!(note.contains("เปิดแอปบนอุปกรณ์ไม่สำเร็จ"), "{note}");
+    adb.assert_cleaned_up();
+}
+
+#[test]
+fn cleans_up_after_a_panic() {
+    let adb = FakeAdb::new("cleans_up_after_a_panic", "rem");
+    let screen = Screen::default();
+    screen.0.panics.store(true, SeqCst);
+    let session = adb.start(&screen);
+    let _device = adb.device();
+    let note = wait_for_end(&session).unwrap();
+    assert!(note.contains("ทำงานผิดพลาด"), "{note}");
+    adb.assert_cleaned_up();
+}
+
+#[test]
+fn stop_does_not_wait_for_the_device() {
+    let adb = FakeAdb::new("stop_does_not_wait_for_the_device", "rem");
+    let mut session = adb.start(&Screen::default());
+    adb.launch();
+    thread::sleep(ms(100));
+    let start = Instant::now();
+    session.stop();
+    // Two calls of adb remain.
+    assert!(start.elapsed() < SECOND, "{:?}", start.elapsed());
+    assert_eq!(session.state(), SessionState::Ended(None));
+    adb.assert_cleaned_up();
+}
+
+#[test]
+fn says_when_the_app_file_is_missing() {
+    let adb = FakeAdb::new("says_when_the_app_file_is_missing", "rem");
+    fs::remove_file(adb.dir.join("castnoah.version")).unwrap();
+    let session = adb.start(&Screen::default());
+    let note = wait_for_end(&session).unwrap();
+    assert!(note.contains("castnoah.version"), "{note}");
+}

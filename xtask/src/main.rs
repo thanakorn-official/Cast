@@ -1,4 +1,4 @@
-//! Builds what cargo alone cannot: `cargo xtask apk`.
+//! Builds what cargo alone cannot: `cargo xtask apk` and `cargo xtask dist`.
 
 use std::env;
 use std::ffi::OsStr;
@@ -23,15 +23,37 @@ fn main() -> anyhow::Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["apk"] => apk(),
-        _ => bail!("usage: cargo xtask apk"),
+        ["dist"] => dist(),
+        _ => bail!("usage: cargo xtask apk|dist"),
     }
+}
+
+/// Makes everything that a PC needs, in `dist`.
+fn dist() -> anyhow::Result<()> {
+    apk()?;
+    let root = root()?;
+    let target_dir = root.join("target");
+    run(Command::new(env!("CARGO"))
+        .args(["build", "--release", "--package", "castnoah-host"])
+        .args(["--bin", "castnoah"])
+        .args([OsStr::new("--target-dir"), target_dir.as_ref()])
+        .current_dir(root))?;
+    let output = root.join("dist/castnoah.exe");
+    fs::copy(target_dir.join("release/castnoah.exe"), &output)
+        .with_context(|| format!("cannot replace {}; is it running?", output.display()))?;
+    println!("{}", output.display());
+    Ok(())
+}
+
+fn root() -> anyhow::Result<&'static Path> {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .context("xtask has no parent folder")
 }
 
 /// Makes `dist/castnoah.apk` and `dist/castnoah.version`.
 fn apk() -> anyhow::Result<()> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .context("xtask has no parent folder")?;
+    let root = root()?;
     let sdk = PathBuf::from(env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is not set")?)
         .join(r"Android\Sdk");
     let tools = sdk.join("build-tools").join(BUILD_TOOLS);

@@ -1,8 +1,9 @@
 //! Captures the primary display with Windows.Graphics.Capture, cursor included.
 
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, ensure};
+use anyhow::{Context, bail, ensure};
 use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
@@ -17,7 +18,9 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SA
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
 };
-use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+};
 use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
@@ -30,9 +33,12 @@ const FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 const POOL_BUFFERS: i32 = 2;
 /// 1 ms, in units of 100 ns: every refresh of the display.
 const MIN_INTERVAL: TimeSpan = TimeSpan { duration: 10_000 };
+/// How long new images may fail to arrive in one piece. The next one often makes up for it.
+const TOLERANCE: Duration = Duration::from_secs(1);
 
 pub struct Capture {
     shared: Arc<Shared>,
+    display: Display,
 }
 
 /// What the frame handler, which runs on a system thread, shares with `Capture`.
@@ -40,6 +46,8 @@ struct Shared {
     device: ID3D11Device,
     item: GraphicsCaptureItem,
     state: Mutex<State>,
+    /// The first failure since the last good image.
+    failure: Mutex<Option<(Instant, windows::core::Error)>>,
     /// `None` once the capture has stopped. Its handler holds this while it works.
     stream: Mutex<Option<Stream>>,
     /// `None` once the capture has stopped.
@@ -50,6 +58,7 @@ struct State {
     size: (u32, u32),
     /// The newest image, in a texture of our own: the pool reuses its textures.
     image: Option<ID3D11Texture2D>,
+    captured_at: Option<Instant>,
     /// `image` was handed out, so it must not be written to any more.
     handed_out: bool,
 }
@@ -58,14 +67,16 @@ impl Capture {
     /// Starts capturing the primary display. `on_frame` runs on a system thread
     /// after each new image; it must be quick, and must not drop the `Capture`.
     pub fn primary(on_frame: impl Fn() + Send + 'static) -> anyhow::Result<Capture> {
-        let (device, item) = primary_display()?;
+        let display = Display::primary();
+        let (device, item) = open(display)?;
         let size = item.Size()?;
-        Self::start(device, item, size, Box::new(on_frame))
+        Self::start(display, device, item, size, Box::new(on_frame))
             .context("cannot start capturing the primary display")
     }
 
-    /// Captures `item`, beginning with a frame pool of `pool_size`.
+    /// Captures `item`, on `display`, beginning with a frame pool of `pool_size`.
     fn start(
+        display: Display,
         device: ID3D11Device,
         item: GraphicsCaptureItem,
         pool_size: SizeInt32,
@@ -77,8 +88,10 @@ impl Capture {
             state: Mutex::new(State {
                 size: dimensions(pool_size),
                 image: None,
+                captured_at: None,
                 handed_out: false,
             }),
+            failure: Mutex::default(),
             stream: Mutex::new(None),
             on_frame: Mutex::new(Some(on_frame)),
         });
@@ -86,7 +99,7 @@ impl Capture {
         let mut stream = lock(&shared.stream);
         *stream = Some(Stream::start(&shared, pool_size)?);
         drop(stream);
-        Ok(Capture { shared })
+        Ok(Capture { shared, display })
     }
 
     /// The device that owns the captured images, on the primary display's adapter.
@@ -105,6 +118,23 @@ impl Capture {
         let mut state = lock(&self.shared.state);
         state.handed_out = state.image.is_some();
         state.image.clone()
+    }
+
+    /// When the newest image arrived, or `None` before the first one.
+    pub fn captured_at(&self) -> Option<Instant> {
+        lock(&self.shared.state).captured_at
+    }
+
+    /// Fails if no more images will come, although nothing else would show it: the display
+    /// is gone, or the graphics adapter was reset.
+    pub fn check(&self) -> anyhow::Result<()> {
+        unsafe { self.shared.device.GetDeviceRemovedReason() }
+            .context("the graphics adapter was reset or removed")?;
+        ensure!(self.display.is_connected(), "the display is gone");
+        match &*lock(&self.shared.failure) {
+            Some((since, e)) if since.elapsed() >= TOLERANCE => bail!("capturing fails: {e}"),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -135,7 +165,13 @@ impl Stream {
             let shared = shared.clone();
             TypedEventHandler::new(
                 move |pool: windows::core::Ref<Direct3D11CaptureFramePool>, _| {
-                    shared.frame_arrived(pool.ok()?, size)
+                    let result = shared.frame_arrived(pool.ok()?, size);
+                    let mut failure = lock(&shared.failure);
+                    match &result {
+                        Ok(()) => *failure = None,
+                        Err(e) => _ = failure.get_or_insert_with(|| (Instant::now(), e.clone())),
+                    }
+                    result
                 },
             )
         };
@@ -177,7 +213,11 @@ impl Shared {
         if stream.as_ref().is_none_or(|s| s.pool != *pool) {
             return Ok(());
         }
-        let frame = pool.TryGetNextFrame()?;
+        let frame = match pool.TryGetNextFrame() {
+            // There is none, which is not a failure.
+            Err(e) if e.code().is_ok() => return Ok(()),
+            frame => frame?,
+        };
         let content = frame.ContentSize()?;
         let texture = texture_of(&frame)?;
         let stored = lock(&self.state).store(&self.device, &texture, dimensions(content));
@@ -229,20 +269,44 @@ impl State {
             context.CopySubresourceRegion(&image, 0, 0, 0, 0, source, 0, Some(&content));
         }
         self.image = Some(image);
+        self.captured_at = Some(Instant::now());
         self.handed_out = false;
         Ok(true)
     }
 }
 
-/// The primary display and a device on the adapter that drives it.
-fn primary_display() -> anyhow::Result<(ID3D11Device, GraphicsCaptureItem)> {
+/// A display's `HMONITOR`, which itself cannot be sent to other threads.
+#[derive(Clone, Copy)]
+struct Display(isize);
+
+impl Display {
+    fn primary() -> Display {
+        // The primary display always contains the origin.
+        let monitor = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
+        Display(monitor.0 as isize)
+    }
+
+    fn monitor(self) -> HMONITOR {
+        HMONITOR(self.0 as _)
+    }
+
+    fn is_connected(self) -> bool {
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe { GetMonitorInfoW(self.monitor(), &mut info) }.as_bool()
+    }
+}
+
+/// What captures `display`, and a device on the adapter that drives it.
+fn open(display: Display) -> anyhow::Result<(ID3D11Device, GraphicsCaptureItem)> {
     ensure_com()?;
     ensure!(
         GraphicsCaptureSession::IsSupported()?,
         "screen capture is not supported on this version of Windows"
     );
-    // The primary display always contains the origin.
-    let monitor = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
+    let monitor = display.monitor();
     let device = create_device(&adapter_of(monitor)?)?;
     let item: GraphicsCaptureItem = unsafe {
         factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?
@@ -357,7 +421,7 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
-    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Foundation::{E_FAIL, HWND};
     use windows::Win32::UI::WindowsAndMessaging::*;
     use windows::core::w;
 
@@ -365,7 +429,7 @@ mod tests {
     const LARGE: (u32, u32) = (1920, 1080);
 
     fn primary_device() -> ID3D11Device {
-        primary_display().unwrap().0
+        open(Display::primary()).unwrap().0
     }
 
     /// State with a newest image of `size` that `latest` has not handed out.
@@ -373,6 +437,7 @@ mod tests {
         State {
             size,
             image: Some(create_image(device, size).unwrap()),
+            captured_at: None,
             handed_out: false,
         }
     }
@@ -466,7 +531,14 @@ mod tests {
             };
             let (tx, rx) = mpsc::channel();
             let on_frame = Box::new(move || _ = tx.send(()));
-            let capture = Capture::start(device.clone(), item.clone(), wrong, on_frame).unwrap();
+            let capture = Capture::start(
+                Display::primary(),
+                device.clone(),
+                item.clone(),
+                wrong,
+                on_frame,
+            )
+            .unwrap();
             rx.recv_timeout(Duration::from_secs(3))
                 .unwrap_or_else(|_| panic!("no whole image from a {w}x{h} pool"));
             assert_eq!(capture.size(), size);
@@ -477,7 +549,7 @@ mod tests {
     #[test]
     #[ignore = "needs a desktop session"]
     fn display_that_does_not_fit_the_pool_ends_with_a_whole_image() {
-        let (device, item) = primary_display().unwrap();
+        let (device, item) = open(Display::primary()).unwrap();
         ends_with_a_whole_image(device, item);
     }
 
@@ -490,6 +562,28 @@ mod tests {
     }
 
     #[test]
+    fn tells_whether_a_display_is_connected() {
+        assert!(Display::primary().is_connected());
+        assert!(!Display(0x1234_5678).is_connected());
+    }
+
+    #[test]
+    #[ignore = "needs a desktop session"]
+    fn reports_failures_that_do_not_pass() {
+        let capture = Capture::primary(|| ()).unwrap();
+        capture.check().unwrap();
+        // So that no good image comes between.
+        drop(lock(&capture.shared.stream).take());
+        let failed_for = |time: Duration| {
+            let error = windows::core::Error::from_hresult(E_FAIL);
+            *lock(&capture.shared.failure) = Some((Instant::now() - time, error));
+            capture.check()
+        };
+        assert!(failed_for(Duration::ZERO).is_ok());
+        assert!(failed_for(TOLERANCE).is_err());
+    }
+
+    #[test]
     #[ignore = "needs a desktop session"]
     fn follows_a_screen_that_is_resized_while_capturing() {
         let window = StillWindow::new();
@@ -497,7 +591,8 @@ mod tests {
         let on_frame = Box::new(move || _ = tx.send(()));
         let item = window.item();
         let size = item.Size().unwrap();
-        let capture = Capture::start(primary_device(), item, size, on_frame).unwrap();
+        let capture =
+            Capture::start(Display::primary(), primary_device(), item, size, on_frame).unwrap();
         // The images in between are not taken, as when the sender is slower.
         settle(&rx);
         for (w, h) in [(700, 500), (200, 150)] {

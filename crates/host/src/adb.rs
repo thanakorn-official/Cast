@@ -62,6 +62,11 @@ pub struct Adb {
 }
 
 impl Adb {
+    /// Uses this program as `adb`.
+    pub fn at(path: PathBuf) -> Adb {
+        Adb { path }
+    }
+
     /// Looks at `CASTNOAH_ADB`, next to this program, on `PATH`, then in the
     /// default Android SDK folder.
     pub fn locate() -> Result<Adb, AdbError> {
