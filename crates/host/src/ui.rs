@@ -28,9 +28,14 @@ const SCAN_EVERY: Duration = Duration::from_secs(2);
 /// How often a session is looked at, which also updates its figures.
 const LOOK_EVERY: Duration = Duration::from_millis(500);
 const NO_DEVICE: &str = "เสียบสาย USB และเปิด USB debugging บนอุปกรณ์";
-/// Installing the app and adding the display take 3 to 9 s.
-const OPENING_EXTENDED: &str = "กำลังเชื่อมต่อและเปิดจอเสริม อาจใช้เวลาประมาณ 10 วินาที…";
+/// Installing the app and adding the display take 3 to 9 s, unless Windows takes long to allow
+/// capturing it.
+const OPENING_EXTENDED: &str = "กำลังเชื่อมต่อและเปิดจอเสริม ปกติไม่เกิน 10 วินาที บางครั้งอาจถึง 1 นาที…";
 const BLACK_BARS: &str = "มีแถบดำ เพราะยังไม่มีขนาดจอที่พอดี";
+/// The driver was given the size before.
+const REGISTERED: &str = "เพิ่มขนาดไว้แล้ว แต่ไดรเวอร์ยังไม่ใช้ รีสตาร์ตคอมหนึ่งครั้ง \
+    (เลือก Restart ไม่ใช่ปิดแล้วเปิด) ถ้ายังมีแถบดำแปลว่าไดรเวอร์ไม่รับขนาดนี้ ใช้ต่อได้ตามปกติ";
+const NO_REMEDY: &str = "มีแถบดำ เพราะไดรเวอร์จอเสมือนไม่มีขนาดที่พอดีกับอุปกรณ์นี้ ใช้ต่อได้ตามปกติ";
 const FIT: &str = "ปรับให้พอดีจอ";
 const FITTING: &str = "กำลังปรับขนาดจอ ถ้า Windows ถามว่าจะอนุญาตหรือไม่ ให้กด \"ใช่\"";
 const MODES: [(ScreenMode, &str); 2] = [
@@ -148,7 +153,14 @@ fn running_view(
     let remedy = remedy.filter(|_| *state == SessionState::Streaming);
     let bars = match remedy {
         Some(Remedy::Full) => Some(FitError::Full.to_string()),
-        Some(_) => Some(note.unwrap_or(BLACK_BARS).into()),
+        Some(remedy) => {
+            let text = match remedy {
+                Remedy::Registered => REGISTERED,
+                Remedy::Nothing => NO_REMEDY,
+                _ => BLACK_BARS,
+            };
+            Some(note.unwrap_or(text).into())
+        }
         None => note
             .filter(|_| *state == SessionState::Connecting)
             .map(String::from),
@@ -167,13 +179,31 @@ fn running_view(
     }
 }
 
-/// What follows an attempt to fit the display: another session with a note, or if that
-/// cannot work, only the reason.
-fn after_fit(result: Result<(), FitError>) -> Result<Option<String>, String> {
+/// What follows an attempt to fit the display.
+#[derive(Debug, PartialEq)]
+enum AfterFit {
+    /// Another session, with a note.
+    Start(Option<String>),
+    /// Only the reason, in a window that stays open.
+    Say(String),
+    Close,
+}
+
+/// `closing` says whether the user has closed the window meanwhile.
+fn after_fit(result: Result<(), FitError>, closing: bool) -> AfterFit {
     match result {
-        Ok(()) => Ok(None),
-        Err(e @ (FitError::NotInstalled | FitError::NotRestarted)) => Err(e.to_string()),
-        Err(e) => Ok(Some(e.to_string())),
+        // These are worth knowing even then.
+        Err(
+            e
+            @ (FitError::KeepsOldSizes(_) | FitError::LeftDisabled(_) | FitError::NotRestarted(_)),
+        ) if closing => AfterFit::Say(e.to_string()),
+        _ if closing => AfterFit::Close,
+        // Another session could not work.
+        Err(
+            e @ (FitError::NotInstalled | FitError::LeftDisabled(_) | FitError::NotRestarted(_)),
+        ) => AfterFit::Say(e.to_string()),
+        Err(e) => AfterFit::Start(Some(e.to_string())),
+        Ok(()) => AfterFit::Start(None),
     }
 }
 
@@ -468,11 +498,14 @@ impl App {
         else {
             return;
         };
-        let result = thread.join().unwrap_or(Err(FitError::Failed));
-        match after_fit(result) {
-            // Not if the window is about to close.
-            Ok(note) => self.start(device, note),
-            Err(text) => self.roster.ended(device, Some(text)),
+        let result = thread.join().unwrap_or(Err(FitError::PANICKED));
+        match after_fit(result, self.closing) {
+            AfterFit::Start(note) => self.start(device, note),
+            AfterFit::Say(text) => {
+                self.closing = false;
+                self.roster.ended(device, Some(text));
+            }
+            AfterFit::Close => {}
         }
     }
 
@@ -861,7 +894,7 @@ mod tests {
         assert_eq!(status(ScreenMode::Mirror), "กำลังเชื่อมต่อ…");
         assert_eq!(
             status(ScreenMode::Extend),
-            "กำลังเชื่อมต่อและเปิดจอเสริม อาจใช้เวลาประมาณ 10 วินาที…"
+            "กำลังเชื่อมต่อและเปิดจอเสริม ปกติไม่เกิน 10 วินาที บางครั้งอาจถึง 1 นาที…"
         );
     }
 
@@ -876,9 +909,15 @@ mod tests {
             (Some(text.into()), Some((1528, 720)))
         );
         // Asking for administrator rights again would change nothing.
+        let registered = "เพิ่มขนาดไว้แล้ว แต่ไดรเวอร์ยังไม่ใช้ รีสตาร์ตคอมหนึ่งครั้ง (เลือก Restart ไม่ใช่ปิดแล้วเปิด) ถ้ายังมีแถบดำแปลว่าไดรเวอร์ไม่รับขนาดนี้ ใช้ต่อได้ตามปกติ";
+        assert_eq!(
+            bars(streaming(), None, Some(Remedy::Registered)),
+            (Some(registered.into()), None)
+        );
+        let nothing = "มีแถบดำ เพราะไดรเวอร์จอเสมือนไม่มีขนาดที่พอดีกับอุปกรณ์นี้ ใช้ต่อได้ตามปกติ";
         assert_eq!(
             bars(streaming(), None, Some(Remedy::Nothing)),
-            (Some(text.into()), None)
+            (Some(nothing.into()), None)
         );
         assert_eq!(
             bars(streaming(), None, Some(Remedy::Full)),
@@ -913,19 +952,55 @@ mod tests {
         );
     }
 
+    /// The three ways in which restarting the driver can fail.
+    fn keeps_old_sizes() -> FitError {
+        FitError::from_exit_code(6 << 16 | 23)
+    }
+
+    fn left_disabled() -> FitError {
+        FitError::from_exit_code(7 << 16 | 34)
+    }
+
+    fn not_restarted() -> FitError {
+        FitError::from_exit_code(8 << 16 | 10)
+    }
+
     #[test]
     fn shows_again_after_fitting_unless_that_cannot_work() {
-        assert_eq!(after_fit(Ok(())), Ok(None));
+        assert_eq!(after_fit(Ok(()), false), AfterFit::Start(None));
         for error in [
             FitError::Declined,
             FitError::InUse,
             FitError::Full,
-            FitError::Failed,
+            FitError::from_exit_code(5 << 16 | 5),
+            // The driver still works.
+            keeps_old_sizes(),
         ] {
-            assert_eq!(after_fit(Err(error)), Ok(Some(error.to_string())));
+            let note = Some(error.to_string());
+            assert_eq!(after_fit(Err(error), false), AfterFit::Start(note));
         }
-        for error in [FitError::NotInstalled, FitError::NotRestarted] {
-            assert_eq!(after_fit(Err(error)), Err(error.to_string()));
+        for error in [FitError::NotInstalled, left_disabled(), not_restarted()] {
+            let text = error.to_string();
+            assert_eq!(after_fit(Err(error), false), AfterFit::Say(text));
+        }
+    }
+
+    #[test]
+    fn a_window_that_was_closed_stays_to_say_that_the_pc_must_restart() {
+        for error in [keeps_old_sizes(), left_disabled(), not_restarted()] {
+            let text = error.to_string();
+            assert!(text.contains("เลือก Restart"), "{text}");
+            assert_eq!(after_fit(Err(error), true), AfterFit::Say(text));
+        }
+        for result in [
+            Ok(()),
+            Err(FitError::Declined),
+            Err(FitError::NotInstalled),
+            Err(FitError::InUse),
+            Err(FitError::Full),
+            Err(FitError::from_exit_code(5 << 16 | 5)),
+        ] {
+            assert_eq!(after_fit(result, true), AfterFit::Close, "{result:?}");
         }
     }
 
@@ -1010,8 +1085,9 @@ mod tests {
         buttons
     }
 
-    const LONG: &str = "จอเสริมหายไปหลายครั้งติดกัน ไดรเวอร์จอเสมือน Parsec อาจมีปัญหา \
-        เปิดคอมใหม่แล้วลองอีกครั้ง หรือใช้แบบแสดงซ้ำจอหลักแทน";
+    const LONG: &str = "เพิ่มขนาดจอแล้ว แต่ไดรเวอร์จอเสมือนเริ่มใหม่ไม่สำเร็จ และตอนนี้ถูกปิดอยู่ \
+        (รหัส 7-34) รีสตาร์ตคอม (เลือก Restart ไม่ใช่ปิดแล้วเปิด) แล้วกด \"เริ่ม\" อีกครั้ง \
+        ระหว่างนี้ใช้แบบแสดงซ้ำได้";
 
     #[test]
     fn long_texts_leave_every_button_in_the_window() {

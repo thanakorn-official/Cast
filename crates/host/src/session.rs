@@ -291,7 +291,7 @@ fn random_token() -> anyhow::Result<[u8; 16]> {
     let mut token = [0; 16];
     unsafe { BCryptGenRandom(None, &mut token, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }
         .ok()
-        .context("Windows สุ่มรหัสให้ไม่ได้ รีสตาร์ตคอมแล้วลองอีกครั้ง")?;
+        .context("Windows สุ่มรหัสให้ไม่ได้ รีสตาร์ตคอม (เลือก Restart ไม่ใช่ปิดแล้วเปิด) แล้วลองอีกครั้ง")?;
     Ok(token)
 }
 
@@ -704,7 +704,8 @@ fn serve(
     }
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .and_then(|listener| Ok((listener.local_addr()?.port(), listener)));
-    let (port, listener) = listener.context("เปิดพอร์ตบนคอมไม่ได้ รีสตาร์ตคอมแล้วลองอีกครั้ง")?;
+    let (port, listener) =
+        listener.context("เปิดพอร์ตบนคอมไม่ได้ รีสตาร์ตคอม (เลือก Restart ไม่ใช่ปิดแล้วเปิด) แล้วลองอีกครั้ง")?;
     // Before the entry is made: a call that seems to fail may still have made it. The port
     // stays taken until the entry is gone, so it never leads to another program.
     let _cleanup = Cleanup { adb, serial, port };

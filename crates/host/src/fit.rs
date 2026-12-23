@@ -17,7 +17,7 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use windows::core::{HSTRING, Owned, PCWSTR, w};
 
-use crate::vdd::{self, VddError};
+use crate::vdd::{self, RestartError, VddError};
 
 /// Its keys `0` to `4` hold one size each. Another program may have added some.
 const SIZES_KEY: &str = r"SOFTWARE\Parsec\vdd";
@@ -26,6 +26,18 @@ const HZ: u32 = 60;
 const SIDE: std::ops::RangeInclusive<u32> = 640..=4096;
 /// More than the other copy can take, unless Windows never answers it.
 const ADMIN_TIMEOUT: Duration = Duration::from_secs(60);
+
+// Where something can fail, as in `Fault::step`.
+/// The window starts the other copy.
+const START: u16 = 1;
+const LOOK_FOR_USERS: u16 = 3;
+const READ: u16 = 4;
+const WRITE: u16 = 5;
+const DISABLE: u16 = 6;
+const ENABLE: u16 = 7;
+const RUN: u16 = 8;
+/// The window waits for the other copy.
+const WAIT: u16 = 9;
 
 /// Width, height and refresh rate of each additional size.
 type Slots = [Option<(u32, u32, u32)>; 5];
@@ -38,14 +50,53 @@ pub enum FitError {
     /// Another program has a display of the driver, which would go away.
     InUse,
     Full,
-    /// For a reason that the user can do nothing about.
-    Failed,
-    /// The size was added, but the driver does not know it yet.
-    NotRestarted,
+    /// For a reason that the user can do nothing about. The size was not added.
+    Failed(Fault),
+    /// The size was added, but the driver runs on without it.
+    KeepsOldSizes(Fault),
+    /// The size was added, but the driver is disabled now.
+    LeftDisabled(Fault),
+    /// The size was added, but the driver does not work now.
+    NotRestarted(Fault),
+}
+
+/// Where fitting the display failed. The other copy has no console, so this is all that can
+/// be known about it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Fault {
+    step: u16,
+    /// From Windows: a `CONFIGRET` or the problem of the device for the driver's steps,
+    /// otherwise the low half of an `HRESULT`, which is a Win32 code. 0 if there is none.
+    code: u16,
+}
+
+impl Fault {
+    fn new(step: u16, code: u32) -> Fault {
+        Fault {
+            step,
+            code: code as u16,
+        }
+    }
+
+    fn packed(self) -> u32 {
+        u32::from(self.step) << 16 | u32::from(self.code)
+    }
+
+    fn windows(step: u16, e: &windows::core::Error) -> Fault {
+        Fault::new(step, e.code().0 as u32)
+    }
+}
+
+impl fmt::Display for Fault {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "(รหัส {}-{})", self.step, self.code)
+    }
 }
 
 impl fmt::Display for FitError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        // Shutting down and switching on can bring back the driver as it was.
+        const RESTART: &str = "รีสตาร์ตคอม (เลือก Restart ไม่ใช่ปิดแล้วเปิด)";
         f.write_str(match self {
             FitError::Declined => "ไม่ได้ปรับขนาด ใช้ต่อได้ตามปกติแต่จะมีแถบดำ",
             FitError::NotInstalled => return VddError::NotInstalled.fmt(f),
@@ -56,10 +107,29 @@ impl fmt::Display for FitError {
             FitError::Full => {
                 "มีแถบดำ เพราะไดรเวอร์จอเสมือนมีขนาดที่เพิ่มไว้ครบ 5 ขนาดแล้ว จึงเพิ่มขนาดที่พอดีไม่ได้"
             }
-            FitError::Failed => "ปรับขนาดไม่สำเร็จ ใช้ต่อได้ตามปกติแต่จะมีแถบดำ",
-            FitError::NotRestarted => {
-                "เพิ่มขนาดจอแล้ว แต่ไดรเวอร์จอเสมือนเริ่มใหม่ไม่สำเร็จ \
-                รีสตาร์ตคอม แล้วกด \"เริ่ม\" อีกครั้ง"
+            FitError::Failed(fault) => {
+                return write!(f, "ปรับขนาดไม่สำเร็จ {fault} ใช้ต่อได้ตามปกติแต่จะมีแถบดำ");
+            }
+            FitError::KeepsOldSizes(fault) => {
+                return write!(
+                    f,
+                    "เพิ่มขนาดจอแล้ว แต่ไดรเวอร์จอเสมือนยังใช้ขนาดชุดเดิม {fault} \
+                    ใช้ต่อได้ตามปกติแต่จะมีแถบดำ ถ้าต้องการให้พอดีจอ ให้{RESTART}"
+                );
+            }
+            FitError::LeftDisabled(fault) => {
+                return write!(
+                    f,
+                    "เพิ่มขนาดจอแล้ว แต่ไดรเวอร์จอเสมือนเริ่มใหม่ไม่สำเร็จ และตอนนี้ถูกปิดอยู่ {fault} \
+                    {RESTART} แล้วกด \"เริ่ม\" อีกครั้ง ระหว่างนี้ใช้แบบแสดงซ้ำได้"
+                );
+            }
+            FitError::NotRestarted(fault) => {
+                return write!(
+                    f,
+                    "เพิ่มขนาดจอแล้ว แต่ไดรเวอร์จอเสมือนเริ่มใหม่ไม่สำเร็จ {fault} \
+                    {RESTART} แล้วกด \"เริ่ม\" อีกครั้ง ระหว่างนี้ใช้แบบแสดงซ้ำได้"
+                );
             }
         })
     }
@@ -68,25 +138,39 @@ impl fmt::Display for FitError {
 impl std::error::Error for FitError {}
 
 impl FitError {
-    /// How the other copy of this program tells the window. 1 is for wrong arguments, and
-    /// 101 for a panic.
-    const EXIT_CODES: [(u8, FitError); 5] = [
-        (10, FitError::NotInstalled),
-        (11, FitError::InUse),
-        (12, FitError::Full),
-        (13, FitError::Failed),
-        (14, FitError::NotRestarted),
-    ];
+    /// The thread that waits for the other copy panicked.
+    pub const PANICKED: FitError = FitError::Failed(Fault {
+        step: START,
+        code: 101,
+    });
 
-    pub fn exit_code(self) -> u8 {
-        let code = Self::EXIT_CODES.iter().find(|(_, error)| *error == self);
-        code.map_or(1, |(code, _)| *code)
+    /// How the other copy of this program tells the window: the step in the high half and the
+    /// code in the low one. Without a step, 1 is for wrong arguments and 101 for a panic.
+    pub fn exit_code(self) -> u32 {
+        match self {
+            FitError::NotInstalled => 10,
+            FitError::InUse => 11,
+            FitError::Full => 12,
+            FitError::Failed(fault)
+            | FitError::KeepsOldSizes(fault)
+            | FitError::LeftDisabled(fault)
+            | FitError::NotRestarted(fault) => fault.packed(),
+            // Only the window can know this.
+            FitError::Declined => 1,
+        }
     }
 
-    fn from_exit_code(code: u32) -> FitError {
-        let mut codes = Self::EXIT_CODES.iter();
-        let error = codes.find(|(known, _)| u32::from(*known) == code);
-        error.map_or(FitError::Failed, |(_, error)| *error)
+    pub fn from_exit_code(exit_code: u32) -> FitError {
+        let fault = Fault::new((exit_code >> 16) as u16, exit_code);
+        match (exit_code, fault.step) {
+            (10, _) => FitError::NotInstalled,
+            (11, _) => FitError::InUse,
+            (12, _) => FitError::Full,
+            (_, DISABLE) => FitError::KeepsOldSizes(fault),
+            (_, ENABLE) => FitError::LeftDisabled(fault),
+            (_, RUN) => FitError::NotRestarted(fault),
+            _ => FitError::Failed(fault),
+        }
     }
 }
 
@@ -97,7 +181,9 @@ pub enum Remedy {
     Add((u32, u32)),
     /// All places for additional sizes are taken.
     Full,
-    /// Nothing. The driver was given the size before, or the size is not allowed.
+    /// Restarting the PC, perhaps: the driver was given this size before.
+    Registered,
+    /// Nothing: the size is not allowed, or nobody can tell which ones there are.
     Nothing,
 }
 
@@ -112,7 +198,7 @@ fn remedy_in(slots: &windows::core::Result<Slots>, window: (u32, u32)) -> Remedy
     };
     match choose_slots(slots, size) {
         None => Remedy::Full,
-        Some(same) if same == *slots => Remedy::Nothing,
+        Some(same) if same == *slots => Remedy::Registered,
         Some(_) => Remedy::Add(size),
     }
 }
@@ -258,7 +344,12 @@ fn check_driver() -> Result<(), FitError> {
         Ok(true) => Err(FitError::InUse),
         Err(e) => {
             eprintln!("cannot tell whether the driver is in use: {e:#}");
-            Err(FitError::Failed)
+            let code = e.downcast_ref::<windows::core::Error>();
+            Err(FitError::Failed(
+                code.map_or(Fault::new(LOOK_FOR_USERS, 0), |e| {
+                    Fault::windows(LOOK_FOR_USERS, e)
+                }),
+            ))
         }
     }
 }
@@ -269,30 +360,36 @@ fn add_size_in(
     path: &str,
     size: (u32, u32),
     check_driver: impl FnOnce() -> Result<(), FitError>,
-    restart: impl FnOnce() -> anyhow::Result<()>,
+    restart: impl FnOnce() -> Result<(), RestartError>,
 ) -> Result<(), FitError> {
-    let failed = |e| {
-        eprintln!("cannot change the driver's sizes: {e}");
-        FitError::Failed
+    let failed = |step| {
+        move |e| {
+            eprintln!("cannot change the driver's sizes: {e}");
+            FitError::Failed(Fault::windows(step, &e))
+        }
     };
     check_driver()?;
-    let current = read_slots(root, path).map_err(failed)?;
+    let current = read_slots(root, path).map_err(failed(READ))?;
     let slots = choose_slots(&current, size).ok_or(FitError::Full)?;
     for (index, slot) in slots.into_iter().enumerate() {
         if let Some(size) = slot.filter(|_| slot != current[index]) {
-            write_slot(root, path, index, size).map_err(failed)?;
+            write_slot(root, path, index, size).map_err(failed(WRITE))?;
         }
     }
-    restart().map_err(|e| {
-        eprintln!("cannot restart the driver: {e:#}");
-        FitError::NotRestarted
+    restart().map_err(|e| match e {
+        RestartError::StillRunning(code) => FitError::KeepsOldSizes(Fault::new(DISABLE, code)),
+        RestartError::Disabled(code) => FitError::LeftDisabled(Fault::new(ENABLE, code)),
+        RestartError::NotStarted(code) => FitError::NotRestarted(Fault::new(RUN, code)),
     })
 }
 
 /// Has another copy of this program do `add_size`. Windows asks the user first, in front of
 /// the window `owner`. Returns when that copy has ended.
 pub fn add_size_as_admin(size: (u32, u32), owner: Option<HWND>) -> Result<(), FitError> {
-    let program = std::env::current_exe().map_err(|_| FitError::Failed)?;
+    let program = std::env::current_exe().map_err(|e| {
+        let code = e.raw_os_error().unwrap_or_default();
+        FitError::Failed(Fault::new(START, code as u32))
+    })?;
     let arguments = format!("--fit-display {}x{}", size.0, size.1);
     match run(w!("runas"), &program, &arguments, owner, ADMIN_TIMEOUT)? {
         0 => Ok(()),
@@ -314,7 +411,7 @@ fn run(
             return FitError::Declined;
         }
         eprintln!("cannot run {}: {e}", program.display());
-        FitError::Failed
+        FitError::Failed(Fault::windows(START, &e))
     };
     let (file, parameters) = (HSTRING::from(program), HSTRING::from(arguments));
     let mut info = SHELLEXECUTEINFOW {
@@ -339,12 +436,13 @@ fn run(
     };
     started.map_err(failed)?;
     if info.hProcess.is_invalid() {
-        return Err(FitError::Failed);
+        return Err(FitError::Failed(Fault::new(START, 0)));
     }
     // SAFETY: the handle is new, and nobody else closes it.
     let process: Owned<HANDLE> = unsafe { Owned::new(info.hProcess) };
-    if unsafe { WaitForSingleObject(*process, timeout.as_millis() as u32) } != WAIT_OBJECT_0 {
-        return Err(FitError::NotRestarted);
+    let waited = unsafe { WaitForSingleObject(*process, timeout.as_millis() as u32) };
+    if waited != WAIT_OBJECT_0 {
+        return Err(FitError::NotRestarted(Fault::new(WAIT, waited.0)));
     }
     let mut code = 0;
     unsafe { GetExitCodeProcess(*process, &mut code) }.map_err(failed)?;
@@ -355,6 +453,8 @@ fn run(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
 
     const SIZE: (u32, u32) = (1528, 720);
     const OTHER: Option<(u32, u32, u32)> = Some((1234, 566, 75));
@@ -431,7 +531,7 @@ mod tests {
         assert_eq!(remedy_in(&free, (480, 800)), Remedy::Nothing);
 
         let there = Ok([OTHER, Some((1528, 720, 60)), None, None, None]);
-        assert_eq!(remedy_in(&there, (720, 1528)), Remedy::Nothing);
+        assert_eq!(remedy_in(&there, (720, 1528)), Remedy::Registered);
         assert_eq!(remedy_in(&Ok([OTHER; 5]), SIZE), Remedy::Full);
         let unreadable = Err(ERROR_CANCELLED.into());
         assert_eq!(remedy_in(&unreadable, SIZE), Remedy::Nothing);
@@ -439,12 +539,34 @@ mod tests {
 
     #[test]
     fn exit_codes_say_what_went_wrong() {
-        for (_, error) in FitError::EXIT_CODES {
-            assert_eq!(FitError::from_exit_code(error.exit_code().into()), error);
+        let fault = Fault::new;
+        for error in [
+            FitError::NotInstalled,
+            FitError::InUse,
+            FitError::Full,
+            FitError::Failed(fault(LOOK_FOR_USERS, 0)),
+            FitError::Failed(fault(READ, 5)),
+            FitError::Failed(fault(WRITE, 5)),
+            FitError::KeepsOldSizes(fault(DISABLE, 23)),
+            FitError::LeftDisabled(fault(ENABLE, 34)),
+            FitError::NotRestarted(fault(RUN, 0)),
+        ] {
+            assert_eq!(FitError::from_exit_code(error.exit_code()), error);
         }
-        for unknown in [1, 101, 0xc000_0005] {
-            assert_eq!(FitError::from_exit_code(unknown), FitError::Failed);
+        let refused = FitError::KeepsOldSizes(fault(DISABLE, 23));
+        assert_eq!(refused.exit_code(), 6 << 16 | 23);
+        // Wrong arguments, a panic and a crash. Success is never taken for one of them.
+        for (code, text) in [(1, "0-1"), (101, "0-101"), (0xc000_0005, "49152-5")] {
+            let error = FitError::from_exit_code(code);
+            assert!(matches!(error, FitError::Failed(_)), "{error:?}");
+            assert!(error.to_string().contains(&format!("(รหัส {text})")));
         }
+    }
+
+    #[test]
+    fn a_fault_has_the_code_of_the_error() {
+        let denied = windows::core::Error::from(ERROR_ACCESS_DENIED);
+        assert_eq!(Fault::windows(WRITE, &denied).to_string(), "(รหัส 5-5)");
     }
 
     #[test]
@@ -463,10 +585,21 @@ mod tests {
                 FitError::Full,
                 "มีแถบดำ เพราะไดรเวอร์จอเสมือนมีขนาดที่เพิ่มไว้ครบ 5 ขนาดแล้ว จึงเพิ่มขนาดที่พอดีไม่ได้",
             ),
-            (FitError::Failed, "ปรับขนาดไม่สำเร็จ ใช้ต่อได้ตามปกติแต่จะมีแถบดำ"),
             (
-                FitError::NotRestarted,
-                "เพิ่มขนาดจอแล้ว แต่ไดรเวอร์จอเสมือนเริ่มใหม่ไม่สำเร็จ รีสตาร์ตคอม แล้วกด \"เริ่ม\" อีกครั้ง",
+                FitError::Failed(Fault::new(WRITE, 5)),
+                "ปรับขนาดไม่สำเร็จ (รหัส 5-5) ใช้ต่อได้ตามปกติแต่จะมีแถบดำ",
+            ),
+            (
+                FitError::KeepsOldSizes(Fault::new(DISABLE, 23)),
+                "เพิ่มขนาดจอแล้ว แต่ไดรเวอร์จอเสมือนยังใช้ขนาดชุดเดิม (รหัส 6-23) ใช้ต่อได้ตามปกติแต่จะมีแถบดำ ถ้าต้องการให้พอดีจอ ให้รีสตาร์ตคอม (เลือก Restart ไม่ใช่ปิดแล้วเปิด)",
+            ),
+            (
+                FitError::LeftDisabled(Fault::new(ENABLE, 34)),
+                "เพิ่มขนาดจอแล้ว แต่ไดรเวอร์จอเสมือนเริ่มใหม่ไม่สำเร็จ และตอนนี้ถูกปิดอยู่ (รหัส 7-34) รีสตาร์ตคอม (เลือก Restart ไม่ใช่ปิดแล้วเปิด) แล้วกด \"เริ่ม\" อีกครั้ง ระหว่างนี้ใช้แบบแสดงซ้ำได้",
+            ),
+            (
+                FitError::NotRestarted(Fault::new(RUN, 10)),
+                "เพิ่มขนาดจอแล้ว แต่ไดรเวอร์จอเสมือนเริ่มใหม่ไม่สำเร็จ (รหัส 8-10) รีสตาร์ตคอม (เลือก Restart ไม่ใช่ปิดแล้วเปิด) แล้วกด \"เริ่ม\" อีกครั้ง ระหว่างนี้ใช้แบบแสดงซ้ำได้",
             ),
         ] {
             assert_eq!(error.to_string(), text);
@@ -514,7 +647,7 @@ mod tests {
         fn add(
             &self,
             check_driver: impl FnOnce() -> Result<(), FitError>,
-            restart: impl FnOnce() -> anyhow::Result<()>,
+            restart: impl FnOnce() -> Result<(), RestartError>,
         ) -> Result<(), FitError> {
             add_size_in(HKEY_CURRENT_USER, &self.0, SIZE, check_driver, restart)
         }
@@ -596,9 +729,23 @@ mod tests {
     #[test]
     fn says_so_if_the_driver_does_not_restart() {
         let key = TestKey::new("restart");
-        let result = key.add(|| Ok(()), || anyhow::bail!("a test"));
-        assert_eq!(result, Err(FitError::NotRestarted));
-        assert_eq!(key.slots()[0], Some((1528, 720, 60)));
+        for (left, expected) in [
+            (
+                RestartError::StillRunning(23),
+                FitError::KeepsOldSizes(Fault::new(DISABLE, 23)),
+            ),
+            (
+                RestartError::Disabled(34),
+                FitError::LeftDisabled(Fault::new(ENABLE, 34)),
+            ),
+            (
+                RestartError::NotStarted(10),
+                FitError::NotRestarted(Fault::new(RUN, 10)),
+            ),
+        ] {
+            assert_eq!(key.add(|| Ok(()), || Err(left)), Err(expected));
+            assert_eq!(key.slots()[0], Some((1528, 720, 60)));
+        }
     }
 
     /// Without asking for more rights, which only the user can give.
@@ -610,11 +757,17 @@ mod tests {
         let long = Duration::from_secs(20);
         assert_eq!(exit("/c exit 12", long), Ok(12));
         assert_eq!(exit("/c exit 0", long), Ok(0));
+        // More than the 8 bits of other systems.
+        let refused = FitError::KeepsOldSizes(Fault::new(DISABLE, 23));
+        let arguments = format!("/c exit {}", refused.exit_code());
+        assert_eq!(exit(&arguments, long), Ok(refused.exit_code()));
         // Ends by itself soon after.
         let slow = exit("/c ping -n 2 127.0.0.1", Duration::from_millis(50));
-        assert_eq!(slow, Err(FitError::NotRestarted));
+        let timeout = Fault::new(WAIT, 258);
+        assert_eq!(slow, Err(FitError::NotRestarted(timeout)));
 
         let missing = run(w!("open"), Path::new(r"C:\no such.exe"), "", None, long);
-        assert_eq!(missing, Err(FitError::Failed));
+        let not_found = Fault::new(START, 2);
+        assert_eq!(missing, Err(FitError::Failed(not_found)));
     }
 }

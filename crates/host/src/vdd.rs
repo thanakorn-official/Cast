@@ -57,9 +57,11 @@ const GPU_TIMEOUT: Duration = Duration::from_secs(1);
 /// Between attempts to extend the desktop, which can fail while Windows is still busy.
 const EXTEND_INTERVAL: Duration = Duration::from_secs(1);
 const CHECK_INTERVAL: Duration = Duration::from_millis(20);
-/// For programs to close the driver, such as this one after its last display.
-const DISABLE_TIMEOUT: Duration = Duration::from_secs(5);
-const ENABLE_TIMEOUT: Duration = Duration::from_secs(10);
+/// For each step of restarting the driver. Programs may still have to close it, such as this
+/// one after its last display.
+const RESTART_TIMEOUT: Duration = Duration::from_secs(8);
+/// Between attempts at such a step. Each one asks the whole system.
+const RESTART_INTERVAL: Duration = Duration::from_millis(400);
 
 const GONE: &str = "จอเสริมหายไป (ถูกปิดใน Windows หรือไดรเวอร์เอาออก) กด \"เริ่ม\" อีกครั้ง";
 const NOT_EXTENDED: &str =
@@ -83,7 +85,8 @@ impl fmt::Display for VddError {
             }
             VddError::NotWorking(reason) => write!(
                 f,
-                "ไดรเวอร์จอเสมือน Parsec ไม่ทำงาน ({reason}) เปิดคอมใหม่แล้วลองอีกครั้ง \
+                "ไดรเวอร์จอเสมือน Parsec ไม่ทำงาน ({reason}) \
+                รีสตาร์ตคอม (เลือก Restart ไม่ใช่ปิดแล้วเปิด) แล้วลองอีกครั้ง \
                 ถ้ายังไม่ได้ให้ติดตั้งไดรเวอร์ใหม่ หรือใช้แบบแสดงซ้ำจอหลักแทน"
             ),
         }
@@ -543,45 +546,107 @@ pub(crate) fn is_in_use() -> anyhow::Result<bool> {
     Ok(!displays::connected(MONITOR_ID)?.is_empty())
 }
 
-/// Restarts the driver, and nothing else, so that it reads its sizes again. This takes
-/// administrator rights and closes all of its displays. Returns when it can be used again.
-pub(crate) fn restart() -> anyhow::Result<()> {
-    let device = installed_device(HARDWARE_ID).context("the driver is not installed")?;
-    // Until the PC restarts at the latest, because `CM_DISABLE_PERSIST` is not there.
-    // Windows refuses while a program still has the driver open.
-    until_done(DISABLE_TIMEOUT, || unsafe {
-        CM_Disable_DevNode(device, CM_DISABLE_UI_NOT_OK)
-    })
-    .context("disabling")?;
-    until_done(ENABLE_TIMEOUT, || unsafe { CM_Enable_DevNode(device, 0) }).context("enabling")?;
-    let deadline = Instant::now() + ENABLE_TIMEOUT;
-    while interface_path(&INTERFACE).is_none() {
-        ensure!(Instant::now() < deadline, "it does not start");
-        thread::sleep(CHECK_INTERVAL);
-    }
-    Ok(())
+/// How the driver was left when it could not be restarted, with the last code from Windows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RestartError {
+    /// It was not disabled, and runs with its old sizes.
+    StillRunning(u32),
+    /// It was not enabled again.
+    Disabled(u32),
+    /// It was enabled, but does not work. The code is the problem that Windows has with it.
+    NotStarted(u32),
 }
 
-/// Calls `change` until it succeeds, but not for longer than `timeout`.
-fn until_done(timeout: Duration, change: impl Fn() -> CONFIGRET) -> anyhow::Result<()> {
+/// Restarts the driver, and nothing else, so that it reads its sizes again. This takes
+/// administrator rights and closes all of its displays. Returns when it can be used again.
+pub(crate) fn restart() -> Result<(), RestartError> {
+    let device = installed_device(HARDWARE_ID);
+    let device = device.ok_or(RestartError::NotStarted(CR_NO_SUCH_DEVNODE.0))?;
+    restart_device(&Adapter(device), RESTART_TIMEOUT, RESTART_INTERVAL)
+}
+
+/// What restarting the driver takes.
+trait Restartable {
+    fn disable(&self) -> CONFIGRET;
+    fn enable(&self) -> CONFIGRET;
+    fn runs(&self) -> bool;
+    /// Why it does not run.
+    fn problem(&self) -> u32;
+}
+
+/// The driver's adapter.
+struct Adapter(u32);
+
+impl Restartable for Adapter {
+    /// Not for good, because `CM_DISABLE_PERSIST` is not there. Windows refuses while a
+    /// program still has the driver open.
+    fn disable(&self) -> CONFIGRET {
+        unsafe { CM_Disable_DevNode(self.0, CM_DISABLE_UI_NOT_OK) }
+    }
+
+    fn enable(&self) -> CONFIGRET {
+        unsafe { CM_Enable_DevNode(self.0, 0) }
+    }
+
+    fn runs(&self) -> bool {
+        interface_path(&INTERFACE).is_some()
+    }
+
+    fn problem(&self) -> u32 {
+        problem_of(self.0)
+    }
+}
+
+/// Each of the three steps takes no longer than `timeout`, unless Windows does not answer.
+fn restart_device(
+    device: &impl Restartable,
+    timeout: Duration,
+    interval: Duration,
+) -> Result<(), RestartError> {
+    let disabled = until_done(timeout, interval, || device.disable());
+    // Whatever the answer was: Windows may have disabled it all the same, or do so later.
+    let enabled = until_done(timeout, interval, || device.enable());
+    let deadline = Instant::now() + timeout;
+    while enabled.is_ok() && !device.runs() && Instant::now() < deadline {
+        thread::sleep(interval);
+    }
+    match (device.runs(), disabled, enabled) {
+        // After it was disabled, it runs only if it has started again.
+        (true, Ok(()), _) => Ok(()),
+        (true, Err(refusal), _) => Err(RestartError::StillRunning(refusal.0)),
+        (false, _, Err(refusal)) => Err(RestartError::Disabled(refusal.0)),
+        (false, _, Ok(())) => Err(RestartError::NotStarted(device.problem())),
+    }
+}
+
+/// Calls `change` until it succeeds, but not for longer than `timeout`. Fails with the last
+/// answer.
+fn until_done(
+    timeout: Duration,
+    interval: Duration,
+    change: impl Fn() -> CONFIGRET,
+) -> Result<(), CONFIGRET> {
     let deadline = Instant::now() + timeout;
     loop {
         match change() {
             CR_SUCCESS => return Ok(()),
-            // Asking again does not help.
-            CR_ACCESS_DENIED => bail!("no administrator rights"),
-            e => ensure!(Instant::now() < deadline, "error {}", e.0),
+            // Asking again does not help against these two.
+            refusal @ (CR_ACCESS_DENIED | CR_NEED_RESTART) => return Err(refusal),
+            refusal if Instant::now() >= deadline => return Err(refusal),
+            _ => thread::sleep(interval),
         }
-        thread::sleep(CHECK_INTERVAL);
     }
 }
 
 /// The problem that Windows has with the installed driver, or `None` if it is not installed.
 fn installed_problem(hardware_id: &str) -> Option<u32> {
-    let device = installed_device(hardware_id)?;
+    installed_device(hardware_id).map(problem_of)
+}
+
+fn problem_of(device: u32) -> u32 {
     let (mut status, mut problem) = Default::default();
     unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, device, 0) };
-    Some(problem.0)
+    problem.0
 }
 
 /// The driver's adapter, whether it works or not.
@@ -630,7 +695,7 @@ fn strings(list: &[u16]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use windows::Win32::Foundation::E_FAIL;
     use windows::Win32::Graphics::Dxgi::*;
 
@@ -749,17 +814,110 @@ mod tests {
         let calls = Cell::new(0);
         let change = |answers: &'static [CONFIGRET]| {
             calls.set(0);
-            until_done(Duration::from_millis(100), || {
-                calls.set(calls.get() + 1);
-                answers[answers.len().min(calls.get()) - 1]
-            })
+            until_done(
+                Duration::from_millis(100),
+                Duration::from_millis(10),
+                || {
+                    calls.set(calls.get() + 1);
+                    answers[answers.len().min(calls.get()) - 1]
+                },
+            )
         };
-        change(&[CR_REMOVE_VETOED, CR_REMOVE_VETOED, CR_SUCCESS]).unwrap();
+        let start = Instant::now();
+        assert_eq!(
+            change(&[CR_REMOVE_VETOED, CR_REMOVE_VETOED, CR_SUCCESS]),
+            Ok(())
+        );
         assert_eq!(calls.get(), 3);
-        assert!(change(&[CR_REMOVE_VETOED]).is_err());
-        assert!(calls.get() > 1);
-        assert!(change(&[CR_ACCESS_DENIED]).is_err());
-        assert_eq!(calls.get(), 1);
+        assert!(
+            start.elapsed() >= Duration::from_millis(20),
+            "asks too fast"
+        );
+        assert_eq!(change(&[CR_REMOVE_VETOED]), Err(CR_REMOVE_VETOED));
+        assert!((2..=11).contains(&calls.get()), "{}", calls.get());
+        // Asking for these again would change nothing.
+        for answer in [CR_ACCESS_DENIED, CR_NEED_RESTART] {
+            calls.set(0);
+            let result = until_done(SETTLE_TIMEOUT, Duration::from_millis(10), || {
+                calls.set(calls.get() + 1);
+                answer
+            });
+            assert_eq!((result, calls.get()), (Err(answer), 1));
+        }
+    }
+
+    /// Windows' answers, and whether the driver runs in the end.
+    struct FakeAdapter {
+        disable: CONFIGRET,
+        enable: CONFIGRET,
+        runs: bool,
+        /// Every step that was asked for.
+        steps: RefCell<Vec<&'static str>>,
+    }
+
+    impl Restartable for FakeAdapter {
+        fn disable(&self) -> CONFIGRET {
+            self.steps.borrow_mut().push("disable");
+            self.disable
+        }
+
+        fn enable(&self) -> CONFIGRET {
+            self.steps.borrow_mut().push("enable");
+            self.enable
+        }
+
+        fn runs(&self) -> bool {
+            self.runs
+        }
+
+        fn problem(&self) -> u32 {
+            10
+        }
+    }
+
+    #[test]
+    fn a_driver_is_enabled_whatever_disabling_said() {
+        use RestartError::*;
+        const NO: CONFIGRET = CR_REMOVE_VETOED;
+        const HALF: CONFIGRET = CR_NEED_RESTART;
+        const YES: CONFIGRET = CR_SUCCESS;
+        for (disable, enable, runs, expected) in [
+            (YES, YES, true, Ok(())),
+            // It cannot run after it was disabled without having started again.
+            (YES, HALF, true, Ok(())),
+            (NO, YES, true, Err(StillRunning(NO.0))),
+            (NO, NO, true, Err(StillRunning(NO.0))),
+            (HALF, YES, true, Err(StillRunning(HALF.0))),
+            (YES, NO, false, Err(Disabled(NO.0))),
+            (HALF, HALF, false, Err(Disabled(HALF.0))),
+            (NO, NO, false, Err(Disabled(NO.0))),
+            (YES, YES, false, Err(NotStarted(10))),
+            (NO, YES, false, Err(NotStarted(10))),
+        ] {
+            let adapter = FakeAdapter {
+                disable,
+                enable,
+                runs,
+                steps: RefCell::default(),
+            };
+            let (timeout, interval) = (Duration::from_millis(50), Duration::from_millis(10));
+            let start = Instant::now();
+            let result = restart_device(&adapter, timeout, interval);
+            assert_eq!(result, expected, "{disable:?} {enable:?} {runs}");
+            assert!(start.elapsed() < 6 * timeout, "{:?}", start.elapsed());
+            let steps = adapter.steps.into_inner();
+            assert_eq!(steps.first(), Some(&"disable"));
+            assert_eq!(steps.last(), Some(&"enable"), "{disable:?}");
+        }
+    }
+
+    #[test]
+    fn says_how_to_restart_the_pc() {
+        let text = not_working("x").to_string();
+        assert!(
+            text.contains("(x) รีสตาร์ตคอม (เลือก Restart ไม่ใช่ปิดแล้วเปิด) แล้วลองอีกครั้ง"),
+            "{text}"
+        );
     }
 
     #[test]

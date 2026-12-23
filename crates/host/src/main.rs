@@ -88,7 +88,8 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("{e}");
-                e.exit_code().into()
+                // An `ExitCode` has no room for the reason.
+                std::process::exit(e.exit_code() as i32)
             }
         },
         Command::Window | Command::Usage => {
