@@ -348,7 +348,7 @@ fn texture_of(frame: &Direct3D11CaptureFrame) -> windows::core::Result<ID3D11Tex
     }
 }
 
-fn adapter_of(monitor: HMONITOR) -> anyhow::Result<IDXGIAdapter1> {
+pub(crate) fn adapter_of(monitor: HMONITOR) -> anyhow::Result<IDXGIAdapter1> {
     let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1()? };
     let adapters = (0..).map_while(|i| unsafe { factory.EnumAdapters1(i) }.ok());
     for adapter in adapters {

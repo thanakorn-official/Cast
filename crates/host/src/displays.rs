@@ -1,0 +1,400 @@
+//! The displays that Windows shows its desktop on, and what is connected.
+
+use std::thread;
+use std::time::Duration;
+
+use anyhow::{Context, bail, ensure};
+use windows::Win32::Devices::Display::*;
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, LPARAM, LUID, RECT, WIN32_ERROR};
+use windows::Win32::Graphics::Gdi::*;
+use windows::core::{BOOL, HSTRING};
+
+use crate::layout::letterbox;
+
+/// What a stream shows. More would only cost time.
+const REFRESH_RATE: u32 = 60;
+/// While Windows rearranges the displays, its lists do not agree with each other.
+const ATTEMPTS: u32 = 20;
+const ATTEMPT_INTERVAL: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Turn {
+    Landscape,
+    Portrait,
+}
+
+/// A size that a display offers, before it is turned: never taller than wide.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Mode {
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The mode and direction that fill `window` best: the least black, then the closest number
+/// of pixels.
+pub fn best_mode(modes: &[Mode], window: (u32, u32)) -> Option<(Mode, Turn)> {
+    let turn = if window.0 >= window.1 {
+        Turn::Landscape
+    } else {
+        Turn::Portrait
+    };
+    let area = |(width, height): (u32, u32)| u64::from(width) * u64::from(height);
+    let badness = |mode: &Mode| {
+        let picture = letterbox(mode.turned(turn), window);
+        let black = area(window).saturating_sub(area((picture.w, picture.h)));
+        let pixels = area((mode.width, mode.height));
+        (black, pixels.abs_diff(area(window)))
+    };
+    let best = modes.iter().copied().min_by_key(badness)?;
+    Some((best, turn))
+}
+
+impl Mode {
+    /// The size on the desktop.
+    pub(crate) fn turned(self, turn: Turn) -> (u32, u32) {
+        match turn {
+            Turn::Landscape => (self.width, self.height),
+            Turn::Portrait => (self.height, self.width),
+        }
+    }
+}
+
+/// A display that is part of the desktop. All sizes are in real pixels, whatever the scale.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Display {
+    /// Such as `\\.\DISPLAY1`.
+    pub name: String,
+    /// Its `HMONITOR`, which can be a different one after any change to the displays.
+    pub monitor: isize,
+    pub size: (u32, u32),
+    pub origin: (i32, i32),
+    pub primary: bool,
+}
+
+/// The displays that make up the desktop now.
+pub fn attached() -> anyhow::Result<Vec<Display>> {
+    for _ in 0..ATTEMPTS {
+        if let Some(displays) = try_attached() {
+            return Ok(displays);
+        }
+        thread::sleep(ATTEMPT_INTERVAL);
+    }
+    bail!("อ่านรายชื่อจอจาก Windows ไม่ได้ ลองอีกครั้ง")
+}
+
+/// `None` in the middle of a change.
+fn try_attached() -> Option<Vec<Display>> {
+    let monitors = monitors();
+    let mut displays = Vec::new();
+    for i in 0.. {
+        let mut device = DISPLAY_DEVICEW {
+            cb: size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        if !unsafe { EnumDisplayDevicesW(None, i, &mut device, 0) }.as_bool() {
+            break;
+        }
+        let has = |flag| device.StateFlags.contains(flag);
+        if !has(DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) {
+            continue;
+        }
+        let name = text(&device.DeviceName);
+        let (_, monitor) = monitors.iter().find(|(of, _)| *of == name)?;
+        let mode = settings(&name, ENUM_CURRENT_SETTINGS)?;
+        let position = unsafe { mode.Anonymous1.Anonymous2.dmPosition };
+        displays.push(Display {
+            name,
+            monitor: *monitor,
+            size: (mode.dmPelsWidth, mode.dmPelsHeight),
+            origin: (position.x, position.y),
+            primary: has(DISPLAY_DEVICE_PRIMARY_DEVICE),
+        });
+    }
+    (!displays.is_empty()).then_some(displays)
+}
+
+/// The name and the `HMONITOR` of each display.
+fn monitors() -> Vec<(String, isize)> {
+    unsafe extern "system" fn add(monitor: HMONITOR, _: HDC, _: *mut RECT, list: LPARAM) -> BOOL {
+        // SAFETY: this is the list below, which nothing else uses meanwhile.
+        let list = unsafe { &mut *(list.0 as *mut Vec<(String, isize)>) };
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        if unsafe { GetMonitorInfoW(monitor, (&raw mut info).cast()) }.as_bool() {
+            list.push((text(&info.szDevice), monitor.0 as isize));
+        }
+        true.into()
+    }
+    let mut list = Vec::new();
+    let pointer = LPARAM(&raw mut list as isize);
+    // Without the ones that failed, the caller finds a display missing.
+    _ = unsafe { EnumDisplayMonitors(None, None, Some(add), pointer) };
+    list
+}
+
+/// The current mode of the display `name`, or the one with this number.
+fn settings(name: &str, number: ENUM_DISPLAY_SETTINGS_MODE) -> Option<DEVMODEW> {
+    let mut mode = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    let found = unsafe {
+        EnumDisplaySettingsExW(
+            &HSTRING::from(name),
+            number,
+            &mut mode,
+            ENUM_DISPLAY_SETTINGS_FLAGS(0),
+        )
+    };
+    found.as_bool().then_some(mode)
+}
+
+/// The modes that the display `name` offers, each once.
+pub(crate) fn modes(name: &str) -> Vec<Mode> {
+    let mut modes = Vec::new();
+    for (mode, _) in offers(name) {
+        if !modes.contains(&mode) {
+            modes.push(mode);
+        }
+    }
+    modes
+}
+
+/// Gives the display `name` a mode that it offers, until the displays change again. The
+/// primary display is refused.
+pub(crate) fn set_mode(name: &str, mode: Mode, turn: Turn) -> anyhow::Result<()> {
+    let displays = attached()?;
+    let display = displays.iter().find(|display| display.name == name);
+    let display = display.context("the display is gone")?;
+    ensure!(!display.primary, "the primary display must stay as it is");
+    let (_, mut settings) = offers(name)
+        .into_iter()
+        .filter(|(offered, _)| *offered == mode)
+        .min_by_key(|(_, settings)| settings.dmDisplayFrequency.abs_diff(REFRESH_RATE))
+        .context("the display does not offer this mode")?;
+    (settings.dmPelsWidth, settings.dmPelsHeight) = mode.turned(turn);
+    settings.Anonymous1.Anonymous2.dmDisplayOrientation = match turn {
+        Turn::Landscape => DMDO_DEFAULT,
+        Turn::Portrait => DMDO_90,
+    };
+    // Not the position, which is up to Windows.
+    settings.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_DISPLAYORIENTATION;
+    let result = unsafe {
+        let name = HSTRING::from(name);
+        // No flags: nothing is saved.
+        ChangeDisplaySettingsExW(&name, Some(&settings), None, CDS_TYPE(0), None)
+    };
+    ensure!(
+        result == DISP_CHANGE_SUCCESSFUL,
+        "Windows refused the mode, code {}",
+        result.0
+    );
+    Ok(())
+}
+
+/// Every combination of mode and refresh rate that the display `name` offers.
+fn offers(name: &str) -> Vec<(Mode, DEVMODEW)> {
+    (0..)
+        .map_while(|i| settings(name, ENUM_DISPLAY_SETTINGS_MODE(i)))
+        .filter_map(|settings| {
+            // They are listed the way the display is turned now.
+            let turn = match unsafe { settings.Anonymous1.Anonymous2.dmDisplayOrientation } {
+                DMDO_90 | DMDO_270 => Turn::Portrait,
+                _ => Turn::Landscape,
+            };
+            let listed = Mode {
+                width: settings.dmPelsWidth,
+                height: settings.dmPelsHeight,
+            };
+            let (width, height) = listed.turned(turn);
+            (width >= height).then_some((Mode { width, height }, settings))
+        })
+        .collect()
+}
+
+/// A connected display, whether or not it is part of the desktop. It stays the same for as
+/// long as it is connected.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Target {
+    adapter: LUID,
+    id: u32,
+}
+
+/// The connected displays whose monitor ID is `monitor`.
+pub(crate) fn connected(monitor: &str) -> anyhow::Result<Vec<Target>> {
+    let mut targets = Vec::new();
+    for path in paths(QDC_ALL_PATHS)? {
+        let target = target_of(&path);
+        if path.targetInfo.targetAvailable.as_bool() && !targets.contains(&target) {
+            targets.push(target);
+        }
+    }
+    let marker = format!("#{monitor}#");
+    // One without a path was disconnected just now.
+    targets.retain(|target| target.path().is_ok_and(|path| path.contains(&marker)));
+    Ok(targets)
+}
+
+impl Target {
+    /// The name of the display that shows only this, or `None` if it shows nothing or the
+    /// same as another.
+    pub(crate) fn name(self) -> anyhow::Result<Option<String>> {
+        let paths = paths(QDC_ONLY_ACTIVE_PATHS)?;
+        let source_of =
+            |path: &DISPLAYCONFIG_PATH_INFO| (path.sourceInfo.adapterId, path.sourceInfo.id);
+        let Some(path) = paths.iter().find(|path| target_of(path) == self) else {
+            return Ok(None);
+        };
+        let source = source_of(path);
+        if paths
+            .iter()
+            .filter(|path| source_of(path) == source)
+            .count()
+            > 1
+        {
+            return Ok(None);
+        }
+        let mut name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                adapterId: source.0,
+                id: source.1,
+            },
+            ..Default::default()
+        };
+        succeeded(unsafe { DisplayConfigGetDeviceInfo((&raw mut name).cast()) })?;
+        Ok(Some(text(&name.viewGdiDeviceName)))
+    }
+
+    /// Contains the monitor ID between `#`.
+    fn path(self) -> anyhow::Result<String> {
+        let mut name = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+                size: size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+                adapterId: self.adapter,
+                id: self.id,
+            },
+            ..Default::default()
+        };
+        succeeded(unsafe { DisplayConfigGetDeviceInfo((&raw mut name).cast()) })?;
+        Ok(text(&name.monitorDevicePath))
+    }
+}
+
+/// Makes every connected display a part of the desktop of its own, where the user last had
+/// them.
+pub(crate) fn extend() -> windows::core::Result<()> {
+    succeeded(unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND) })
+}
+
+/// The possible or active connections between the desktop and the displays.
+fn paths(which: QUERY_DISPLAY_CONFIG_FLAGS) -> anyhow::Result<Vec<DISPLAYCONFIG_PATH_INFO>> {
+    for _ in 0..ATTEMPTS {
+        let (mut path_count, mut mode_count) = (0, 0);
+        unsafe { GetDisplayConfigBufferSizes(which, &mut path_count, &mut mode_count) }.ok()?;
+        let mut paths = vec![Default::default(); path_count as usize];
+        let mut modes = vec![Default::default(); mode_count as usize];
+        let result = unsafe {
+            QueryDisplayConfig(
+                which,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                None,
+            )
+        };
+        // There are more of them than a moment ago.
+        if result == ERROR_INSUFFICIENT_BUFFER {
+            continue;
+        }
+        result.ok()?;
+        paths.truncate(path_count as usize);
+        return Ok(paths);
+    }
+    bail!("the displays do not stop changing")
+}
+
+fn target_of(path: &DISPLAYCONFIG_PATH_INFO) -> Target {
+    Target {
+        adapter: path.targetInfo.adapterId,
+        id: path.targetInfo.id,
+    }
+}
+
+fn succeeded(code: i32) -> windows::core::Result<()> {
+    WIN32_ERROR(code as u32).ok()
+}
+
+/// The text before the first zero.
+fn text(buffer: &[u16]) -> String {
+    let end = buffer.iter().position(|unit| *unit == 0);
+    String::from_utf16_lossy(&buffer[..end.unwrap_or(buffer.len())])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const fn mode(width: u32, height: u32) -> Mode {
+        Mode { width, height }
+    }
+
+    const MODES: [Mode; 6] = [
+        mode(1920, 1080),
+        mode(1280, 720),
+        mode(1280, 800),
+        mode(2560, 1600),
+        mode(1600, 1200),
+        mode(3440, 1440),
+    ];
+
+    #[test]
+    fn takes_the_exact_size_in_both_directions() {
+        let exact = mode(1280, 800);
+        assert_eq!(
+            best_mode(&MODES, (1280, 800)),
+            Some((exact, Turn::Landscape))
+        );
+        assert_eq!(
+            best_mode(&MODES, (800, 1280)),
+            Some((exact, Turn::Portrait))
+        );
+        let long = [MODES.as_slice(), &[mode(1528, 720)]].concat();
+        assert_eq!(
+            best_mode(&long, (1528, 720)),
+            Some((mode(1528, 720), Turn::Landscape))
+        );
+    }
+
+    #[test]
+    fn otherwise_leaves_the_least_black() {
+        // 1528x720 is 2.12 wide. 3440x1440 is 2.39 and 1920x1080 is 1.78.
+        assert_eq!(
+            best_mode(&MODES, (1528, 720)),
+            Some((mode(3440, 1440), Turn::Landscape))
+        );
+        assert_eq!(
+            best_mode(&MODES, (720, 1528)),
+            Some((mode(3440, 1440), Turn::Portrait))
+        );
+    }
+
+    #[test]
+    fn takes_the_closest_number_of_pixels_when_equally_black() {
+        for (window, expected) in [
+            ((1440, 900), mode(1280, 800)),
+            ((2400, 1500), mode(2560, 1600)),
+            ((900, 1440), mode(1280, 800)),
+        ] {
+            assert_eq!(best_mode(&MODES, window).unwrap().0, expected, "{window:?}");
+        }
+    }
+
+    #[test]
+    fn finds_nothing_without_modes() {
+        assert_eq!(best_mode(&[], (1280, 800)), None);
+    }
+}
