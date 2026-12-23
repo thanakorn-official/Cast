@@ -518,7 +518,34 @@ mod tests {
 
     /// Waits until images stop coming and returns how many came.
     fn settle(images: &mpsc::Receiver<()>) -> usize {
-        std::iter::from_fn(|| images.recv_timeout(Duration::from_millis(500)).ok()).count()
+        settle_within(images, Duration::from_secs(10))
+    }
+
+    fn settle_within(images: &mpsc::Receiver<()>, limit: Duration) -> usize {
+        let start = Instant::now();
+        let mut count = 0;
+        while images.recv_timeout(Duration::from_millis(500)).is_ok() {
+            count += 1;
+            assert!(
+                start.elapsed() < limit,
+                "images still come after {limit:?}, {count} so far: something keeps drawing"
+            );
+        }
+        count
+    }
+
+    #[test]
+    #[should_panic(expected = "images still come after 1s")]
+    fn settle_gives_up_when_images_keep_coming() {
+        let (tx, rx) = mpsc::channel();
+        // Ends by itself, so that a `settle` without a limit fails too.
+        std::thread::spawn(move || {
+            for _ in 0..30 {
+                _ = tx.send(());
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        settle_within(&rx, Duration::from_secs(1));
     }
 
     /// Starts with pools that do not fit, as after a change of resolution.
