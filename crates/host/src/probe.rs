@@ -1,7 +1,7 @@
 //! Measures a real session, with something on the screen that changes 60 times a second.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,11 @@ use windows::core::w;
 
 /// How much of the start and the end is compared, to see whether the delay grows.
 const SPAN: Duration = Duration::from_secs(10);
+/// New pictures per second that a device is to show.
+const ENOUGH: f32 = 55.0;
+/// With fewer than this, the animation cannot have been in the picture: something else on
+/// the screen changed now and then.
+const STILL: f32 = 5.0;
 
 /// Streams for `duration` from the first picture on, and prints what the device showed.
 pub fn run(serial: &str, duration: Duration, mode: ScreenMode) -> anyhow::Result<()> {
@@ -43,6 +48,7 @@ pub fn run(serial: &str, duration: Duration, mode: ScreenMode) -> anyhow::Result
         thread::sleep(Duration::from_millis(20));
     }
     let samples = session.history();
+    let placed = animation.placed();
     drop(animation);
     session.stop();
 
@@ -51,7 +57,13 @@ pub fn run(serial: &str, duration: Duration, mode: ScreenMode) -> anyhow::Result
         summarize(samples.iter().filter(inside), to - from)
     };
     let all = between(start, end);
-    println!("เฉลี่ย {:.1} fps", all.fps);
+    let is_fresh = |s: &&Sample| s.latency.is_some() && (start..end).contains(&s.at);
+    let fresh = summarize(samples.iter().filter(is_fresh), duration).fps;
+    if let Some(Display { name, size, .. }) = &placed {
+        println!("ภาพเคลื่อนไหวอยู่บนจอ {name} ขนาด {}x{}", size.0, size.1);
+    }
+    println!("ภาพใหม่ {fresh:.1} fps");
+    println!("เฉลี่ย {:.1} fps (รวมภาพซ้ำ)", all.fps);
     println!("หน่วง p50 {:.1} ms", all.latency_ms_p50);
     println!("หน่วง p95 {:.1} ms", all.latency_ms_p95);
     let span = SPAN.min(duration / 2);
@@ -62,7 +74,39 @@ pub fn run(serial: &str, duration: Duration, mode: ScreenMode) -> anyhow::Result
         span.as_secs_f32(),
         last - first
     );
+    match judge(placed.is_some(), fresh) {
+        Verdict::NotPlaced => {
+            bail!("ผลนี้ใช้ไม่ได้ เพราะหน้าต่างภาพเคลื่อนไหวไม่ได้อยู่บนจอที่วัด ลองวัดอีกครั้ง")
+        }
+        Verdict::Still => bail!("ผลนี้ใช้ไม่ได้ เพราะภาพแทบไม่เคลื่อนไหว ลองวัดอีกครั้ง"),
+        Verdict::TooFew => println!("ไม่ถึงเกณฑ์: ภาพใหม่ต้องไม่ต่ำกว่า {ENOUGH} fps"),
+        Verdict::Enough => {}
+    }
     Ok(())
+}
+
+/// What a measurement says.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Verdict {
+    /// Nothing: the animation was never on the measured display.
+    NotPlaced,
+    /// Nothing: the picture hardly moved.
+    Still,
+    TooFew,
+    Enough,
+}
+
+/// `fresh` is the number of new pictures per second, without repeats of the same one.
+fn judge(was_placed: bool, fresh: f32) -> Verdict {
+    if !was_placed {
+        Verdict::NotPlaced
+    } else if fresh < STILL {
+        Verdict::Still
+    } else if fresh < ENOUGH {
+        Verdict::TooFew
+    } else {
+        Verdict::Enough
+    }
 }
 
 fn still_running(session: &Session) -> anyhow::Result<()> {
@@ -103,24 +147,32 @@ impl Place {
 /// A small window with a moving bar, on a thread of its own. Closes when dropped.
 struct Animation {
     stop: Arc<AtomicBool>,
+    placed: Arc<Mutex<Option<Display>>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Animation {
     fn start(place: Place) -> Animation {
         let stop = Arc::new(AtomicBool::new(false));
+        let placed = Arc::<Mutex<_>>::default();
         let thread = thread::spawn({
-            let stop = stop.clone();
+            let (stop, placed) = (stop.clone(), placed.clone());
             move || {
-                if let Err(e) = animate(place, &stop) {
+                if let Err(e) = animate(place, &stop, &placed) {
                     eprintln!("แสดงภาพเคลื่อนไหวไม่ได้ ตัวเลขที่วัดได้จะต่ำกว่าจริง: {e}");
                 }
             }
         });
         Animation {
             stop,
+            placed,
             thread: Some(thread),
         }
+    }
+
+    /// The display that the window was last seen on, as it was then.
+    fn placed(&self) -> Option<Display> {
+        self.placed.lock().unwrap().clone()
     }
 }
 
@@ -134,7 +186,11 @@ impl Drop for Animation {
 }
 
 /// Shows the window as soon as its display is there, and keeps it on that display.
-fn animate(mut place: Place, stop: &AtomicBool) -> windows::core::Result<()> {
+fn animate(
+    mut place: Place,
+    stop: &AtomicBool,
+    placed: &Mutex<Option<Display>>,
+) -> windows::core::Result<()> {
     const WIDTH: i32 = 400;
     const HEIGHT: i32 = 200;
     const BAR: i32 = 40;
@@ -175,8 +231,12 @@ fn animate(mut place: Place, stop: &AtomicBool) -> windows::core::Result<()> {
             {
                 let (x, y) = (display.origin.0 + OFFSET, display.origin.1 + OFFSET);
                 let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW;
-                // Tried again soon if it fails.
-                _ = SetWindowPos(window, None, x, y, WIDTH, HEIGHT, flags);
+                let moved = SetWindowPos(window, None, x, y, WIDTH, HEIGHT, flags);
+                let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONULL).0 as isize;
+                // Tried again soon if it failed.
+                if moved.is_ok() && monitor == display.monitor {
+                    *placed.lock().unwrap() = Some(display);
+                }
             }
             let left = (frame as i32 * STEP) % (WIDTH - BAR);
             let bar = RECT {
@@ -217,5 +277,23 @@ fn fill(window: HWND, parts: &[(RECT, u32)]) {
             _ = DeleteObject(brush.into());
         }
         ReleaseDC(Some(window), context);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_new_pictures_of_the_animation_count() {
+        assert_eq!(judge(true, 60.0), Verdict::Enough);
+        assert_eq!(judge(true, 55.0), Verdict::Enough);
+        assert_eq!(judge(true, 54.9), Verdict::TooFew);
+        assert_eq!(judge(true, 5.0), Verdict::TooFew);
+        assert_eq!(judge(true, 4.9), Verdict::Still);
+        assert_eq!(judge(true, 0.0), Verdict::Still);
+        // Something else moved.
+        assert_eq!(judge(false, 60.0), Verdict::NotPlaced);
+        assert_eq!(judge(false, 0.0), Verdict::NotPlaced);
     }
 }
