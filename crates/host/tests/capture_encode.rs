@@ -7,11 +7,14 @@ use std::time::{Duration, Instant};
 
 use castnoah_host::capture::Capture;
 use castnoah_host::encoder::{EncodedFrame, Encoder};
+use castnoah_host::gate::FrameGate;
 use castnoah_host::layout::{Rect, letterbox};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::core::w;
 
 const FPS: u32 = 60;
 const BITRATE: u32 = 8_000_000;
@@ -176,6 +179,54 @@ fn latest_image_is_not_overwritten() {
     assert_eq!(average_rgb(capture.device(), &held), marked);
 }
 
+/// Turns from one page of text to another and stops there, twice. What the device is left
+/// with must be that page, and sharp.
+#[test]
+#[ignore = "needs a desktop session"]
+fn a_still_page_becomes_sharp() {
+    let _guard = exclusive();
+    let capture = started_capture();
+    // Not scaled, so that the picture can be compared with the page itself.
+    let size = LANDSCAPE;
+    let pages: Vec<_> = (0..4).map(|i| text_page(size, i)).collect();
+    for (label, new) in [
+        ("default", Encoder::new as NewEncoder),
+        ("software", Encoder::software as NewEncoder),
+    ] {
+        let mut encoder = new(capture.device(), size, size, FPS, BITRATE).unwrap();
+        let mut gate = FrameGate::new(FPS);
+        let mut frames = Vec::new();
+        let mut now = Instant::now();
+        for (before, after) in [(&pages[0], &pages[1]), (&pages[2], &pages[3])] {
+            let mut send = |gate: &mut FrameGate, now: Instant, page: &[u8]| {
+                let seq = gate.poll(now).expect("nothing to send");
+                gate.ack(seq);
+                let image = texture(capture.device(), page, size);
+                let keyframe = gate.wants_keyframe() && encoder.has_sharp_keyframes();
+                frames.extend(encoder.encode(&image, keyframe).unwrap());
+                assert_eq!(frames.len() as u32, seq + 1);
+            };
+            for i in 0..60 {
+                gate.offer();
+                now += Duration::from_millis(17);
+                send(&mut gate, now, if i < 59 { before } else { after });
+            }
+            while let Some(due) = gate.next_deadline() {
+                now = due;
+                send(&mut gate, now, after);
+            }
+            let picture = decode(&frames, size);
+            let quality = psnr(&picture, after);
+            let earlier = psnr(&decode(&frames[..frames.len() - 4], size), after);
+            let bytes: Vec<_> = frames.iter().rev().take(8).map(|f| f.data.len()).collect();
+            println!("{label}: {earlier:.1} dB, then {quality:.1} dB, last sizes {bytes:?}");
+            assert!(quality > earlier - 0.5, "{label}: it got worse");
+            assert!(quality > 35.0 || label == "software", "{label}: blurred");
+            assert!(psnr(&picture, before) < 20.0, "the pages look the same");
+        }
+    }
+}
+
 fn encode_times(encoder: &mut Encoder, image: &ID3D11Texture2D, n: usize) -> Vec<EncodedFrame> {
     let frames: Vec<_> = (0..n)
         .flat_map(|_| encoder.encode(image, false).unwrap())
@@ -197,6 +248,80 @@ const CHART: [[f64; 3]; 8] = [
     [200.0, 100.0, 50.0],
 ];
 
+/// BGRA pixels of a page full of small text. Every `number` gives another text.
+fn text_page((w, h): (u32, u32), number: u32) -> Vec<u8> {
+    let mut random = number + 1;
+    let mut letter = || {
+        random = random.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        let n = (random >> 16) % 32;
+        // Spaces and line ends make words and lines.
+        char::from(b"abcdefghijklmnopqrstuvwxyz     .,"[n as usize])
+    };
+    let line_height = 16;
+    unsafe {
+        let context = CreateCompatibleDC(None);
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                // Negative: from top to bottom.
+                biHeight: -(h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut pixels = std::ptr::null_mut();
+        let bitmap =
+            CreateDIBSection(Some(context), &info, DIB_RGB_COLORS, &mut pixels, None, 0).unwrap();
+        let old_bitmap = SelectObject(context, bitmap.into());
+        let font = CreateFontW(
+            line_height - 2,
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            0,
+            w!("Segoe UI"),
+        );
+        let old_font = SelectObject(context, font.into());
+        assert!(PatBlt(context, 0, 0, w as i32, h as i32, WHITENESS).as_bool());
+        for y in (0..h as i32).step_by(line_height as usize) {
+            let line: Vec<u16> = (0..w / 4).map(|_| letter() as u16).collect();
+            assert!(TextOutW(context, 0, y, &line).as_bool());
+        }
+        assert!(GdiFlush().as_bool());
+        let page = std::slice::from_raw_parts(pixels.cast::<u8>(), (w * h * 4) as usize).to_vec();
+        SelectObject(context, old_font);
+        SelectObject(context, old_bitmap);
+        assert!(DeleteObject(font.into()).as_bool());
+        assert!(DeleteObject(bitmap.into()).as_bool());
+        assert!(DeleteDC(context).as_bool());
+        page
+    }
+}
+
+/// How close the brightness of `picture` is to that of `page`, in decibels.
+fn psnr(picture: &Picture, page: &[u8]) -> f64 {
+    let mut squares = 0.0;
+    for (i, bgra) in page.as_chunks::<4>().0.iter().enumerate() {
+        let (x, y) = (i as u32 % picture.w, i as u32 / picture.w);
+        let [b, g, r, _] = bgra.map(f64::from);
+        let difference = f64::from(picture.at(x, y)[0]) - bt709([r, g, b])[0];
+        squares += difference * difference;
+    }
+    let mean = squares / f64::from(picture.w * picture.h);
+    10.0 * (255.0 * 255.0 / mean).log10()
+}
+
 /// Eight equal columns, one for each color.
 fn color_chart(device: &ID3D11Device, (w, h): (u32, u32)) -> ID3D11Texture2D {
     let row: Vec<u8> = (0..w)
@@ -205,7 +330,11 @@ fn color_chart(device: &ID3D11Device, (w, h): (u32, u32)) -> ID3D11Texture2D {
             [b, g, r, 255]
         })
         .collect();
-    let pixels = row.repeat(h as usize);
+    texture(device, &row.repeat(h as usize), (w, h))
+}
+
+/// An image with these BGRA pixels.
+fn texture(device: &ID3D11Device, pixels: &[u8], (w, h): (u32, u32)) -> ID3D11Texture2D {
     let desc = D3D11_TEXTURE2D_DESC {
         Width: w,
         Height: h,

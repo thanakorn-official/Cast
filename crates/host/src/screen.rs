@@ -62,9 +62,10 @@ impl PrimaryDisplay {
         let image = self.capture.latest().context("no image yet")?;
         let (size, encoder) = self.encoder.as_mut().context("no size yet")?;
         let wanted = std::mem::take(&mut self.keyframe_wanted);
-        let frames = encoder.encode(&image, wanted)?;
-        if !wanted || frames.first().is_some_and(|f| f.keyframe) {
-            return Ok(frames);
+        let result = encoder.encode(&image, wanted);
+        let made_keyframe = |frames: &Vec<EncodedFrame>| frames.first().is_some_and(|f| f.keyframe);
+        if !wanted || result.as_ref().is_ok_and(made_keyframe) {
+            return result;
         }
         // This one does not make keyframes on request. A new one starts with a keyframe.
         *encoder = new_encoder(&self.capture, *size)?;
@@ -94,8 +95,10 @@ impl FrameSource for PrimaryDisplay {
         self.seen.filter(|_| self.seen != self.sent)
     }
 
-    fn encode(&mut self) -> anyhow::Result<Vec<EncodedFrame>> {
+    fn encode(&mut self, sharpen: bool) -> anyhow::Result<Vec<EncodedFrame>> {
         self.sent = self.seen;
+        let encoder = self.encoder.as_ref();
+        self.keyframe_wanted |= sharpen && encoder.is_some_and(|(_, e)| e.has_sharp_keyframes());
         self.try_encode().or_else(|e| {
             self.check()?;
             Err(e.context(ENCODING_FAILED))
@@ -123,12 +126,31 @@ mod tests {
         // Twice the same size, so that the encoder is used again.
         for out in [(1280, 720), (1280, 720), (720, 1280)] {
             display.configure(out).unwrap();
-            for expected in [true, false, false] {
+            for (asked, expected) in [(false, true), (false, false), (true, true), (false, false)] {
                 display.new_frame();
-                let frames = display.encode().unwrap();
+                let frames = display.encode(asked).unwrap();
                 assert_eq!(frames.len(), 1);
                 assert_eq!(frames[0].keyframe, expected, "{out:?}");
             }
         }
+    }
+
+    #[test]
+    #[ignore = "needs a desktop session"]
+    fn an_encoder_that_fails_to_make_a_keyframe_is_replaced() {
+        let mut display = PrimaryDisplay::new().unwrap();
+        display.configure((1280, 720)).unwrap();
+        display.encode(false).unwrap();
+        let break_encoder = |display: &PrimaryDisplay| {
+            let (_, encoder) = display.encoder.as_ref().unwrap();
+            encoder.shut_down();
+        };
+        break_encoder(&display);
+        assert!(display.encode(true).unwrap()[0].keyframe);
+        assert!(!display.encode(false).unwrap()[0].keyframe);
+
+        // The device needs the frames before this one, so a new encoder is no help.
+        break_encoder(&display);
+        assert!(display.encode(false).is_err());
     }
 }

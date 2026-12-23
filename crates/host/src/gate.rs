@@ -19,6 +19,11 @@ pub struct FrameGate {
     /// a repeat never pushes back a new image.
     repeat_due: Option<Instant>,
     repeats_left: u32,
+    /// When the image has been still for long enough to be sent as a keyframe; `None` once
+    /// it has been.
+    refresh_due: Option<Instant>,
+    /// What `wants_keyframe` answers.
+    keyframe: bool,
 }
 
 impl FrameGate {
@@ -26,8 +31,11 @@ impl FrameGate {
     pub const MAX_IN_FLIGHT: usize = 3;
     /// How often a still image is sent again, to push it out of the decoder.
     pub const IDLE_REPEATS: u32 = 3;
-    /// Frame intervals without a new image before the screen counts as still.
+    /// Frame intervals without a new image before it is repeated.
     const IDLE_INTERVALS: u32 = 3;
+    /// How long an image stays before it is sent again as a keyframe. At a constant bit
+    /// rate the frames right after a big change are blurred, and repeats hardly help.
+    const STILL: Duration = Duration::from_millis(250);
 
     pub fn new(fps: u32) -> Self {
         Self {
@@ -38,6 +46,8 @@ impl FrameGate {
             fresh_due: None,
             repeat_due: None,
             repeats_left: 0,
+            refresh_due: None,
+            keyframe: false,
         }
     }
 
@@ -63,9 +73,16 @@ impl FrameGate {
         if now < self.next_deadline_from(now)? {
             return None;
         }
-        if self.pending {
-            self.pending = false;
-            self.fresh_due = Some(self.following(self.fresh_due, now));
+        let refresh = !self.pending && self.refresh_due.is_some_and(|due| now >= due);
+        self.keyframe = refresh;
+        if self.pending || refresh {
+            if self.pending {
+                self.pending = false;
+                self.fresh_due = Some(self.following(self.fresh_due, now));
+                self.refresh_due = Some(now + Self::STILL);
+            } else {
+                self.refresh_due = None;
+            }
             self.repeat_due = Some(now + self.interval * Self::IDLE_INTERVALS);
             self.repeats_left = Self::IDLE_REPEATS;
         } else {
@@ -76,6 +93,11 @@ impl FrameGate {
         self.next_seq = seq.wrapping_add(1);
         self.in_flight.push_back(seq);
         Some(seq)
+    }
+
+    /// Whether the frame of the last `poll` that sent one must be a keyframe.
+    pub fn wants_keyframe(&self) -> bool {
+        self.keyframe
     }
 
     /// The device received `seq`, and with it everything sent before.
@@ -95,10 +117,10 @@ impl FrameGate {
         if self.pending {
             (self.in_flight.len() < Self::MAX_IN_FLIGHT).then(|| self.fresh_due.unwrap_or(now))
         } else {
-            // A repeat never takes the last slot: a new image may arrive any moment.
-            let may_repeat =
-                self.repeats_left > 0 && self.in_flight.len() < Self::MAX_IN_FLIGHT - 1;
-            self.repeat_due.filter(|_| may_repeat)
+            let repeat = self.repeat_due.filter(|_| self.repeats_left > 0);
+            let next = repeat.into_iter().chain(self.refresh_due).min();
+            // These never take the last slot: a new image may arrive any moment.
+            next.filter(|_| self.in_flight.len() < Self::MAX_IN_FLIGHT - 1)
         }
     }
 
@@ -136,12 +158,13 @@ mod tests {
     }
 
     /// Follows `next_deadline`, acking everything, until the gate has nothing left.
-    fn drain(gate: &mut FrameGate) -> Vec<(Instant, u32)> {
+    /// Returns when each frame was sent, and whether as a keyframe.
+    fn drain(gate: &mut FrameGate) -> Vec<(Instant, bool)> {
         let mut sent = Vec::new();
         while let Some(t) = gate.next_deadline() {
             let seq = gate.poll(t).expect("poll at the deadline must send");
             gate.ack(seq);
-            sent.push((t, seq));
+            sent.push((t, gate.wants_keyframe()));
             assert!(sent.len() <= 10, "gate never goes quiet");
         }
         sent
@@ -286,37 +309,86 @@ mod tests {
         }
     }
 
-    #[test]
-    fn repeats_last_frame_when_idle_then_stops() {
-        let mut gate = FrameGate::new(60);
-        let t0 = Instant::now();
-        gate.offer();
-        assert_eq!(gate.poll(t0), Some(0));
-        gate.ack(0);
-        assert_eq!(gate.poll(t0 + STEP * 2), None);
-        assert_eq!(
-            drain(&mut gate),
-            [(t0 + STEP * 3, 1), (t0 + STEP * 4, 2), (t0 + STEP * 5, 3)]
-        );
-        assert_eq!(gate.next_deadline(), None);
-        assert_eq!(gate.poll(t0 + ms(1000)), None);
+    /// What follows a new image sent at `t`, if every frame is acknowledged at once.
+    fn still_after(t: Instant) -> Vec<(Instant, bool)> {
+        let refresh = t + FrameGate::STILL;
+        let repeats = |t| [3, 4, 5].map(|i| (t + STEP * i, false));
+        [&repeats(t)[..], &[(refresh, true)], &repeats(refresh)].concat()
     }
 
     #[test]
-    fn a_new_offer_resets_the_repeats() {
+    fn repeats_and_refreshes_a_still_image_then_stops() {
         let mut gate = FrameGate::new(60);
         let t0 = Instant::now();
         gate.offer();
         assert_eq!(gate.poll(t0), Some(0));
+        assert!(!gate.wants_keyframe());
         gate.ack(0);
-        assert_eq!(gate.poll(t0 + STEP * 3), Some(1));
-        gate.ack(1);
+        assert_eq!(gate.poll(t0 + STEP * 2), None);
+        assert_eq!(drain(&mut gate), still_after(t0));
+        assert_eq!(gate.next_deadline(), None);
+        assert_eq!(gate.poll(t0 + ms(60_000)), None);
+    }
+
+    #[test]
+    fn a_new_image_starts_the_still_period_again() {
+        // During the repeats, before the refresh, and between it and its repeats.
+        for after in [STEP * 4, ms(200), FrameGate::STILL + ms(1)] {
+            let mut gate = FrameGate::new(60);
+            let t0 = Instant::now();
+            gate.offer();
+            let fresh = t0 + after;
+            while let Some(t) = gate.next_deadline().filter(|t| *t < fresh) {
+                let seq = gate.poll(t.max(t0)).unwrap();
+                gate.ack(seq);
+            }
+            gate.offer();
+            assert!(gate.poll(fresh).is_some(), "delayed after {after:?}");
+            assert!(!gate.wants_keyframe());
+            gate.ack(gate.next_seq - 1);
+            assert_eq!(drain(&mut gate), still_after(fresh), "{after:?}");
+        }
+    }
+
+    #[test]
+    fn a_moving_image_is_never_refreshed() {
+        let mut gate = FrameGate::new(60);
+        let t0 = Instant::now();
+        // Slower than the refresh takes to come, but only just.
+        for i in 0..20 {
+            let shown = t0 + (FrameGate::STILL - ms(1)) * i;
+            gate.offer();
+            let mut now = shown;
+            while now < shown + FrameGate::STILL - ms(1) {
+                if let Some(seq) = gate.poll(now) {
+                    assert!(!gate.wants_keyframe());
+                    gate.ack(seq);
+                }
+                now += ms(1);
+            }
+        }
+    }
+
+    /// Like a repeat, a refresh must not take the slot of a new image.
+    #[test]
+    fn a_refresh_waits_for_the_device_and_replaces_missed_repeats() {
+        let mut gate = FrameGate::new(60);
+        let t0 = Instant::now();
         gate.offer();
-        assert_eq!(gate.poll(t0 + STEP * 10), Some(2));
+        assert_eq!(gate.poll(t0), Some(0));
+        assert_eq!(gate.poll(t0 + STEP * 3), Some(1));
+        assert_eq!(gate.next_deadline(), None);
+        assert_eq!(gate.poll(t0 + ms(400)), None);
+        gate.ack(1);
+        assert_eq!(gate.poll(t0 + ms(400)), Some(2));
+        assert!(gate.wants_keyframe());
         gate.ack(2);
-        let repeats = drain(&mut gate);
-        assert_eq!(repeats.len(), 3);
-        assert_eq!(repeats[0].0, t0 + STEP * 13);
+        let after = drain(&mut gate);
+        assert_eq!(
+            after,
+            [3, 4, 5].map(|i| (t0 + ms(400) + STEP * i, false)),
+            "one refresh, and all its repeats"
+        );
     }
 
     #[test]
@@ -353,6 +425,7 @@ mod tests {
         assert_eq!(gate.poll(t0), Some(0));
         assert_eq!(gate.poll(t0 + STEP * 3), Some(1));
         gate.ack(1);
-        assert_eq!(drain(&mut gate).len(), 2);
+        let rest = drain(&mut gate);
+        assert_eq!(rest[..], still_after(t0)[1..]);
     }
 }

@@ -55,8 +55,9 @@ pub trait FrameSource: Send {
     fn on_new_frame(&mut self, wake: Box<dyn Fn() + Send + Sync>);
     /// When the newest image was captured, unless that one has been encoded already.
     fn new_frame(&mut self) -> Option<Instant>;
-    /// Encodes the newest image, new or not. Returns at least one frame.
-    fn encode(&mut self) -> anyhow::Result<Vec<EncodedFrame>>;
+    /// Encodes the newest image, new or not. Returns at least one frame. `sharpen` asks for a
+    /// keyframe, because the image has been still for a while.
+    fn encode(&mut self, sharpen: bool) -> anyhow::Result<Vec<EncodedFrame>>;
     /// Fails if no new images can come any more. Called about once a second.
     fn check(&mut self) -> anyhow::Result<()>;
 }
@@ -496,7 +497,7 @@ impl Streamer<'_> {
         }
         let captured = captured.filter(|at| *at >= self.started);
         self.sent.push_back((seq, captured));
-        for EncodedFrame { keyframe, data } in self.source.encode()? {
+        for EncodedFrame { keyframe, data } in self.source.encode(self.gate.wants_keyframe())? {
             self.send(&Message::Frame {
                 seq,
                 keyframe,

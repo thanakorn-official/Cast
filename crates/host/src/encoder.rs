@@ -20,6 +20,12 @@ use crate::layout::{Rect, letterbox};
 /// The name Windows registers its own encoder under.
 const SOFTWARE_NAME: &str = "H264 Encoder MFT";
 const KEYFRAME_SECONDS: u32 = 10;
+/// The coarsest quantization of a requested keyframe. Without a limit the constant bit rate
+/// makes it as blurred as the frames before it if the screen is full of small text. With
+/// this one such a frame has about 700 KB.
+const KEYFRAME_MAX_QP: u32 = 24;
+/// What H.264 allows at most, so no limit.
+const ANY_QP: u32 = 51;
 /// Far longer than any frame takes. An encoder this slow has stopped working.
 const STALL: Duration = Duration::from_secs(1);
 /// How often to look for news from the encoder while a frame is in it.
@@ -107,7 +113,8 @@ impl Encoder {
     }
 
     /// Encodes `tex`, a BGRA texture on this encoder's device, and returns it encoded.
-    /// With `force_key` it becomes a keyframe. After an error, make a new encoder.
+    /// With `force_key` it becomes a keyframe, and a sharp one if the encoder can do that.
+    /// After an error, make a new encoder.
     pub fn encode(
         &mut self,
         tex: &ID3D11Texture2D,
@@ -133,6 +140,19 @@ impl Encoder {
             }
             result => result,
         }
+    }
+
+    /// Makes everything from now on fail.
+    #[cfg(test)]
+    pub(crate) fn shut_down(&self) {
+        let mft: IMFShutdown = self.mft.transform.cast().unwrap();
+        unsafe { mft.Shutdown().unwrap() };
+    }
+
+    /// Whether a requested keyframe makes a still image better. Windows' software encoder
+    /// ignores the limit, and its keyframes are worse than the frames before them.
+    pub fn has_sharp_keyframes(&self) -> bool {
+        self.mft.is_hardware()
     }
 
     /// The encoder in use, as it calls itself.
@@ -464,6 +484,7 @@ impl Mft {
                     .SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &1u32.into())
                     .context("keyframe request rejected")?;
             }
+            self.limit_qp(KEYFRAME_MAX_QP);
         }
         let sample = self.sample(texture, index)?;
         unsafe { self.transform.ProcessInput(0, &sample, 0) }.context("image rejected")?;
@@ -481,7 +502,15 @@ impl Mft {
                 ensure!(!frames.is_empty(), "the encoder kept the image");
             }
         }
+        if force_key {
+            self.limit_qp(ANY_QP);
+        }
         Ok(frames)
+    }
+
+    /// Applies from the next image on. Encoders that ignore this still make a picture.
+    fn limit_qp(&self, max: u32) {
+        _ = unsafe { self.codec.SetValue(&CODECAPI_AVEncVideoMaxQP, &max.into()) };
     }
 
     /// Waits for the next event of a hardware encoder and acts on it.
@@ -719,8 +748,7 @@ mod tests {
             let encoder =
                 Encoder::new(capture.device(), capture.size(), (1280, 720), 60, 8_000_000).unwrap();
             assert_ne!(encoder.name(), SOFTWARE_NAME);
-            let mft: IMFShutdown = encoder.mft.transform.cast().unwrap();
-            unsafe { mft.Shutdown().unwrap() };
+            encoder.shut_down();
             encoder
         };
 

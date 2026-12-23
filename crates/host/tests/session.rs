@@ -96,11 +96,11 @@ impl FrameSource for FakeSource {
         *self.screen.0.unsent.lock().unwrap()
     }
 
-    fn encode(&mut self) -> anyhow::Result<Vec<EncodedFrame>> {
+    fn encode(&mut self, keyframe: bool) -> anyhow::Result<Vec<EncodedFrame>> {
         *self.screen.0.unsent.lock().unwrap() = None;
         self.screen.0.encoded.fetch_add(1, SeqCst);
         Ok(vec![EncodedFrame {
-            keyframe: std::mem::take(&mut self.keyframe),
+            keyframe: std::mem::take(&mut self.keyframe) || keyframe,
             data: vec![7; self.screen.0.frame_size.load(SeqCst)],
         }])
     }
@@ -497,22 +497,26 @@ fn the_last_image_is_sent_when_the_screen_stops() {
     device.ack(first);
     let before = stream.screen.encoded();
     stream.screen.draw();
-    for _ in 0..4 {
-        let (seq, _) = device.next_frame();
+    let mut frames = Vec::new();
+    while let Ok(Message::Frame { seq, keyframe, .. }) = device.messages.recv_timeout(ms(400)) {
         device.ack(seq);
+        frames.push(keyframe);
     }
-    device.expect_silence(ms(300));
-    // Once, and then three times to push it out of the decoder. The first image may
-    // have been repeated before.
-    assert!(stream.screen.encoded() >= before + 4);
+    // Once, and then three times to push it out of the decoder. Then the same in full
+    // quality. The first image may have been repeated before.
+    let expected = [false, false, false, false, true, false, false, false];
+    assert!(frames.ends_with(&expected), "{frames:?}");
+    assert!(stream.screen.encoded() >= before + expected.len());
+    // Once is enough.
+    device.expect_silence(ms(1000));
 }
 
 #[test]
 fn latency_is_measured_on_new_images_only() {
     let (stream, mut device) = streaming();
-    thread::sleep(ms(200)); // The repeats of the first image.
     let mut seq = 0;
-    while let Ok(Message::Frame { seq: s, .. }) = device.messages.recv_timeout(ms(100)) {
+    // Everything that follows the first image.
+    while let Ok(Message::Frame { seq: s, .. }) = device.messages.recv_timeout(ms(400)) {
         device.ack(s);
         device.rendered(s);
         seq = s;
