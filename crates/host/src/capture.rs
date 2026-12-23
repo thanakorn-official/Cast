@@ -32,16 +32,16 @@ const POOL_BUFFERS: i32 = 2;
 const MIN_INTERVAL: TimeSpan = TimeSpan { duration: 10_000 };
 
 pub struct Capture {
-    device: ID3D11Device,
-    pool: Direct3D11CaptureFramePool,
-    session: GraphicsCaptureSession,
-    frame_arrived: i64,
     shared: Arc<Shared>,
 }
 
 /// What the frame handler, which runs on a system thread, shares with `Capture`.
 struct Shared {
+    device: ID3D11Device,
+    item: GraphicsCaptureItem,
     state: Mutex<State>,
+    /// `None` once the capture has stopped. Its handler holds this while it works.
+    stream: Mutex<Option<Stream>>,
     /// `None` once the capture has stopped.
     on_frame: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
@@ -58,94 +58,40 @@ impl Capture {
     /// Starts capturing the primary display. `on_frame` runs on a system thread
     /// after each new image; it must be quick, and must not drop the `Capture`.
     pub fn primary(on_frame: impl Fn() + Send + 'static) -> anyhow::Result<Capture> {
-        Self::start(None, Box::new(on_frame))
+        let (device, item) = primary_display()?;
+        let size = item.Size()?;
+        Self::start(device, item, size, Box::new(on_frame))
+            .context("cannot start capturing the primary display")
     }
 
-    /// `pool_size` is the first size of the frame pool, normally the display's own.
+    /// Captures `item`, beginning with a frame pool of `pool_size`.
     fn start(
-        pool_size: Option<SizeInt32>,
+        device: ID3D11Device,
+        item: GraphicsCaptureItem,
+        pool_size: SizeInt32,
         on_frame: Box<dyn Fn() + Send>,
     ) -> anyhow::Result<Capture> {
-        ensure_com()?;
-        ensure!(
-            GraphicsCaptureSession::IsSupported()?,
-            "screen capture is not supported on this version of Windows"
-        );
-        // The primary display always contains the origin.
-        let monitor = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
-        let device = create_device(&adapter_of(monitor)?)?;
-        let item: GraphicsCaptureItem = unsafe {
-            factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?
-                .CreateForMonitor(monitor)
-                .context("cannot capture the primary display")?
-        };
-        let item_size = item.Size()?;
-        let pool_size = pool_size.unwrap_or(item_size);
-
         let shared = Arc::new(Shared {
+            device,
+            item,
             state: Mutex::new(State {
-                size: dimensions(item_size),
+                size: dimensions(pool_size),
                 image: None,
                 handed_out: false,
             }),
+            stream: Mutex::new(None),
             on_frame: Mutex::new(Some(on_frame)),
         });
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-            &winrt_device(&device)?,
-            FORMAT,
-            POOL_BUFFERS,
-            pool_size,
-        )?;
-        let session = pool.CreateCaptureSession(&item)?;
-        let handler = {
-            let shared = shared.clone();
-            let device = device.clone();
-            let pool_size = Mutex::new(pool_size);
-            TypedEventHandler::new(
-                move |pool: windows::core::Ref<Direct3D11CaptureFramePool>, _| {
-                    let pool = pool.ok()?;
-                    let mut pool_size = lock(&pool_size);
-                    let frame = pool.TryGetNextFrame()?;
-                    let content = frame.ContentSize()?;
-                    let stored = shared.store(&device, &frame)?;
-                    frame.Close()?;
-                    if content != *pool_size {
-                        pool.Recreate(&winrt_device(&device)?, FORMAT, POOL_BUFFERS, content)?;
-                        *pool_size = content;
-                    }
-                    drop(pool_size);
-                    if stored && let Some(on_frame) = &*lock(&shared.on_frame) {
-                        on_frame();
-                    }
-                    Ok(())
-                },
-            )
-        };
-        let frame_arrived = pool.FrameArrived(&handler)?;
-        // From here on, dropping `capture` cleans up after a failure.
-        let capture = Capture {
-            device,
-            pool,
-            session,
-            frame_arrived,
-            shared,
-        };
-        // Older versions of Windows always draw the yellow border; that is harmless.
-        _ = capture.session.SetIsBorderRequired(false);
-        // The default of 16 ms makes a 144 Hz display fall to 48 images per second,
-        // because it is rounded up to whole refreshes. Versions without this setting
-        // have no limit.
-        _ = capture.session.SetMinUpdateInterval(MIN_INTERVAL);
-        capture
-            .session
-            .StartCapture()
-            .context("cannot start capturing the primary display")?;
-        Ok(capture)
+        // Held while starting, so that the first frame does not find it missing.
+        let mut stream = lock(&shared.stream);
+        *stream = Some(Stream::start(&shared, pool_size)?);
+        drop(stream);
+        Ok(Capture { shared })
     }
 
     /// The device that owns the captured images, on the primary display's adapter.
     pub fn device(&self) -> &ID3D11Device {
-        &self.device
+        &self.shared.device
     }
 
     /// The display's current size in pixels.
@@ -164,41 +110,110 @@ impl Capture {
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        // Errors mean that it has already stopped.
-        _ = self.pool.RemoveFrameArrived(self.frame_arrived);
-        _ = self.session.Close();
-        _ = self.pool.Close();
+        let stream = lock(&self.shared.stream).take();
+        drop(stream);
         // Waits for a handler that is still running, so `on_frame` never runs after this.
         lock(&self.shared.on_frame).take();
     }
 }
 
-impl Shared {
-    /// Copies `frame` and makes it the newest image. Returns false for a frame that
-    /// was cut off because the display has outgrown the pool; a whole one follows.
-    fn store(
-        &self,
-        device: &ID3D11Device,
-        frame: &Direct3D11CaptureFrame,
-    ) -> windows::core::Result<bool> {
-        let size = dimensions(frame.ContentSize()?);
-        let source: ID3D11Texture2D = unsafe {
-            frame
-                .Surface()?
-                .cast::<IDirect3DDxgiInterfaceAccess>()?
-                .GetInterface()?
-        };
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        unsafe { source.GetDesc(&mut desc) };
+/// A running capture with a frame pool of one size. A pool takes only one session, so
+/// both are replaced together.
+struct Stream {
+    pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    frame_arrived: i64,
+}
 
-        let mut state = lock(&self.state);
-        let resized = state.size != size;
-        state.size = size;
-        if size.0 > desc.Width || size.1 > desc.Height {
+impl Stream {
+    fn start(shared: &Arc<Shared>, size: SizeInt32) -> windows::core::Result<Stream> {
+        let device = winrt_device(&shared.device)?;
+        let pool =
+            Direct3D11CaptureFramePool::CreateFreeThreaded(&device, FORMAT, POOL_BUFFERS, size)?;
+        let session = pool.CreateCaptureSession(&shared.item)?;
+        let handler = {
+            let shared = shared.clone();
+            TypedEventHandler::new(
+                move |pool: windows::core::Ref<Direct3D11CaptureFramePool>, _| {
+                    shared.frame_arrived(pool.ok()?, size)
+                },
+            )
+        };
+        let frame_arrived = pool.FrameArrived(&handler)?;
+        // From here on, dropping `stream` cleans up after a failure.
+        let stream = Stream {
+            pool,
+            session,
+            frame_arrived,
+        };
+        // Older versions of Windows always draw the yellow border; that is harmless.
+        _ = stream.session.SetIsBorderRequired(false);
+        // The default of 16 ms makes a 144 Hz display fall to 48 images per second,
+        // because it is rounded up to whole refreshes. Versions without this setting
+        // have no limit.
+        _ = stream.session.SetMinUpdateInterval(MIN_INTERVAL);
+        stream.session.StartCapture()?;
+        Ok(stream)
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        // Errors mean that it has already stopped.
+        _ = self.pool.RemoveFrameArrived(self.frame_arrived);
+        _ = self.session.Close();
+        _ = self.pool.Close();
+    }
+}
+
+impl Shared {
+    /// Handles a frame from `pool`, which was made for `pool_size`.
+    fn frame_arrived(
+        self: &Arc<Self>,
+        pool: &Direct3D11CaptureFramePool,
+        pool_size: SizeInt32,
+    ) -> windows::core::Result<()> {
+        let mut stream = lock(&self.stream);
+        if stream.as_ref().is_none_or(|s| s.pool != *pool) {
+            return Ok(());
+        }
+        let frame = pool.TryGetNextFrame()?;
+        let content = frame.ContentSize()?;
+        let texture = texture_of(&frame)?;
+        let stored = lock(&self.state).store(&self.device, &texture, dimensions(content));
+        frame.Close()?;
+        let mut old = None;
+        if content != pool_size {
+            // Recreating only the pool would lose the frames in it, and a still screen
+            // makes no more. A new stream always starts with a frame.
+            old = stream.replace(Stream::start(self, content)?);
+        }
+        drop(stream);
+        drop(old);
+        // Only now, so that a failed copy does not keep the new stream from starting.
+        if stored? && let Some(on_frame) = &*lock(&self.on_frame) {
+            on_frame();
+        }
+        Ok(())
+    }
+}
+
+impl State {
+    /// Copies the frame of `size` in `source` and makes it the newest image. Returns
+    /// false for a frame that was cut off because the display has outgrown the pool.
+    fn store(
+        &mut self,
+        device: &ID3D11Device,
+        source: &ID3D11Texture2D,
+        size: (u32, u32),
+    ) -> windows::core::Result<bool> {
+        let source_size = texture_size(source);
+        self.size = size;
+        if size.0 > source_size.0 || size.1 > source_size.1 {
             return Ok(false);
         }
-        let image = match &state.image {
-            Some(image) if !state.handed_out && !resized => image.clone(),
+        let image = match &self.image {
+            Some(image) if !self.handed_out && texture_size(image) == size => image.clone(),
             _ => create_image(device, size)?,
         };
         let content = D3D11_BOX {
@@ -211,12 +226,30 @@ impl Shared {
         };
         unsafe {
             let context = device.GetImmediateContext()?;
-            context.CopySubresourceRegion(&image, 0, 0, 0, 0, &source, 0, Some(&content));
+            context.CopySubresourceRegion(&image, 0, 0, 0, 0, source, 0, Some(&content));
         }
-        state.image = Some(image);
-        state.handed_out = false;
+        self.image = Some(image);
+        self.handed_out = false;
         Ok(true)
     }
+}
+
+/// The primary display and a device on the adapter that drives it.
+fn primary_display() -> anyhow::Result<(ID3D11Device, GraphicsCaptureItem)> {
+    ensure_com()?;
+    ensure!(
+        GraphicsCaptureSession::IsSupported()?,
+        "screen capture is not supported on this version of Windows"
+    );
+    // The primary display always contains the origin.
+    let monitor = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
+    let device = create_device(&adapter_of(monitor)?)?;
+    let item: GraphicsCaptureItem = unsafe {
+        factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?
+            .CreateForMonitor(monitor)
+            .context("cannot capture the primary display")?
+    };
+    Ok((device, item))
 }
 
 /// Keeps COM usable on every thread that has not initialized it itself. This lasts for
@@ -234,6 +267,21 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 fn dimensions(size: SizeInt32) -> (u32, u32) {
     (size.Width.max(0) as u32, size.Height.max(0) as u32)
+}
+
+fn texture_size(texture: &ID3D11Texture2D) -> (u32, u32) {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    unsafe { texture.GetDesc(&mut desc) };
+    (desc.Width, desc.Height)
+}
+
+fn texture_of(frame: &Direct3D11CaptureFrame) -> windows::core::Result<ID3D11Texture2D> {
+    unsafe {
+        frame
+            .Surface()?
+            .cast::<IDirect3DDxgiInterfaceAccess>()?
+            .GetInterface()
+    }
 }
 
 fn adapter_of(monitor: HMONITOR) -> anyhow::Result<IDXGIAdapter1> {
@@ -309,23 +357,161 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    use windows::core::w;
 
-    /// A pool of the wrong size is what a display that changes its resolution leaves.
+    const SMALL: (u32, u32) = (640, 480);
+    const LARGE: (u32, u32) = (1920, 1080);
+
+    fn primary_device() -> ID3D11Device {
+        primary_display().unwrap().0
+    }
+
+    /// State with a newest image of `size` that `latest` has not handed out.
+    fn with_unclaimed_image(device: &ID3D11Device, size: (u32, u32)) -> State {
+        State {
+            size,
+            image: Some(create_image(device, size).unwrap()),
+            handed_out: false,
+        }
+    }
+
+    fn image_size(state: &State) -> (u32, u32) {
+        texture_size(state.image.as_ref().unwrap())
+    }
+
     #[test]
-    #[ignore = "needs a desktop session"]
-    fn follows_a_display_that_no_longer_matches_the_pool() {
-        for (w, h) in [(640, 480), (4096, 4096)] {
-            let (tx, rx) = mpsc::channel();
+    #[ignore = "needs a graphics adapter"]
+    fn unclaimed_image_is_replaced_when_the_display_grows() {
+        let device = primary_device();
+        let mut state = with_unclaimed_image(&device, SMALL);
+        // The pool still has the old size, so the first frame is cut off.
+        let cut_off = create_image(&device, SMALL).unwrap();
+        assert!(!state.store(&device, &cut_off, LARGE).unwrap());
+        assert_eq!(state.size, LARGE);
+        let whole = create_image(&device, LARGE).unwrap();
+        assert!(state.store(&device, &whole, LARGE).unwrap());
+        assert_eq!((state.size, image_size(&state)), (LARGE, LARGE));
+    }
+
+    #[test]
+    #[ignore = "needs a graphics adapter"]
+    fn unclaimed_image_is_replaced_when_the_display_shrinks() {
+        let device = primary_device();
+        let mut state = with_unclaimed_image(&device, LARGE);
+        // A smaller display is whole even in a pool of the old size.
+        let old_pool = create_image(&device, LARGE).unwrap();
+        assert!(state.store(&device, &old_pool, SMALL).unwrap());
+        assert_eq!((state.size, image_size(&state)), (SMALL, SMALL));
+    }
+
+    /// A window that never changes by itself, unlike the display.
+    struct StillWindow(HWND);
+
+    impl StillWindow {
+        fn new() -> StillWindow {
+            let window = unsafe {
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    w!("STATIC"),
+                    w!("CastNoah test"),
+                    WS_POPUP | WS_VISIBLE,
+                    100,
+                    100,
+                    300,
+                    200,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            StillWindow(window.unwrap())
+        }
+
+        fn item(&self) -> GraphicsCaptureItem {
+            unsafe {
+                factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+                    .unwrap()
+                    .CreateForWindow(self.0)
+                    .unwrap()
+            }
+        }
+
+        fn resize(&self, w: i32, h: i32) {
+            let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+            unsafe { SetWindowPos(self.0, None, 0, 0, w, h, flags).unwrap() };
+        }
+    }
+
+    impl Drop for StillWindow {
+        fn drop(&mut self) {
+            _ = unsafe { DestroyWindow(self.0) };
+        }
+    }
+
+    /// Waits until images stop coming and returns how many came.
+    fn settle(images: &mpsc::Receiver<()>) -> usize {
+        std::iter::from_fn(|| images.recv_timeout(Duration::from_millis(500)).ok()).count()
+    }
+
+    /// Starts with pools that do not fit, as after a change of resolution.
+    fn ends_with_a_whole_image(device: ID3D11Device, item: GraphicsCaptureItem) {
+        let size = dimensions(item.Size().unwrap());
+        for (w, h) in [(100, 100), (4096, 4096)] {
             let wrong = SizeInt32 {
                 Width: w,
                 Height: h,
             };
-            let capture = Capture::start(Some(wrong), Box::new(move || _ = tx.send(()))).unwrap();
-            rx.recv_timeout(Duration::from_secs(3)).expect("no frame");
-            let mut desc = D3D11_TEXTURE2D_DESC::default();
-            unsafe { capture.latest().unwrap().GetDesc(&mut desc) };
-            assert_eq!((desc.Width, desc.Height), capture.size());
-            assert_ne!(capture.size(), (w as u32, h as u32));
+            let (tx, rx) = mpsc::channel();
+            let on_frame = Box::new(move || _ = tx.send(()));
+            let capture = Capture::start(device.clone(), item.clone(), wrong, on_frame).unwrap();
+            rx.recv_timeout(Duration::from_secs(3))
+                .unwrap_or_else(|_| panic!("no whole image from a {w}x{h} pool"));
+            assert_eq!(capture.size(), size);
+            assert_eq!(texture_size(&capture.latest().unwrap()), size);
         }
+    }
+
+    #[test]
+    #[ignore = "needs a desktop session"]
+    fn display_that_does_not_fit_the_pool_ends_with_a_whole_image() {
+        let (device, item) = primary_display().unwrap();
+        ends_with_a_whole_image(device, item);
+    }
+
+    /// Nothing changes here after the first frame, so waiting for a change would fail.
+    #[test]
+    #[ignore = "needs a desktop session"]
+    fn still_screen_that_does_not_fit_the_pool_ends_with_a_whole_image() {
+        let window = StillWindow::new();
+        ends_with_a_whole_image(primary_device(), window.item());
+    }
+
+    #[test]
+    #[ignore = "needs a desktop session"]
+    fn follows_a_screen_that_is_resized_while_capturing() {
+        let window = StillWindow::new();
+        let (tx, rx) = mpsc::channel();
+        let on_frame = Box::new(move || _ = tx.send(()));
+        let item = window.item();
+        let size = item.Size().unwrap();
+        let capture = Capture::start(primary_device(), item, size, on_frame).unwrap();
+        // The images in between are not taken, as when the sender is slower.
+        settle(&rx);
+        for (w, h) in [(700, 500), (200, 150)] {
+            let before = capture.size();
+            window.resize(w, h);
+            assert!(settle(&rx) > 0, "no image after resizing to {w}x{h}");
+            let expected = dimensions(window.item().Size().unwrap());
+            assert_ne!(capture.size(), before);
+            assert_eq!(capture.size(), expected);
+            assert_eq!(image_size(&lock(&capture.shared.state)), expected);
+        }
+        // The replaced streams let go of what their handlers shared.
+        let shared = Arc::downgrade(&capture.shared);
+        drop(capture);
+        assert_eq!(shared.strong_count(), 0);
     }
 }
