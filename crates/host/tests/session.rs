@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -118,6 +118,8 @@ struct Device {
     /// Everything but pings.
     messages: Receiver<Message>,
     answers_pings: Arc<AtomicBool>,
+    /// The time in the last ping.
+    last_ping: Arc<AtomicU64>,
     clock: DeviceClock,
 }
 
@@ -139,9 +141,12 @@ impl Device {
         let answers_pings = Arc::new(AtomicBool::new(true));
         let clock = DeviceClock(Instant::now());
         let answers = answers_pings.clone();
+        let last_ping = Arc::new(AtomicU64::new(0));
+        let ping = last_ping.clone();
         thread::spawn(move || {
             while let Ok(message) = read_message(&mut reader) {
                 if let Message::Ping { host_us } = message {
+                    ping.store(host_us, SeqCst);
                     if answers.load(SeqCst) {
                         let device_us = clock.now_us();
                         _ = write_message(&mut writer, &Message::Pong { host_us, device_us });
@@ -155,6 +160,7 @@ impl Device {
             stream,
             messages,
             answers_pings,
+            last_ping,
             clock,
         }
     }
@@ -566,6 +572,53 @@ fn an_image_from_before_start_has_no_latency() {
     let samples = stream.shared.history();
     assert_eq!(samples.len(), 1);
     assert_eq!(samples[0].latency, None);
+}
+
+/// The device's clock may have stopped in the pause, so answers from before are wrong.
+#[test]
+fn pings_from_before_a_pause_do_not_count() {
+    let (stream, mut device) = streaming();
+    device.answers_pings.store(false, SeqCst);
+    let first = device.last_ping.load(SeqCst);
+    let start = Instant::now();
+    while device.last_ping.load(SeqCst) == first {
+        assert!(start.elapsed() < 2 * SECOND, "no ping");
+        thread::sleep(ms(5));
+    }
+    let host_us = device.last_ping.load(SeqCst);
+    // As if the device's clock were 5 seconds behind.
+    let device_us = device.clock.now_us() - 5_000_000;
+    let late = Message::Pong { host_us, device_us };
+    device.send(Message::Pause);
+    device.send(late.clone());
+    thread::sleep(ms(50));
+    assert_eq!(stream.shared.state(), SessionState::Paused);
+    device.resize(SIZE);
+    device.wait_for_start();
+    // This one comes when the stream goes on, but answers the same ping.
+    device.send(late);
+    thread::sleep(ms(50));
+
+    let show = |device: &mut Device| {
+        let shown = stream.shared.history().len();
+        // Everything that follows the image before.
+        while let Ok(Message::Frame { seq, .. }) = device.messages.recv_timeout(ms(400)) {
+            device.ack(seq);
+        }
+        stream.screen.draw();
+        let (seq, _) = device.next_frame();
+        device.ack(seq);
+        device.rendered(seq);
+        thread::sleep(ms(50));
+        stream.shared.history()[shown].latency
+    };
+    assert_eq!(show(&mut device), None);
+
+    // The next ping is answered, and then there is a latency again.
+    device.answers_pings.store(true, SeqCst);
+    thread::sleep(ms(1100));
+    let latency = show(&mut device).expect("no latency");
+    assert!(latency < ms(50), "{latency:?}");
 }
 
 #[test]

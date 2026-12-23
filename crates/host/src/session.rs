@@ -320,6 +320,7 @@ pub fn run_stream(
             gate: FrameGate::new(FPS),
             start: now,
             clock: DeviceClock::default(),
+            first_ping: None,
             last_heard: now,
             new_size: Some(size),
             paused: false,
@@ -375,6 +376,9 @@ struct Streamer<'a> {
     /// What the microseconds in `Ping` count from.
     start: Instant,
     clock: DeviceClock,
+    /// The first ping since the start or the last pause. The clock takes no answers to
+    /// earlier ones.
+    first_ping: Option<u64>,
     last_heard: Instant,
     /// The device waits for a `Start` of this size.
     new_size: Option<(u32, u32)>,
@@ -411,6 +415,7 @@ impl Streamer<'_> {
                 if !self.paused {
                     // Before `Start`, which keeps the device busy for a while.
                     let host_us = self.micros(now) as u64;
+                    self.first_ping.get_or_insert(host_us);
                     self.send(&Message::Ping { host_us })?;
                 }
             }
@@ -432,9 +437,11 @@ impl Streamer<'_> {
             Message::Ack { seq } => self.gate.ack(seq),
             Message::Rendered { seq, device_us } => self.rendered(at, seq, device_us),
             Message::Pong { host_us, device_us } => {
-                let received = self.micros(at);
-                self.clock
-                    .answered(host_us as i64, device_us as i64, received);
+                if self.first_ping.is_some_and(|first| host_us >= first) {
+                    let received = self.micros(at);
+                    self.clock
+                        .answered(host_us as i64, device_us as i64, received);
+                }
             }
             Message::Resize { width, height } => {
                 self.new_size = Some((width, height));
@@ -445,6 +452,7 @@ impl Streamer<'_> {
                 self.paused = true;
                 // The device's clock stops while it sleeps.
                 self.clock = DeviceClock::default();
+                self.first_ping = None;
                 self.shared.set_state(SessionState::Paused);
             }
             _ => return Err(Lost::Garbled),
