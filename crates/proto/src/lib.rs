@@ -71,6 +71,23 @@ const PONG: u8 = 9;
 /// Type byte and payload length.
 const HEADER_LEN: usize = 5;
 
+/// Parses the token of [`Message::Hello`] from the 32 hex digits it is passed as when
+/// the app is launched.
+pub fn parse_token(text: &str) -> Option<[u8; 16]> {
+    let (pairs, []) = text.as_bytes().as_chunks::<2>() else {
+        return None;
+    };
+    let digit = |c: u8| char::from(c).to_digit(16).map(|d| d as u8);
+    let mut token = [0; 16];
+    if pairs.len() != token.len() {
+        return None;
+    }
+    for (byte, &[high, low]) in token.iter_mut().zip(pairs) {
+        *byte = digit(high)? << 4 | digit(low)?;
+    }
+    Some(token)
+}
+
 /// Writes one message. Does not flush.
 ///
 /// Fails with `InvalidInput`, writing nothing, if the payload would exceed
@@ -250,6 +267,22 @@ impl Payload<'_> {
 mod tests {
     use super::*;
     use std::io::ErrorKind;
+
+    #[test]
+    fn parses_only_32_hex_digits_as_a_token() {
+        let token = std::array::from_fn(|i| i as u8 * 0x11);
+        assert_eq!(parse_token("00112233445566778899aAbBcCdDeEfF"), Some(token));
+        for bad in [
+            "",
+            "00112233445566778899aabbccddeef",
+            "00112233445566778899aabbccddeeff0",
+            "00112233445566778899aabbccddeefg",
+            "+0112233445566778899aabbccddeeff",
+            "é0112233445566778899aabbccddeef",
+        ] {
+            assert_eq!(parse_token(bad), None, "{bad}");
+        }
+    }
 
     fn every_variant() -> Vec<Message> {
         vec![

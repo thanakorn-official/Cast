@@ -28,4 +28,5 @@ features = [
 ]
 
 [dev-dependencies]
+castnoah-proto = { path = "../proto" }
 windows = { version = "0.101", features = ["Win32_UI_WindowsAndMessaging"] }

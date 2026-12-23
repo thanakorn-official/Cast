@@ -1,0 +1,145 @@
+//! Builds what cargo alone cannot: `cargo xtask apk`.
+
+use std::env;
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, bail, ensure};
+use sha2::{Digest, Sha256};
+
+const BUILD_TOOLS: &str = "37.0.0";
+const NDK: &str = "28.2.13676358";
+const MIN_SDK: &str = "30";
+const TARGET_SDK: &str = "36";
+const RUST_TARGET: &str = "aarch64-linux-android";
+/// The Java on `PATH` may be too old for the Android tools.
+const JAVA_BIN: &str = r"C:\Program Files\Android\Android Studio\jbr\bin";
+/// Protects nothing: the key only has to stay the same, so that updates install.
+const KEY_PASSWORD: &str = "castnoah";
+
+fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["apk"] => apk(),
+        _ => bail!("usage: cargo xtask apk"),
+    }
+}
+
+/// Makes `dist/castnoah.apk` and `dist/castnoah.version`.
+fn apk() -> anyhow::Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .context("xtask has no parent folder")?;
+    let sdk = PathBuf::from(env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is not set")?)
+        .join(r"Android\Sdk");
+    let tools = sdk.join("build-tools").join(BUILD_TOOLS);
+    let java = Path::new(JAVA_BIN);
+
+    let library = build_library(root, &sdk)?;
+    let hash: String = Sha256::digest(&library)
+        .iter()
+        .take(6)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let version = format!("{}+{hash}", env!("CARGO_PKG_VERSION"));
+
+    // Start empty, so that nothing old gets into the package.
+    let work = root.join("target/apk");
+    if work.exists() {
+        fs::remove_dir_all(&work)?;
+    }
+    let in_apk = "lib/arm64-v8a/libcastnoah.so";
+    fs::create_dir_all(work.join("lib/arm64-v8a"))?;
+    fs::write(work.join(in_apk), &library)?;
+
+    let unaligned = work.join("unaligned.apk");
+    let manifest = root.join("crates/android/AndroidManifest.xml");
+    let platform = sdk.join(format!("platforms/android-{TARGET_SDK}/android.jar"));
+    run(Command::new(tools.join("aapt2.exe"))
+        .arg("link")
+        .args([OsStr::new("-o"), unaligned.as_ref()])
+        .args([OsStr::new("--manifest"), manifest.as_ref()])
+        .args([OsStr::new("-I"), platform.as_ref()])
+        .args(["--min-sdk-version", MIN_SDK])
+        .args(["--target-sdk-version", TARGET_SDK])
+        .args(["--version-code", "1", "--version-name", &version]))?;
+    // An APK is a zip file, like a JAR. `M`: without a JAR's own manifest.
+    run(Command::new(java.join("jar.exe"))
+        .arg("ufM")
+        .args([unaligned.as_ref(), OsStr::new("-C"), work.as_ref()])
+        .arg(in_apk))?;
+
+    let aligned = work.join("castnoah.apk");
+    run(Command::new(tools.join("zipalign.exe"))
+        .args(["-P", "16", "4"])
+        .args([&unaligned, &aligned]))?;
+    let key = signing_key(root, java)?;
+    let password = format!("pass:{KEY_PASSWORD}");
+    let apksigner = || {
+        let mut command = Command::new(java.join("java.exe"));
+        command
+            // Without this, Java prints warnings about how the tool is built.
+            .arg("--enable-native-access=ALL-UNNAMED")
+            .arg("-jar")
+            .arg(tools.join("lib/apksigner.jar"));
+        command
+    };
+    run(apksigner()
+        .args([OsStr::new("sign"), OsStr::new("--ks"), key.as_ref()])
+        .args(["--ks-pass", &password])
+        // Only for installing through `adb`, which does not use it.
+        .args(["--v4-signing-enabled", "false"])
+        .arg(&aligned))?;
+    run(apksigner().arg("verify").arg(&aligned))?;
+
+    let dist = root.join("dist");
+    fs::create_dir_all(&dist)?;
+    let output = dist.join("castnoah.apk");
+    fs::copy(&aligned, &output)?;
+    fs::write(dist.join("castnoah.version"), &version)?;
+    println!("{} ({version})", output.display());
+    Ok(())
+}
+
+/// Compiles the app and returns the shared library.
+fn build_library(root: &Path, sdk: &Path) -> anyhow::Result<Vec<u8>> {
+    let linker = sdk.join("ndk").join(NDK).join(format!(
+        r"toolchains\llvm\prebuilt\windows-x86_64\bin\{RUST_TARGET}{MIN_SDK}-clang.cmd"
+    ));
+    ensure!(linker.is_file(), "not found: {}", linker.display());
+    let target_dir = root.join("target");
+    run(Command::new(env!("CARGO"))
+        .args(["build", "--release", "--package", "castnoah-android"])
+        .args(["--target", RUST_TARGET])
+        .args([OsStr::new("--target-dir"), target_dir.as_ref()])
+        .current_dir(root)
+        .env("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", &linker))?;
+    let library = target_dir.join(RUST_TARGET).join("release/libcastnoah.so");
+    fs::read(&library).with_context(|| format!("cannot read {}", library.display()))
+}
+
+/// The signing key, made on first use. A device accepts an update only with the same key.
+fn signing_key(root: &Path, java: &Path) -> anyhow::Result<PathBuf> {
+    let path = root.join(".keys/debug.keystore");
+    if !path.exists() {
+        fs::create_dir_all(root.join(".keys"))?;
+        run(Command::new(java.join("keytool.exe"))
+            .args(["-genkeypair", "-alias", "castnoah", "-dname", "CN=CastNoah"])
+            .args(["-keyalg", "RSA", "-keysize", "2048", "-validity", "10000"])
+            .args(["-storepass", KEY_PASSWORD, "-keypass", KEY_PASSWORD])
+            .args([OsStr::new("-keystore"), path.as_ref()]))?;
+    }
+    Ok(path)
+}
+
+fn run(command: &mut Command) -> anyhow::Result<()> {
+    let program = command.get_program().to_owned();
+    let program = Path::new(&program).display();
+    let status = command
+        .status()
+        .with_context(|| format!("cannot run {program}"))?;
+    ensure!(status.success(), "{program} failed: {status}");
+    Ok(())
+}
