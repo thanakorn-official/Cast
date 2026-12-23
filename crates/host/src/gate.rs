@@ -1,0 +1,325 @@
+//! Decides when the latest captured image gets encoded and sent.
+//!
+//! Frames are only ever dropped here, before encoding, so the H.264 stream
+//! never loses a frame that others depend on.
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+pub struct FrameGate {
+    interval: Duration,
+    next_seq: u32,
+    /// Sent and not yet acknowledged, oldest first.
+    in_flight: VecDeque<u32>,
+    /// An offered image has not been sent yet.
+    pending: bool,
+    /// Earliest time for the next new image; `None` until the first one.
+    fresh_due: Option<Instant>,
+    /// Earliest time for the next repeat. Kept apart from `fresh_due` so that
+    /// a repeat never pushes back a new image.
+    repeat_due: Option<Instant>,
+    repeats_left: u32,
+}
+
+impl FrameGate {
+    /// Frames that may be sent but not yet acknowledged.
+    pub const MAX_IN_FLIGHT: usize = 3;
+    /// How often a still image is sent again, to push it out of the decoder.
+    pub const IDLE_REPEATS: u32 = 3;
+    /// Frame intervals without a new image before the screen counts as still.
+    const IDLE_INTERVALS: u32 = 3;
+
+    pub fn new(fps: u32) -> Self {
+        Self {
+            interval: Duration::from_secs(1) / fps,
+            next_seq: 0,
+            in_flight: VecDeque::with_capacity(Self::MAX_IN_FLIGHT),
+            pending: false,
+            fresh_due: None,
+            repeat_due: None,
+            repeats_left: 0,
+        }
+    }
+
+    /// The screen produced a new image.
+    pub fn offer(&mut self) {
+        self.pending = true;
+    }
+
+    /// `Some(seq)` means: encode the latest image now and send it as `seq`.
+    pub fn poll(&mut self, now: Instant) -> Option<u32> {
+        if now < self.next_deadline_from(now)? {
+            return None;
+        }
+        if self.pending {
+            self.pending = false;
+            self.fresh_due = Some(self.following(self.fresh_due, now));
+            self.repeat_due = Some(now + self.interval * Self::IDLE_INTERVALS);
+            self.repeats_left = Self::IDLE_REPEATS;
+        } else {
+            self.repeat_due = Some(self.following(self.repeat_due, now));
+            self.repeats_left -= 1;
+        }
+        let seq = self.next_seq;
+        self.next_seq = seq.wrapping_add(1);
+        self.in_flight.push_back(seq);
+        Some(seq)
+    }
+
+    /// The device received `seq`, and with it everything sent before.
+    pub fn ack(&mut self, seq: u32) {
+        if let Some(i) = self.in_flight.iter().position(|&s| s == seq) {
+            self.in_flight.drain(..=i);
+        }
+    }
+
+    /// When `poll` will next succeed, or `None` if only `offer` or `ack` can change that.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.next_deadline_from(Instant::now())
+    }
+
+    /// `next_deadline`, with `now` standing in for the first frame's due time.
+    fn next_deadline_from(&self, now: Instant) -> Option<Instant> {
+        if self.pending {
+            (self.in_flight.len() < Self::MAX_IN_FLIGHT).then(|| self.fresh_due.unwrap_or(now))
+        } else {
+            // A repeat never takes the last slot: a new image may arrive any moment.
+            let may_repeat =
+                self.repeats_left > 0 && self.in_flight.len() < Self::MAX_IN_FLIGHT - 1;
+            self.repeat_due.filter(|_| may_repeat)
+        }
+    }
+
+    /// The slot after `due`. Slots sit on a fixed grid so that late wake-ups do
+    /// not lower the frame rate; after falling a whole slot behind, start over
+    /// from `now` instead of bursting to catch up.
+    fn following(&self, due: Option<Instant>, now: Instant) -> Instant {
+        match due {
+            Some(due) if now <= due + self.interval => due + self.interval,
+            _ => now + self.interval,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STEP: Duration = Duration::from_nanos(1_000_000_000 / 60);
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// A gate with `MAX_IN_FLIGHT` unacknowledged frames, and the time of the last one.
+    fn full_gate(t0: Instant) -> (FrameGate, Instant) {
+        let mut gate = FrameGate::new(60);
+        let mut now = t0;
+        for seq in 0..3 {
+            now = t0 + ms(20) * seq;
+            gate.offer();
+            assert_eq!(gate.poll(now), Some(seq));
+        }
+        (gate, now)
+    }
+
+    /// Follows `next_deadline`, acking everything, until the gate has nothing left.
+    fn drain(gate: &mut FrameGate) -> Vec<(Instant, u32)> {
+        let mut sent = Vec::new();
+        while let Some(t) = gate.next_deadline() {
+            let seq = gate.poll(t).expect("poll at the deadline must send");
+            gate.ack(seq);
+            sent.push((t, seq));
+            assert!(sent.len() <= 10, "gate never goes quiet");
+        }
+        sent
+    }
+
+    #[test]
+    fn caps_144hz_input_at_60() {
+        let mut gate = FrameGate::new(60);
+        let t0 = Instant::now();
+        let mut sent = 0;
+        for i in 0..144 {
+            gate.offer();
+            let now = t0 + Duration::from_secs(1) * i / 144;
+            if let Some(seq) = gate.poll(now) {
+                gate.ack(seq);
+                sent += 1;
+            }
+        }
+        assert!((59..=61).contains(&sent), "sent {sent}");
+    }
+
+    #[test]
+    fn holds_60_fps_when_woken_late() {
+        let mut gate = FrameGate::new(60);
+        let t0 = Instant::now();
+        gate.offer();
+        assert!(gate.poll(t0).is_some());
+        for i in 1..60 {
+            gate.offer();
+            // Every wake-up is 5 ms late; that must not add up.
+            let now = t0 + STEP * i + ms(5);
+            let seq = gate.poll(now).expect("on schedule");
+            gate.ack(seq);
+            assert_eq!(gate.poll(now), None);
+            gate.offer();
+            assert_eq!(gate.next_deadline(), Some(t0 + STEP * (i + 1)));
+        }
+    }
+
+    #[test]
+    fn does_not_burst_after_a_long_gap() {
+        let mut gate = FrameGate::new(60);
+        let t0 = Instant::now();
+        gate.offer();
+        assert_eq!(gate.poll(t0), Some(0));
+        let late = t0 + ms(500);
+        gate.offer();
+        assert_eq!(gate.poll(late), Some(1));
+        gate.offer();
+        assert_eq!(gate.poll(late + ms(1)), None);
+        assert_eq!(gate.next_deadline(), Some(late + STEP));
+    }
+
+    #[test]
+    fn first_frame_has_a_deadline_that_polls() {
+        let mut gate = FrameGate::new(60);
+        assert_eq!(gate.next_deadline(), None);
+        assert_eq!(gate.poll(Instant::now()), None);
+        gate.offer();
+        let t = gate.next_deadline().expect("something to send");
+        assert_eq!(gate.poll(t), Some(0));
+    }
+
+    #[test]
+    fn stops_when_acks_stop() {
+        let (mut gate, last) = full_gate(Instant::now());
+        gate.offer();
+        assert_eq!(gate.poll(last + ms(1000)), None);
+        assert_eq!(gate.next_deadline(), None);
+    }
+
+    #[test]
+    fn last_frame_survives_backpressure() {
+        let (mut gate, last) = full_gate(Instant::now());
+        gate.offer();
+        assert_eq!(gate.poll(last + ms(20)), None);
+        gate.ack(0);
+        let t = gate.next_deadline().expect("the pending frame");
+        assert_eq!(gate.poll(t), Some(3));
+    }
+
+    #[test]
+    fn ack_covers_older_frames() {
+        let (mut gate, last) = full_gate(Instant::now());
+        gate.ack(2);
+        for seq in 3..6 {
+            gate.offer();
+            assert_eq!(gate.poll(last + ms(20) * seq), Some(seq));
+        }
+        gate.offer();
+        assert_eq!(gate.poll(last + ms(1000)), None);
+    }
+
+    #[test]
+    fn ignores_unknown_and_repeated_acks() {
+        let (mut gate, last) = full_gate(Instant::now());
+        gate.ack(99);
+        gate.offer();
+        assert_eq!(gate.poll(last + ms(20)), None);
+        gate.ack(0);
+        assert_eq!(gate.poll(last + ms(40)), Some(3));
+        gate.ack(0);
+        gate.offer();
+        assert_eq!(gate.poll(last + ms(60)), None);
+    }
+
+    #[test]
+    fn seq_wraps() {
+        let mut gate = FrameGate::new(60);
+        gate.next_seq = u32::MAX - 1;
+        let t0 = Instant::now();
+        for (i, seq) in [u32::MAX - 1, u32::MAX, 0].into_iter().enumerate() {
+            gate.offer();
+            assert_eq!(gate.poll(t0 + ms(20) * i as u32), Some(seq));
+        }
+        // Acking past the wrap releases all three.
+        gate.ack(0);
+        for i in 3..6 {
+            gate.offer();
+            assert!(gate.poll(t0 + ms(20) * i).is_some());
+        }
+    }
+
+    #[test]
+    fn repeats_last_frame_when_idle_then_stops() {
+        let mut gate = FrameGate::new(60);
+        let t0 = Instant::now();
+        gate.offer();
+        assert_eq!(gate.poll(t0), Some(0));
+        gate.ack(0);
+        assert_eq!(gate.poll(t0 + STEP * 2), None);
+        assert_eq!(
+            drain(&mut gate),
+            [(t0 + STEP * 3, 1), (t0 + STEP * 4, 2), (t0 + STEP * 5, 3)]
+        );
+        assert_eq!(gate.next_deadline(), None);
+        assert_eq!(gate.poll(t0 + ms(1000)), None);
+    }
+
+    #[test]
+    fn a_new_offer_resets_the_repeats() {
+        let mut gate = FrameGate::new(60);
+        let t0 = Instant::now();
+        gate.offer();
+        assert_eq!(gate.poll(t0), Some(0));
+        gate.ack(0);
+        assert_eq!(gate.poll(t0 + STEP * 3), Some(1));
+        gate.ack(1);
+        gate.offer();
+        assert_eq!(gate.poll(t0 + STEP * 10), Some(2));
+        gate.ack(2);
+        let repeats = drain(&mut gate);
+        assert_eq!(repeats.len(), 3);
+        assert_eq!(repeats[0].0, t0 + STEP * 13);
+    }
+
+    #[test]
+    fn a_repeat_does_not_delay_a_fresh_frame() {
+        let mut gate = FrameGate::new(60);
+        let t0 = Instant::now();
+        gate.offer();
+        assert_eq!(gate.poll(t0), Some(0));
+        gate.ack(0);
+        assert_eq!(gate.poll(t0 + STEP * 3), Some(1));
+        gate.offer();
+        assert_eq!(gate.poll(t0 + STEP * 3 + ms(1)), Some(2));
+    }
+
+    #[test]
+    fn repeats_leave_a_slot_for_a_fresh_frame() {
+        let mut gate = FrameGate::new(60);
+        let t0 = Instant::now();
+        gate.offer();
+        assert_eq!(gate.poll(t0), Some(0));
+        assert_eq!(gate.poll(t0 + STEP * 3), Some(1));
+        // Two unacked: the third slot is kept for the screen.
+        assert_eq!(gate.next_deadline(), None);
+        assert_eq!(gate.poll(t0 + ms(1000)), None);
+        gate.offer();
+        assert_eq!(gate.poll(t0 + ms(1000)), Some(2));
+    }
+
+    #[test]
+    fn repeats_resume_after_an_ack() {
+        let mut gate = FrameGate::new(60);
+        let t0 = Instant::now();
+        gate.offer();
+        assert_eq!(gate.poll(t0), Some(0));
+        assert_eq!(gate.poll(t0 + STEP * 3), Some(1));
+        gate.ack(1);
+        assert_eq!(drain(&mut gate).len(), 2);
+    }
+}

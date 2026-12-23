@@ -1,0 +1,5 @@
+[package]
+name = "castnoah-host"
+version.workspace = true
+edition.workspace = true
+publish = false

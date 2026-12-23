@@ -3,5 +3,9 @@
 version = 4
 
 [[package]]
+name = "castnoah-host"
+version = "0.1.0"
+
+[[package]]
 name = "castnoah-proto"
 version = "0.1.0"
