@@ -60,12 +60,8 @@ fn apk() -> anyhow::Result<()> {
     let java = Path::new(JAVA_BIN);
 
     let library = build_library(root, &sdk)?;
-    let hash: String = Sha256::digest(&library)
-        .iter()
-        .take(6)
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    let version = format!("{}+{hash}", env!("CARGO_PKG_VERSION"));
+    let manifest = root.join("crates/android/AndroidManifest.xml");
+    let version = version(&library, &fs::read(&manifest)?);
 
     // Start empty, so that nothing old gets into the package.
     let work = root.join("target/apk");
@@ -77,7 +73,6 @@ fn apk() -> anyhow::Result<()> {
     fs::write(work.join(in_apk), &library)?;
 
     let unaligned = work.join("unaligned.apk");
-    let manifest = root.join("crates/android/AndroidManifest.xml");
     let platform = sdk.join(format!("platforms/android-{TARGET_SDK}/android.jar"));
     run(Command::new(tools.join("aapt2.exe"))
         .arg("link")
@@ -125,6 +120,20 @@ fn apk() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Differs for every app that differs, because a device gets the app only if it has another
+/// version.
+fn version(library: &[u8], manifest: &[u8]) -> String {
+    let hash: String = Sha256::new()
+        .chain_update(library)
+        .chain_update(manifest)
+        .finalize()
+        .iter()
+        .take(6)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("{}+{hash}", env!("CARGO_PKG_VERSION"))
+}
+
 /// Compiles the app and returns the shared library.
 fn build_library(root: &Path, sdk: &Path) -> anyhow::Result<Vec<u8>> {
     let linker = sdk.join("ndk").join(NDK).join(format!(
@@ -164,4 +173,20 @@ fn run(command: &mut Command) -> anyhow::Result<()> {
         .with_context(|| format!("cannot run {program}"))?;
     ensure!(status.success(), "{program} failed: {status}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_version_changes_with_the_library_and_the_manifest() {
+        let first = version(b"library", b"manifest");
+        assert_eq!(first, version(b"library", b"manifest"));
+        assert_ne!(first, version(b"library 2", b"manifest"));
+        assert_ne!(first, version(b"library", b"manifest 2"));
+        let (number, hash) = first.split_once('+').unwrap();
+        assert_eq!(number, env!("CARGO_PKG_VERSION"));
+        assert_eq!(hash.len(), 12);
+    }
 }
