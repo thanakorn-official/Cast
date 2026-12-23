@@ -35,21 +35,28 @@ fn without_handle(display: Display) -> Display {
 
 /// The displays and how often each is refreshed.
 fn arrangement() -> Vec<(Display, u32)> {
-    let displays = attached().unwrap();
-    displays
-        .into_iter()
-        .map(without_handle)
-        .map(|display| {
-            let mut mode = DEVMODEW {
-                dmSize: size_of::<DEVMODEW>() as u16,
-                ..Default::default()
-            };
-            let name = HSTRING::from(&display.name);
-            let found = unsafe { EnumDisplaySettingsW(&name, ENUM_CURRENT_SETTINGS, &mut mode) };
-            assert!(found.as_bool(), "{display:?}");
-            (display, mode.dmDisplayFrequency)
-        })
-        .collect()
+    loop {
+        let displays = attached().unwrap().into_iter().map(without_handle);
+        let rated = displays.map(|display| {
+            let rate = refresh_rate(&display)?;
+            Some((display, rate))
+        });
+        // One of them can go away in between.
+        if let Some(rated) = rated.collect() {
+            return rated;
+        }
+    }
+}
+
+/// `None` if the display is gone.
+fn refresh_rate(display: &Display) -> Option<u32> {
+    let mut mode = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    let name = HSTRING::from(&display.name);
+    let found = unsafe { EnumDisplaySettingsW(&name, ENUM_CURRENT_SETTINGS, &mut mode) };
+    found.as_bool().then_some(mode.dmDisplayFrequency)
 }
 
 /// The displays that are not in `before`, all of which must be unchanged.
