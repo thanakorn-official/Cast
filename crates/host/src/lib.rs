@@ -6,10 +6,12 @@ pub mod annexb;
 pub mod capture;
 pub mod displays;
 pub mod encoder;
+pub mod fit;
 pub mod gate;
 pub mod layout;
 mod screen;
 pub mod session;
+pub mod settings;
 pub mod stats;
 pub mod vdd;
 

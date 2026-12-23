@@ -663,9 +663,10 @@ impl Session {
     }
 
     /// The size of the device's window while the additional display has no mode that fits it,
-    /// so that the picture has black bars.
+    /// so that the picture has black bars. `None` once the session has ended.
     pub fn unfitted(&self) -> Option<(u32, u32)> {
-        *lock(&self.unfitted)
+        let ended = matches!(self.state(), SessionState::Ended(_));
+        lock(&self.unfitted).filter(|_| !ended)
     }
 
     /// Returns when the thread has ended, the additional display is gone and the device is
@@ -775,5 +776,24 @@ impl Drop for Cleanup<'_> {
                 eprintln!("{}: {e}", self.serial);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_is_unfitted_after_the_end() {
+        let session = Session {
+            stop: Arc::default(),
+            shared: Arc::default(),
+            unfitted: Arc::new(Mutex::new(Some((1528, 720)))),
+            thread: None,
+        };
+        session.shared.set_state(SessionState::Paused);
+        assert_eq!(session.unfitted(), Some((1528, 720)));
+        session.shared.set_state(SessionState::Ended(None));
+        assert_eq!(session.unfitted(), None);
     }
 }

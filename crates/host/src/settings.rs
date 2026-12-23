@@ -1,0 +1,137 @@
+//! What the user chose for each device, kept in a small text file.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::session::ScreenMode;
+
+/// One line for each device: its serial number, a space, and one of the words in `MODES`.
+pub struct Settings {
+    path: PathBuf,
+    modes: BTreeMap<String, ScreenMode>,
+}
+
+const MODES: [(&str, ScreenMode); 2] = [
+    ("mirror", ScreenMode::Mirror),
+    ("extend", ScreenMode::Extend),
+];
+
+impl Settings {
+    /// Leaves out whatever cannot be read.
+    pub fn load(path: &Path) -> Settings {
+        // It does not exist until something has been chosen.
+        let text = fs::read_to_string(path).unwrap_or_default();
+        let modes = text.lines().filter_map(|line| {
+            let (serial, word) = line.split_once(' ')?;
+            let (_, mode) = MODES.iter().find(|(name, _)| *name == word)?;
+            Some((serial.into(), *mode))
+        });
+        Settings {
+            path: path.into(),
+            modes: modes.collect(),
+        }
+    }
+
+    /// `Mirror` for a device that nothing is known about.
+    pub fn mode(&self, serial: &str) -> ScreenMode {
+        self.modes.get(serial).copied().unwrap_or_default()
+    }
+
+    /// If this fails, the choice still counts until the program ends.
+    pub fn set_mode(&mut self, serial: &str, mode: ScreenMode) -> io::Result<()> {
+        self.modes.insert(serial.into(), mode);
+        let mut text = String::new();
+        for (serial, mode) in &self.modes {
+            for (word, _) in MODES.iter().filter(|(_, m)| m == mode) {
+                text += &format!("{serial} {word}\n");
+            }
+        }
+        if let Some(folder) = self.path.parent() {
+            fs::create_dir_all(folder)?;
+        }
+        fs::write(&self.path, text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A folder that does not exist yet, and is removed afterwards.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(test: &str) -> Folder {
+            let name = format!("castnoah-settings-{test}-{}", std::process::id());
+            let folder = std::env::temp_dir().join(name);
+            _ = fs::remove_dir_all(&folder);
+            Folder(folder)
+        }
+
+        fn file(&self) -> PathBuf {
+            self.0.join("settings.txt")
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn remembers_the_mode_of_each_device() {
+        let folder = Folder::new("remembers");
+        let mut settings = Settings::load(&folder.file());
+        assert_eq!(settings.mode("a"), ScreenMode::Mirror);
+        settings.set_mode("a", ScreenMode::Extend).unwrap();
+        settings.set_mode("b", ScreenMode::Extend).unwrap();
+        settings.set_mode("b", ScreenMode::Mirror).unwrap();
+        assert_eq!(settings.mode("a"), ScreenMode::Extend);
+
+        let again = Settings::load(&folder.file());
+        assert_eq!(again.mode("a"), ScreenMode::Extend);
+        assert_eq!(again.mode("b"), ScreenMode::Mirror);
+        assert_eq!(again.mode("c"), ScreenMode::Mirror);
+    }
+
+    #[test]
+    fn a_damaged_file_means_mirror_and_can_be_written_again() {
+        let folder = Folder::new("damaged");
+        fs::create_dir_all(&folder.0).unwrap();
+        for damaged in [
+            &b"\xff\xfe\x00a extend"[..],
+            b"a\na what\nextend\n\n a",
+            b"",
+        ] {
+            fs::write(folder.file(), damaged).unwrap();
+            let mut settings = Settings::load(&folder.file());
+            assert_eq!(settings.mode("a"), ScreenMode::Mirror, "{damaged:?}");
+            settings.set_mode("a", ScreenMode::Extend).unwrap();
+            assert_eq!(Settings::load(&folder.file()).mode("a"), ScreenMode::Extend);
+        }
+    }
+
+    #[test]
+    fn one_damaged_line_does_not_affect_the_others() {
+        let folder = Folder::new("line");
+        fs::create_dir_all(&folder.0).unwrap();
+        fs::write(folder.file(), "a extend\r\nb exte\nc extend").unwrap();
+        let settings = Settings::load(&folder.file());
+        assert_eq!(settings.mode("a"), ScreenMode::Extend);
+        assert_eq!(settings.mode("b"), ScreenMode::Mirror);
+        assert_eq!(settings.mode("c"), ScreenMode::Extend);
+    }
+
+    #[test]
+    fn a_choice_that_cannot_be_saved_still_counts() {
+        let folder = Folder::new("unsaved");
+        // A folder is where the file should be.
+        fs::create_dir_all(folder.file()).unwrap();
+        let mut settings = Settings::load(&folder.file());
+        assert!(settings.set_mode("a", ScreenMode::Extend).is_err());
+        assert_eq!(settings.mode("a"), ScreenMode::Extend);
+    }
+}

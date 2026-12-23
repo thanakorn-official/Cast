@@ -57,6 +57,9 @@ const GPU_TIMEOUT: Duration = Duration::from_secs(1);
 /// Between attempts to extend the desktop, which can fail while Windows is still busy.
 const EXTEND_INTERVAL: Duration = Duration::from_secs(1);
 const CHECK_INTERVAL: Duration = Duration::from_millis(20);
+/// For programs to close the driver, such as this one after its last display.
+const DISABLE_TIMEOUT: Duration = Duration::from_secs(5);
+const ENABLE_TIMEOUT: Duration = Duration::from_secs(10);
 
 const GONE: &str = "จอเสริมหายไป (ถูกปิดใน Windows หรือไดรเวอร์เอาออก) กด \"เริ่ม\" อีกครั้ง";
 const NOT_EXTENDED: &str =
@@ -75,10 +78,9 @@ pub enum VddError {
 impl fmt::Display for VddError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            VddError::NotInstalled => f.write_str(
-                "ยังไม่ได้ติดตั้งไดรเวอร์จอเสมือน Parsec Virtual Display Driver \
-                ติดตั้งก่อนแล้วลองอีกครั้ง หรือใช้แบบแสดงซ้ำจอหลักแทน",
-            ),
+            VddError::NotInstalled => {
+                f.write_str("จอเสริมต้องใช้ไดรเวอร์ Parsec Virtual Display Driver ดูวิธีติดตั้งใน README")
+            }
             VddError::NotWorking(reason) => write!(
                 f,
                 "ไดรเวอร์จอเสมือน Parsec ไม่ทำงาน ({reason}) เปิดคอมใหม่แล้วลองอีกครั้ง \
@@ -530,8 +532,60 @@ fn interface_path(interface: &GUID) -> Option<String> {
     (result == CR_SUCCESS).then(|| strings(&list))?.pop()
 }
 
+pub(crate) fn is_installed() -> bool {
+    installed_device(HARDWARE_ID).is_some()
+}
+
+/// Whether a display of the driver is still connected after the time in which it removes
+/// those that nobody uses.
+pub(crate) fn is_in_use() -> anyhow::Result<bool> {
+    wait_for_unused_displays()?;
+    Ok(!displays::connected(MONITOR_ID)?.is_empty())
+}
+
+/// Restarts the driver, and nothing else, so that it reads its sizes again. This takes
+/// administrator rights and closes all of its displays. Returns when it can be used again.
+pub(crate) fn restart() -> anyhow::Result<()> {
+    let device = installed_device(HARDWARE_ID).context("the driver is not installed")?;
+    // Until the PC restarts at the latest, because `CM_DISABLE_PERSIST` is not there.
+    // Windows refuses while a program still has the driver open.
+    until_done(DISABLE_TIMEOUT, || unsafe {
+        CM_Disable_DevNode(device, CM_DISABLE_UI_NOT_OK)
+    })
+    .context("disabling")?;
+    until_done(ENABLE_TIMEOUT, || unsafe { CM_Enable_DevNode(device, 0) }).context("enabling")?;
+    let deadline = Instant::now() + ENABLE_TIMEOUT;
+    while interface_path(&INTERFACE).is_none() {
+        ensure!(Instant::now() < deadline, "it does not start");
+        thread::sleep(CHECK_INTERVAL);
+    }
+    Ok(())
+}
+
+/// Calls `change` until it succeeds, but not for longer than `timeout`.
+fn until_done(timeout: Duration, change: impl Fn() -> CONFIGRET) -> anyhow::Result<()> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match change() {
+            CR_SUCCESS => return Ok(()),
+            // Asking again does not help.
+            CR_ACCESS_DENIED => bail!("no administrator rights"),
+            e => ensure!(Instant::now() < deadline, "error {}", e.0),
+        }
+        thread::sleep(CHECK_INTERVAL);
+    }
+}
+
 /// The problem that Windows has with the installed driver, or `None` if it is not installed.
 fn installed_problem(hardware_id: &str) -> Option<u32> {
+    let device = installed_device(hardware_id)?;
+    let (mut status, mut problem) = Default::default();
+    unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, device, 0) };
+    Some(problem.0)
+}
+
+/// The driver's adapter, whether it works or not.
+fn installed_device(hardware_id: &str) -> Option<u32> {
     let mut list = vec![0; 16 * 1024];
     let class = HSTRING::from(format!("{{{GUID_DEVCLASS_DISPLAY:?}}}"));
     let filter = CM_GETIDLIST_FILTER_CLASS | CM_GETIDLIST_FILTER_PRESENT;
@@ -545,13 +599,10 @@ fn installed_problem(hardware_id: &str) -> Option<u32> {
         let result = unsafe { CM_Locate_DevNodeW(&mut device, &id, CM_LOCATE_DEVNODE_NORMAL) };
         (result == CR_SUCCESS).then_some(device)
     });
-    let ours = devices.find(|device| {
+    devices.find(|device| {
         let ids = hardware_ids(*device);
         ids.iter().any(|id| id.eq_ignore_ascii_case(hardware_id))
-    })?;
-    let (mut status, mut problem) = Default::default();
-    unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, ours, 0) };
-    Some(problem.0)
+    })
 }
 
 fn hardware_ids(device: u32) -> Vec<String> {
@@ -691,6 +742,31 @@ mod tests {
     fn tells_when_the_driver_is_not_installed() {
         let result = Driver::open(&NO_INTERFACE, r"Root\CastNoah\Missing");
         assert_eq!(result.err(), Some(VddError::NotInstalled));
+    }
+
+    #[test]
+    fn asks_again_until_a_change_is_done() {
+        let calls = Cell::new(0);
+        let change = |answers: &'static [CONFIGRET]| {
+            calls.set(0);
+            until_done(Duration::from_millis(100), || {
+                calls.set(calls.get() + 1);
+                answers[answers.len().min(calls.get()) - 1]
+            })
+        };
+        change(&[CR_REMOVE_VETOED, CR_REMOVE_VETOED, CR_SUCCESS]).unwrap();
+        assert_eq!(calls.get(), 3);
+        assert!(change(&[CR_REMOVE_VETOED]).is_err());
+        assert!(calls.get() > 1);
+        assert!(change(&[CR_ACCESS_DENIED]).is_err());
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    #[ignore = "needs the Parsec driver"]
+    fn finds_the_installed_driver_that_nobody_uses() {
+        assert!(is_installed());
+        assert!(!is_in_use().unwrap());
     }
 
     #[test]
