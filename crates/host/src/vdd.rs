@@ -22,7 +22,8 @@ use windows::Win32::System::Threading::*;
 use windows::core::{GUID, HSTRING};
 
 use crate::capture;
-use crate::displays::{self, Display, Target, attached, best_mode};
+use crate::displays::{self, Display, Mode, Target, Turn, attached, best_mode};
+use crate::patience::Patience;
 
 const INTERFACE: GUID = GUID::from_u128(0x00b41627_04c4_429e_a26e_0265cf50c8fa);
 const HARDWARE_ID: &str = r"Root\Parsec\VDA";
@@ -48,8 +49,9 @@ const REMOVE_TIMEOUT: Duration = Duration::from_secs(4);
 /// For Windows to follow, or for the driver to notice that the pings have stopped.
 const GONE_TIMEOUT: Duration = Duration::from_secs(5);
 const FIT_TIMEOUT: Duration = Duration::from_secs(3);
-/// How long Windows' lists may disagree about a display that is still connected.
-const SETTLE_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long Windows' lists may disagree about a display that is still connected. While the
+/// mode of ours changed, that was up to 0.76 s. Longer means that it was switched off.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long the driver can take to remove a display that gets no pings.
 const UNUSED_TIMEOUT: Duration = Duration::from_millis(3500);
 /// For Direct3D to learn of a change to the displays, such as the end of the last one.
@@ -63,13 +65,12 @@ const RESTART_TIMEOUT: Duration = Duration::from_secs(8);
 /// Between attempts at such a step. Each one asks the whole system.
 const RESTART_INTERVAL: Duration = Duration::from_millis(400);
 
-const GONE: &str = "จอเสริมหายไป (ถูกปิดใน Windows หรือไดรเวอร์เอาออก) กด \"เริ่ม\" อีกครั้ง";
+pub(crate) const GONE: &str = "จอเสริมหายไป (ถูกปิดใน Windows หรือไดรเวอร์เอาออก) กด \"เริ่ม\" อีกครั้ง";
 const NOT_EXTENDED: &str =
     "Windows ไม่ยอมขยายหน้าจอไปที่จอเสริม ถ้าล็อกหน้าจออยู่ให้ปลดล็อก แล้วกด \"เริ่ม\" อีกครั้ง";
 const NOT_ALL_ON: &str =
     "จอจริงบางจอปิดอยู่หรือแสดงภาพซ้ำกัน กด Win+P แล้วเลือก \"ขยาย\" จากนั้นกด \"เริ่ม\" อีกครั้ง";
 const NOT_FITTED: &str = "ตั้งขนาดจอเสริมไม่ได้ กด \"เริ่ม\" อีกครั้ง";
-const IS_PRIMARY: &str = "จอเสริมถูกตั้งเป็นจอหลักอยู่ เปิดการตั้งค่าจอของ Windows แล้วตั้งจอจริงเป็นจอหลักก่อน";
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum VddError {
@@ -109,35 +110,52 @@ pub struct VirtualDisplay {
     /// `None` until Windows has noticed it.
     target: Option<Target>,
     ping: Ping,
+    /// For every wait except those for the driver's answers, which are needed to remove the
+    /// display.
+    patience: Patience,
+}
+
+/// Whether a display is still there.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) enum Presence {
+    /// As a part of the desktop, like this.
+    Shown(Display),
+    /// Connected, but not a part of the desktop of its own: the user has switched it off.
+    Off,
+    /// Not connected any more, or not for long.
+    Gone,
 }
 
 impl VirtualDisplay {
     /// Adds a display and waits until it is part of the desktop.
-    pub fn add() -> anyhow::Result<VirtualDisplay> {
+    pub fn add(patience: &Patience) -> anyhow::Result<VirtualDisplay> {
+        patience.check()?;
         let deadline = Instant::now() + ADD_TIMEOUT;
         // From here on, dropping `display` cleans up after a failure.
-        let mut display = Self::connect(deadline)?;
+        let mut display = Self::connect(deadline, patience)?;
         display.join_desktop(deadline)?;
         Ok(display)
     }
 
     /// Has the driver add a display, which Windows may not have noticed yet.
-    fn connect(deadline: Instant) -> anyhow::Result<VirtualDisplay> {
+    fn connect(deadline: Instant, patience: &Patience) -> anyhow::Result<VirtualDisplay> {
         let driver = Arc::new(Driver::open(&INTERFACE, HARDWARE_ID)?);
         ensure!(displays::all_extended_except(MONITOR_ID)?, NOT_ALL_ON);
-        wait_for_unused_displays()?;
+        wait_for_unused_displays(patience)?;
         // Capturing and encoding work with any choice, only slower.
         if let Err(e) = choose_primary_gpu(&driver) {
             eprintln!("the virtual display may be on another GPU: {e:#}");
         }
         let others = displays::connected(MONITOR_ID)?;
-        Self::connect_beside(others, driver, deadline)
+        patience.check()?;
+        Self::connect_beside(others, driver, deadline, patience.clone())
     }
 
     fn connect_beside(
         mut others: Vec<Target>,
         driver: Arc<Driver>,
         deadline: Instant,
+        patience: Patience,
     ) -> anyhow::Result<VirtualDisplay> {
         let ping = Ping::start({
             let driver = driver.clone();
@@ -161,6 +179,7 @@ impl VirtualDisplay {
             others,
             target: None,
             ping,
+            patience,
         })
     }
 
@@ -169,6 +188,7 @@ impl VirtualDisplay {
         let mut next_extend = Instant::now();
         let mut refusal = None;
         loop {
+            self.patience.check()?;
             self.ping.check()?;
             if self.target.is_none() {
                 let connected = displays::connected(MONITOR_ID)?;
@@ -187,7 +207,7 @@ impl VirtualDisplay {
             if Instant::now() >= deadline {
                 break;
             }
-            thread::sleep(CHECK_INTERVAL);
+            self.patience.sleep(CHECK_INTERVAL)?;
         }
         match (self.target, refusal) {
             (None, _) => Err(not_working("สั่งเพิ่มจอแล้ว แต่จอไม่ขึ้น").into()),
@@ -196,22 +216,21 @@ impl VirtualDisplay {
         }
     }
 
-    /// Gives it the mode that fills `window` best. Returns whether that is an exact fit.
+    /// Gives it the mode that fills `window` best, unless it is the primary display now.
+    /// Returns whether the driver has a mode that is an exact fit.
     pub fn fit(&self, window: (u32, u32)) -> anyhow::Result<bool> {
         let display = self.display()?;
-        ensure!(!display.primary, IS_PRIMARY);
         let modes = displays::modes(&display.name);
-        let (mode, turn) = best_mode(&modes, window).context(NOT_FITTED)?;
-        let size = mode.turned(turn);
-        if display.size != size {
+        let fit = plan_fit(&display, &modes, window).context(NOT_FITTED)?;
+        if let Some((mode, turn)) = fit.change {
             displays::set_mode(&display.name, mode, turn).context(NOT_FITTED)?;
             let deadline = Instant::now() + FIT_TIMEOUT;
-            while self.display()?.size != size {
+            while self.display()?.size != mode.turned(turn) {
                 ensure!(Instant::now() < deadline, NOT_FITTED);
-                thread::sleep(CHECK_INTERVAL);
+                self.patience.sleep(CHECK_INTERVAL)?;
             }
         }
-        Ok(size == window)
+        Ok(fit.is_exact)
     }
 
     /// The display as it is now. Fails if it is not there any more, or will not stay.
@@ -224,10 +243,22 @@ impl VirtualDisplay {
             };
             Ok(attached()?.into_iter().find(|d| d.name == name))
         };
-        // Not being able to tell is no reason to give up.
-        let is_connected =
-            || displays::connected(MONITOR_ID).map_or(true, |all| all.contains(&target));
-        settled(read, is_connected, SETTLE_TIMEOUT)
+        settled(
+            read,
+            || is_connected(target),
+            SETTLE_TIMEOUT,
+            &self.patience,
+        )
+    }
+
+    /// Takes a moment if it cannot be read, because that is also so while its mode changes.
+    pub(crate) fn presence(&self) -> Presence {
+        if let Ok(display) = self.display() {
+            return Presence::Shown(display);
+        }
+        // Without pings the driver removes it.
+        let stays = self.ping.check().is_ok() && self.target.is_some_and(is_connected);
+        if stays { Presence::Off } else { Presence::Gone }
     }
 
     /// Has the driver remove it without our knowledge, as if it had crashed.
@@ -236,6 +267,12 @@ impl VirtualDisplay {
         let index = (self.index as u16).to_be_bytes();
         let deadline = Instant::now() + REQUEST_TIMEOUT;
         self.driver.change(REMOVE, &index, deadline).unwrap();
+    }
+
+    /// Switches it off, as the user can do in the settings of Windows.
+    #[cfg(test)]
+    pub(crate) fn switch_off(&self) {
+        displays::switch_off(self.target.unwrap());
     }
 }
 
@@ -263,18 +300,51 @@ pub(crate) fn last_removal() -> Option<Instant> {
     *LAST_REMOVAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Not being able to tell is no reason to give up.
+fn is_connected(target: Target) -> bool {
+    displays::connected(MONITOR_ID).map_or(true, |all| all.contains(&target))
+}
+
+/// What to do so that a display fills a window.
+#[derive(PartialEq, Eq, Debug)]
+struct Fit {
+    /// The mode to set, if it has another one.
+    change: Option<(Mode, Turn)>,
+    /// Whether one of its modes leaves no black bars.
+    is_exact: bool,
+}
+
+/// `None` if there is nothing to choose from. The primary display stays as it is: the user
+/// must be able to work on it, and to make another one the primary again.
+fn plan_fit(display: &Display, modes: &[Mode], window: (u32, u32)) -> Option<Fit> {
+    let best = best_mode(modes, window);
+    if display.primary {
+        return Some(Fit {
+            change: None,
+            is_exact: best.is_none_or(|(mode, turn)| mode.turned(turn) == window),
+        });
+    }
+    let (mode, turn) = best?;
+    let size = mode.turned(turn);
+    Some(Fit {
+        change: (display.size != size).then_some((mode, turn)),
+        is_exact: size == window,
+    })
+}
+
 /// What `read` finds, which can be nothing for a moment while the displays change. There is
 /// no point in waiting for a display that is not connected any more.
 fn settled<T>(
     read: impl Fn() -> anyhow::Result<Option<T>>,
     is_connected: impl Fn() -> bool,
     timeout: Duration,
+    patience: &Patience,
 ) -> anyhow::Result<T> {
     let deadline = Instant::now() + timeout;
     loop {
         match read() {
             Ok(Some(found)) => return Ok(found),
-            _ if is_connected() && Instant::now() < deadline => thread::sleep(CHECK_INTERVAL),
+            _ if is_connected() && Instant::now() < deadline => patience.sleep(CHECK_INTERVAL)?,
             Ok(None) => bail!(GONE),
             Err(e) => return Err(e.context(GONE)),
         }
@@ -324,10 +394,10 @@ impl Removal {
 
 /// Our pings would also keep alive a display that nobody uses any more, such as that of a
 /// program that was killed. Those that stay belong to other programs.
-fn wait_for_unused_displays() -> anyhow::Result<()> {
+fn wait_for_unused_displays(patience: &Patience) -> anyhow::Result<()> {
     let deadline = Instant::now() + UNUSED_TIMEOUT;
     while !displays::connected(MONITOR_ID)?.is_empty() && Instant::now() < deadline {
-        thread::sleep(CHECK_INTERVAL);
+        patience.sleep(CHECK_INTERVAL)?;
     }
     Ok(())
 }
@@ -542,7 +612,7 @@ pub(crate) fn is_installed() -> bool {
 /// Whether a display of the driver is still connected after the time in which it removes
 /// those that nobody uses.
 pub(crate) fn is_in_use() -> anyhow::Result<bool> {
-    wait_for_unused_displays()?;
+    wait_for_unused_displays(&Patience::default())?;
     Ok(!displays::connected(MONITOR_ID)?.is_empty())
 }
 
@@ -695,6 +765,7 @@ fn strings(list: &[u16]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::patience::Interrupted;
     use std::cell::{Cell, RefCell};
     use windows::Win32::Foundation::E_FAIL;
     use windows::Win32::Graphics::Dxgi::*;
@@ -784,23 +855,88 @@ mod tests {
 
     #[test]
     fn a_connected_display_is_read_again() {
-        let found = settled(unsettled(), || true, SETTLE_TIMEOUT);
+        let found = settled(unsettled(), || true, SETTLE_TIMEOUT, &Patience::default());
         assert_eq!(found.unwrap(), 4);
     }
 
     #[test]
     fn a_display_that_cannot_be_read_is_gone() {
         let start = Instant::now();
-        let gone = settled(unsettled(), || false, SETTLE_TIMEOUT);
+        let patience = &Patience::default();
+        let gone = settled(unsettled(), || false, SETTLE_TIMEOUT, patience);
         assert_eq!(gone.unwrap_err().to_string(), GONE);
         assert!(start.elapsed() < SETTLE_TIMEOUT / 2, "waited for nothing");
 
         // Such as one that the user has switched off.
-        let off = settled(|| Ok(None::<u32>), || true, Duration::from_millis(100));
+        let off = settled(
+            || Ok(None::<u32>),
+            || true,
+            Duration::from_millis(100),
+            patience,
+        );
         assert_eq!(off.unwrap_err().to_string(), GONE);
         let failing = || -> anyhow::Result<Option<u32>> { bail!("not in Thai") };
-        let error = settled(failing, || true, Duration::from_millis(100));
+        let error = settled(failing, || true, Duration::from_millis(100), patience);
         assert_eq!(error.unwrap_err().to_string(), GONE);
+    }
+
+    #[test]
+    fn looking_for_a_display_can_be_interrupted() {
+        let patience = Patience::default();
+        patience.stop();
+        let start = Instant::now();
+        let result = settled(|| Ok(None::<u32>), || true, SETTLE_TIMEOUT, &patience);
+        assert!(result.unwrap_err().is::<Interrupted>());
+        assert!(start.elapsed() < SETTLE_TIMEOUT / 2);
+    }
+
+    const MODES: [Mode; 2] = [
+        Mode {
+            width: 1280,
+            height: 800,
+        },
+        Mode {
+            width: 1920,
+            height: 1080,
+        },
+    ];
+
+    fn of_size(size: (u32, u32), primary: bool) -> Display {
+        Display {
+            name: r"\\.\DISPLAY55".into(),
+            monitor: 1,
+            size,
+            origin: (0, 0),
+            primary,
+        }
+    }
+
+    #[test]
+    fn a_display_gets_the_best_mode_unless_it_has_it() {
+        let plan = |size, window| plan_fit(&of_size(size, false), &MODES, window).unwrap();
+        let fit = |change, is_exact| Fit { change, is_exact };
+        let turned = Some((MODES[0], Turn::Portrait));
+        assert_eq!(plan((1920, 1080), (800, 1280)), fit(turned, true));
+        assert_eq!(plan((800, 1280), (800, 1280)), fit(None, true));
+        let close = Some((MODES[1], Turn::Landscape));
+        assert_eq!(plan((1280, 800), (1528, 720)), fit(close, false));
+        assert_eq!(plan((1920, 1080), (1528, 720)), fit(None, false));
+        assert_eq!(plan_fit(&of_size((1280, 800), false), &[], (1, 1)), None);
+    }
+
+    #[test]
+    fn the_primary_display_is_never_changed() {
+        let plan = |modes, window| plan_fit(&of_size((1920, 1080), true), modes, window).unwrap();
+        let fit = |is_exact| Fit {
+            change: None,
+            is_exact,
+        };
+        // It has black bars now, but adding this size would change nothing.
+        assert_eq!(plan(&MODES, (1280, 800)), fit(true));
+        assert_eq!(plan(&MODES, (800, 1280)), fit(true));
+        assert_eq!(plan(&MODES, (1528, 720)), fit(false));
+        // Then nobody can tell, which is no reason to end.
+        assert_eq!(plan(&[], (1528, 720)), fit(true));
     }
 
     #[test]
@@ -968,7 +1104,7 @@ mod tests {
             let driver = Driver::open(&INTERFACE, HARDWARE_ID).unwrap();
             driver.choose_gpu(other.AdapterLuid).unwrap();
         }
-        let display = VirtualDisplay::add().unwrap();
+        let display = VirtualDisplay::add(&Patience::default()).unwrap();
         let gpu = gpu_of(|| display.display().unwrap());
         assert_eq!(gpu.AdapterLuid, gpu_of(primary).AdapterLuid);
     }
@@ -984,7 +1120,10 @@ mod tests {
         });
         // Another program adds one after the displays of others were listed.
         let other = driver.change(ADD, &[], soon()).unwrap();
-        let mut own = VirtualDisplay::connect_beside(vec![], driver.clone(), soon()).unwrap();
+        let connect_beside = |others| {
+            VirtualDisplay::connect_beside(others, driver.clone(), soon(), Patience::default())
+        };
+        let mut own = connect_beside(vec![]).unwrap();
         own.join_desktop(soon()).unwrap();
         assert_ne!(own.index, other);
         assert!(has_number(&own.target.unwrap(), own.index));
@@ -998,7 +1137,7 @@ mod tests {
         // The other one goes away while ours waits for its turn, and ours gets its number.
         let index = (other as u16).to_be_bytes();
         driver.change(REMOVE, &index, soon()).unwrap();
-        let mut own = VirtualDisplay::connect_beside(left, driver, soon()).unwrap();
+        let mut own = connect_beside(left).unwrap();
         assert_eq!(own.index, other);
         own.join_desktop(soon()).unwrap();
         own.display().unwrap();
@@ -1007,18 +1146,21 @@ mod tests {
     #[test]
     #[ignore = "needs the Parsec driver"]
     fn a_display_without_pings_is_an_error() {
-        let mut display = VirtualDisplay::add().unwrap();
+        let mut display = VirtualDisplay::add(&Patience::default()).unwrap();
         display.display().unwrap();
         display.ping = failing_ping();
         assert!(display.display().is_err());
         assert!(display.fit((1280, 800)).is_err());
+        // It is still connected, but not for long.
+        assert_eq!(display.presence(), Presence::Gone);
     }
 
     #[test]
     #[ignore = "needs the Parsec driver"]
     fn leaves_no_display_when_adding_fails_halfway() {
         let before = displays::connected(MONITOR_ID).unwrap();
-        let mut display = VirtualDisplay::connect(Instant::now() + ADD_TIMEOUT).unwrap();
+        let deadline = Instant::now() + ADD_TIMEOUT;
+        let mut display = VirtualDisplay::connect(deadline, &Patience::default()).unwrap();
         // Its number now seems to belong to a display from before, which is an error.
         while display.others == before {
             display.others = displays::connected(MONITOR_ID).unwrap();

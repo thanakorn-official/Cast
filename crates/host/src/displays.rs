@@ -325,6 +325,41 @@ pub(crate) fn extend() -> windows::core::Result<()> {
     succeeded(unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND) })
 }
 
+/// Takes the display `target` off the desktop, as the settings of Windows can do. The others
+/// stay exactly as they are, and nothing is saved.
+#[cfg(test)]
+pub(crate) fn switch_off(target: Target) {
+    let (mut path_count, mut mode_count) = (0, 0);
+    let which = QDC_ONLY_ACTIVE_PATHS;
+    unsafe {
+        GetDisplayConfigBufferSizes(which, &mut path_count, &mut mode_count)
+            .ok()
+            .unwrap();
+        let mut paths = vec![Default::default(); path_count as usize];
+        let mut modes = vec![Default::default(); mode_count as usize];
+        let (path_list, mode_list) = (paths.as_mut_ptr(), modes.as_mut_ptr());
+        QueryDisplayConfig(
+            which,
+            &mut path_count,
+            path_list,
+            &mut mode_count,
+            mode_list,
+            None,
+        )
+        .ok()
+        .unwrap();
+        paths.truncate(path_count as usize);
+        modes.truncate(mode_count as usize);
+        let before = paths.len();
+        paths.retain(|path| target_of(path) != target);
+        assert_eq!(paths.len(), before - 1, "it is not on");
+        for what in [SDC_VALIDATE, SDC_APPLY] {
+            let flags = what | SDC_USE_SUPPLIED_DISPLAY_CONFIG;
+            succeeded(SetDisplayConfig(Some(&paths), Some(&modes), flags)).unwrap();
+        }
+    }
+}
+
 /// The possible or active connections between the desktop and the displays.
 fn paths(which: QUERY_DISPLAY_CONFIG_FLAGS) -> anyhow::Result<Vec<DISPLAYCONFIG_PATH_INFO>> {
     for _ in 0..ATTEMPTS {

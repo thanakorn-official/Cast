@@ -11,9 +11,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use anyhow::Context;
 use castnoah_host::adb::Adb;
 use castnoah_host::displays::{Display, attached};
 use castnoah_host::encoder::EncodedFrame;
+use castnoah_host::patience::Patience;
 use castnoah_host::session::{
     FrameSource, Lost, ScreenMode, Session, SessionState, Shared, accept_device, run_stream,
 };
@@ -47,6 +49,11 @@ struct ScreenState {
     slow_configure: AtomicU64,
     slow_check: AtomicU64,
     slow_drop: AtomicU64,
+    /// The next `configure` or `check` waits for as long as it may.
+    endless_configure: AtomicBool,
+    endless_check: AtomicBool,
+    /// One of them does so now.
+    waiting: AtomicBool,
     dropped: AtomicBool,
 }
 
@@ -78,23 +85,44 @@ impl Screen {
         self.0.encoded.load(SeqCst)
     }
 
-    fn source(&self) -> Box<dyn FrameSource> {
+    fn source(&self, patience: &Patience) -> Box<dyn FrameSource> {
         Box::new(FakeSource {
             screen: self.clone(),
             keyframe: false,
+            patience: patience.clone(),
         })
+    }
+
+    /// Waits like a source that Windows does not allow to capture, if `endless` is set.
+    fn wait_if(&self, endless: &AtomicBool, patience: &Patience) -> anyhow::Result<()> {
+        if endless.swap(false, SeqCst) {
+            self.0.waiting.store(true, SeqCst);
+            patience.sleep(60 * SECOND).context("จับภาพไม่ได้")?;
+        }
+        Ok(())
+    }
+
+    fn expect_waiting(&self) {
+        let start = Instant::now();
+        while !self.0.waiting.load(SeqCst) {
+            assert!(start.elapsed() < 3 * SECOND, "does not wait");
+            thread::sleep(ms(5));
+        }
     }
 }
 
 struct FakeSource {
     screen: Screen,
     keyframe: bool,
+    patience: Patience,
 }
 
 impl FrameSource for FakeSource {
     fn configure(&mut self, out: (u32, u32)) -> anyhow::Result<()> {
         assert!(!self.screen.0.panics.load(SeqCst), "told to panic");
         be_slow(&self.screen.0.slow_configure);
+        let endless = &self.screen.0.endless_configure;
+        self.screen.wait_if(endless, &self.patience)?;
         self.screen.0.configured.lock().unwrap().push(out);
         self.keyframe = true;
         Ok(())
@@ -119,6 +147,8 @@ impl FrameSource for FakeSource {
 
     fn check(&mut self) -> anyhow::Result<()> {
         be_slow(&self.screen.0.slow_check);
+        let endless = &self.screen.0.endless_check;
+        self.screen.wait_if(endless, &self.patience)?;
         anyhow::ensure!(!self.screen.0.broken.load(SeqCst), "จอหาย");
         Ok(())
     }
@@ -249,7 +279,7 @@ fn connection() -> (TcpStream, TcpStream) {
 /// A running `run_stream`.
 struct Stream {
     screen: Screen,
-    stop: Arc<AtomicBool>,
+    patience: Patience,
     shared: Arc<Shared>,
     thread: JoinHandle<anyhow::Result<()>>,
 }
@@ -260,23 +290,26 @@ impl Stream {
     }
 
     fn with_size(pc: TcpStream, screen: Screen, size: (u32, u32)) -> Stream {
-        let stop = Arc::new(AtomicBool::new(false));
+        let patience = Patience::default();
         let shared = Arc::new(Shared::default());
         shared.keep_history();
         let thread = thread::spawn({
-            let (stop, shared, source) = (stop.clone(), shared.clone(), screen.source());
-            move || run_stream(pc, size, source, stop, shared)
+            let (patience, shared, screen) = (patience.clone(), shared.clone(), screen.clone());
+            move || {
+                let open = |patience: &Patience| Ok(screen.source(patience));
+                run_stream(pc, size, open, &patience, &shared)
+            }
         });
         Stream {
             screen,
-            stop,
+            patience,
             shared,
             thread,
         }
     }
 
     fn stop(&self) {
-        self.stop.store(true, SeqCst);
+        self.patience.stop();
         self.shared.interrupt();
     }
 
@@ -879,14 +912,14 @@ impl FakeAdb {
     }
 
     fn start_on(&self, serial: &str, screen: &Screen) -> Session {
-        let source = screen.source();
-        self.start_with(serial, move || Ok(source))
+        let screen = screen.clone();
+        self.start_with(serial, move |patience| Ok(screen.source(patience)))
     }
 
     fn start_with(
         &self,
         serial: &str,
-        open: impl FnOnce() -> anyhow::Result<Box<dyn FrameSource>> + Send + 'static,
+        open: impl FnOnce(&Patience) -> anyhow::Result<Box<dyn FrameSource>> + Send + 'static,
     ) -> Session {
         let adb = Adb::at(self.dir.join("adb.bat"));
         Session::start_with(adb, serial.into(), self.dir.clone(), open)
@@ -972,10 +1005,10 @@ fn the_source_is_opened_only_after_the_device_connects() {
     let adb = FakeAdb::new("the_source_is_opened_only_after_the_device", "rem");
     let opened = Arc::new(AtomicUsize::new(0));
     let start = || {
-        let (opened, source) = (opened.clone(), Screen::default().source());
-        adb.start_with("SERIAL", move || {
+        let opened = opened.clone();
+        adb.start_with("SERIAL", move |patience| {
             opened.fetch_add(1, SeqCst);
-            Ok(source)
+            Ok(Screen::default().source(patience))
         })
     };
     let mut session = start();
@@ -1012,6 +1045,69 @@ fn the_source_is_gone_before_the_session_ends() {
         }
         wait_for_end(&session);
         assert!(screen.0.dropped.load(SeqCst), "{how}");
+    }
+}
+
+/// A session whose source waits in this function, or while it is opened.
+fn waiting_in(function: &str, adb: &FakeAdb, screen: &Screen) -> (Session, Device) {
+    let state = &screen.0;
+    let open_waits = AtomicBool::new(function == "open");
+    state
+        .endless_configure
+        .store(function == "configure", SeqCst);
+    let opening = screen.clone();
+    let session = adb.start_with("SERIAL", move |patience| {
+        // Dropped if the wait fails, like a display that was just added.
+        let source = opening.source(patience);
+        opening.wait_if(&open_waits, patience)?;
+        Ok(source)
+    });
+    let device = adb.device();
+    if function == "check" {
+        device.expect_start(SIZE);
+        state.endless_check.store(true, SeqCst);
+    }
+    screen.expect_waiting();
+    (session, device)
+}
+
+fn expect_dropped(screen: &Screen, limit: Duration) {
+    let start = Instant::now();
+    while !screen.0.dropped.load(SeqCst) {
+        assert!(start.elapsed() < limit, "the source still waits");
+        thread::sleep(ms(5));
+    }
+}
+
+#[test]
+fn a_stop_ends_a_source_that_waits() {
+    for function in ["open", "configure", "check"] {
+        let adb = FakeAdb::new(&format!("a_stop_ends_{function}"), "rem");
+        let screen = Screen::default();
+        let (mut session, _device) = waiting_in(function, &adb, &screen);
+        thread::scope(|scope| {
+            scope.spawn(|| session.stop());
+            expect_dropped(&screen, ms(500));
+        });
+        assert_eq!(session.state(), SessionState::Ended(None), "{function}");
+        adb.assert_cleaned_up();
+    }
+}
+
+#[test]
+fn a_lost_device_ends_a_source_that_waits() {
+    for function in ["open", "configure", "check"] {
+        for (attached, expected) in [(true, "ถูกปิด"), (false, "สาย")] {
+            let adb = FakeAdb::new(&format!("a_loss_ends_{function}_{attached}"), "rem");
+            let screen = Screen::default();
+            let (session, device) = waiting_in(function, &adb, &screen);
+            adb.attached(attached);
+            device.stream.shutdown(std::net::Shutdown::Both).unwrap();
+            expect_dropped(&screen, SECOND);
+            let note = wait_for_end(&session).unwrap();
+            assert!(note.contains(expected), "{function}: {note}");
+            adb.assert_cleaned_up();
+        }
     }
 }
 
@@ -1190,5 +1286,56 @@ fn an_extended_display_lives_as_long_as_the_session() {
 
     session.stop();
     assert_eq!(session.state(), SessionState::Ended(None));
+    assert_eq!(arrangement(), before);
+}
+
+/// While the display is added, while Windows does not allow capturing it, and later.
+#[test]
+#[ignore = "needs the Parsec driver"]
+fn an_extended_session_can_be_stopped_at_any_time() {
+    let before = arrangement();
+    for delay in [500, 2000, 5000] {
+        let adb = FakeAdb::new(&format!("stopped_after_{delay}"), "rem");
+        let real = Adb::at(adb.dir.join("adb.bat"));
+        let mut session =
+            Session::start(real, "SERIAL".into(), adb.dir.clone(), ScreenMode::Extend);
+        let mut device = adb.device();
+        // Turned while the display is not there yet.
+        thread::sleep(ms(300));
+        device.resize((800, 1280));
+        thread::sleep(ms(delay - 300));
+        let state = session.state();
+        let start = Instant::now();
+        session.stop();
+        println!("{state:?}: stopped in {:?}", start.elapsed());
+        assert!(start.elapsed() < 11 * SECOND);
+        assert_eq!(session.state(), SessionState::Ended(None));
+        // The driver may remove it just after we stop waiting.
+        while arrangement() != before {
+            assert!(start.elapsed() < 13 * SECOND, "still there");
+            thread::sleep(ms(20));
+        }
+        adb.assert_cleaned_up();
+    }
+}
+
+#[test]
+#[ignore = "needs the Parsec driver"]
+fn a_device_that_turns_while_the_display_opens_gets_its_last_direction() {
+    let before = arrangement();
+    let adb = FakeAdb::new("turned_while_opening", "rem");
+    let real = Adb::at(adb.dir.join("adb.bat"));
+    let mut session = Session::start(real, "SERIAL".into(), adb.dir.clone(), ScreenMode::Extend);
+    let mut device = adb.device();
+    for size in [(800, 1280), SIZE, (800, 1280)] {
+        thread::sleep(ms(700));
+        device.resize(size);
+    }
+    show_until(&mut device, (800, 1280));
+    let mut now = arrangement();
+    now.retain(|display| !before.contains(display));
+    let sizes: Vec<_> = now.iter().map(|display| display.size).collect();
+    assert_eq!(sizes, [(800, 1280)]);
+    session.stop();
     assert_eq!(arrangement(), before);
 }

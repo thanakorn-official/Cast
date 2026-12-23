@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use std::{env, io, thread};
 
 use castnoah_host::displays::{Display, attached};
+use castnoah_host::patience::Patience;
 use castnoah_host::vdd::VirtualDisplay;
 use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
 use windows::core::HSTRING;
@@ -75,7 +76,7 @@ fn appears_beside_the_primary_and_goes_away() {
     let _guard = exclusive();
     let before = arrangement();
     let start = Instant::now();
-    let display = VirtualDisplay::add().unwrap();
+    let display = VirtualDisplay::add(&Patience::default()).unwrap();
     println!("added after {:?}", start.elapsed());
 
     let added = added_to(&before);
@@ -94,7 +95,7 @@ fn appears_beside_the_primary_and_goes_away() {
 fn fits_both_directions() {
     let _guard = exclusive();
     let before = arrangement();
-    let display = VirtualDisplay::add().unwrap();
+    let display = VirtualDisplay::add(&Patience::default()).unwrap();
     for size in [(1280, 800), (800, 1280), (1280, 800)] {
         let start = Instant::now();
         assert!(display.fit(size).unwrap(), "{size:?}");
@@ -116,7 +117,7 @@ fn add_right_after_drop() {
     let before = arrangement();
     for _ in 0..3 {
         let start = Instant::now();
-        let display = VirtualDisplay::add().unwrap();
+        let display = VirtualDisplay::add(&Patience::default()).unwrap();
         println!("added after {:?}", start.elapsed());
         assert_eq!(
             added_to(&before),
@@ -164,7 +165,7 @@ impl Drop for Holder {
 /// program that started it is gone.
 fn hold_if_asked() {
     if env::var_os(HOLD).is_some() {
-        let display = VirtualDisplay::add().unwrap();
+        let display = VirtualDisplay::add(&Patience::default()).unwrap();
         thread::sleep(DRIVER_PAUSE);
         println!("{HOLDING}");
         io::stdout().flush().unwrap();
@@ -201,7 +202,7 @@ fn add_right_after_a_kill() {
     let before = arrangement();
     drop(Holder::start("add_right_after_a_kill"));
     let start = Instant::now();
-    let display = VirtualDisplay::add().unwrap();
+    let display = VirtualDisplay::add(&Patience::default()).unwrap();
     println!("added after {:?}", start.elapsed());
     assert_eq!(
         added_to(&before),

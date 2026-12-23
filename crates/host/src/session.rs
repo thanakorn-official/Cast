@@ -8,7 +8,6 @@ use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::os::windows::io::AsRawSocket;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -26,6 +25,7 @@ use crate::alarm::Alarm;
 use crate::encoder::EncodedFrame;
 use crate::gate::FrameGate;
 use crate::layout::encode_size;
+use crate::patience::Patience;
 use crate::screen::{ExtendedDisplay, Screen};
 use crate::stats::{DeviceClock, Sample, Stats, StatsSnapshot};
 
@@ -152,7 +152,7 @@ impl Shared {
         lock(&self.stats).history().to_vec()
     }
 
-    /// Makes `run_stream` look at its `stop` at once, even if it is stuck in a write.
+    /// Makes `run_stream` look at its `patience` at once, even if it is stuck in a write.
     pub fn interrupt(&self) {
         if let Some(stream) = &*lock(&self.stream) {
             // Both fail only if there is nothing left to end. Shutting down makes every later
@@ -177,13 +177,12 @@ pub fn accept_device(
     token: &[u8; 16],
     timeout: Duration,
 ) -> anyhow::Result<(TcpStream, (u32, u32))> {
-    let never = AtomicBool::new(false);
-    accept_unless(&never, listener, token, timeout)?.context("not stopped")
+    accept_unless(&Patience::default(), listener, token, timeout)?.context("not stopped")
 }
 
-/// `accept_device`, but returns `None` soon after `stop` is set.
+/// `accept_device`, but returns `None` soon after a stop.
 fn accept_unless(
-    stop: &AtomicBool,
+    patience: &Patience,
     listener: &TcpListener,
     token: &[u8; 16],
     timeout: Duration,
@@ -192,7 +191,7 @@ fn accept_unless(
     listener.set_nonblocking(true).context(UNEXPECTED)?;
     let deadline = Instant::now() + timeout;
     let mut callers: Vec<Caller> = Vec::new();
-    while !stop.load(SeqCst) {
+    while !patience.is_stopped() {
         match listener.accept() {
             Ok((stream, _)) => {
                 callers.extend(Caller::new(stream));
@@ -297,15 +296,18 @@ fn random_token() -> anyhow::Result<[u8; 16]> {
 
 // ---- Streaming ----
 
-/// Sends frames from `source` to a device whose window has `size`, until something fails or
-/// `stop` is set. If `size` is no real size, it first waits for one that is. After setting
-/// `stop`, call `Shared::interrupt` so that it is seen at once.
+/// Sends frames from what `open_source` returns to a device whose window has `size`, until
+/// something fails or `patience` is told to stop. If `size` is no real size, it first waits for
+/// one that is. After a stop, call `Shared::interrupt` so that it is seen at once.
+///
+/// `patience` also learns when the device is lost. It is for whatever the source waits for,
+/// because the connection is not looked at while one of its functions runs.
 pub fn run_stream(
     stream: TcpStream,
     size: (u32, u32),
-    mut source: Box<dyn FrameSource>,
-    stop: Arc<AtomicBool>,
-    shared: Arc<Shared>,
+    open_source: impl FnOnce(&Patience) -> anyhow::Result<Box<dyn FrameSource>>,
+    patience: &Patience,
+    shared: &Shared,
 ) -> anyhow::Result<()> {
     let handle = (|| {
         stream.set_nodelay(true)?;
@@ -314,21 +316,26 @@ pub fn run_stream(
     })()
     .context(UNEXPECTED)?;
     let alarm = Arc::new(Alarm::new().context(UNEXPECTED)?);
-    source.on_new_frame(Box::new({
-        let alarm = alarm.clone();
-        move || alarm.ring()
-    }));
     *lock(&shared.stream) = Some(handle);
     let (sender, incoming) = mpsc::channel();
     let result = thread::scope(|scope| {
         // Ends the other thread, also after a panic in this one.
-        let _hang_up = HangUp(&shared);
-        scope.spawn(|| receive(&stream, sender, &alarm));
+        let _hang_up = HangUp(shared);
+        scope.spawn(|| {
+            receive(&stream, sender, &alarm);
+            // Only now, so that the reason is there for whoever this interrupts.
+            patience.lose_device();
+        });
+        let mut source = open_source(patience).map_err(|e| lost_or(e, &incoming))?;
+        source.on_new_frame(Box::new({
+            let alarm = alarm.clone();
+            move || alarm.ring()
+        }));
         let now = Instant::now();
         Streamer {
             stream: &stream,
             source,
-            shared: &shared,
+            shared,
             alarm: &alarm,
             gate: FrameGate::new(FPS),
             start: now,
@@ -342,13 +349,24 @@ pub fn run_stream(
             sent: VecDeque::new(),
             buffer: Vec::new(),
         }
-        .run(&incoming, &stop)
+        .run(&incoming, patience)
+        .map_err(|e| lost_or(e, &incoming))
     });
-    if stop.load(SeqCst) {
+    if patience.is_stopped() {
         // `interrupt` looks like a lost connection.
         return Ok(());
     }
     result
+}
+
+/// `e`, unless the end of the connection waits to be noticed, which matters more to the user
+/// and may have caused `e`.
+fn lost_or(e: anyhow::Error, incoming: &Receiver<Received>) -> anyhow::Error {
+    if e.is::<Lost>() {
+        return e;
+    }
+    let lost = incoming.try_iter().find_map(|(_, message)| message.err());
+    lost.map_or(e, anyhow::Error::from)
 }
 
 struct HangUp<'a>(&'a Shared);
@@ -409,7 +427,7 @@ struct Streamer<'a> {
 }
 
 impl Streamer<'_> {
-    fn run(mut self, incoming: &Receiver<Received>, stop: &AtomicBool) -> anyhow::Result<()> {
+    fn run(mut self, incoming: &Receiver<Received>, patience: &Patience) -> anyhow::Result<()> {
         let mut next_tick = Instant::now();
         loop {
             // All of them, so that of several new sizes only the last one is used.
@@ -417,7 +435,7 @@ impl Streamer<'_> {
                 self.last_heard = self.last_heard.max(at);
                 self.handle(at, message?)?;
             }
-            if stop.load(SeqCst) {
+            if patience.is_stopped() {
                 return Ok(());
             }
             let now = Instant::now();
@@ -581,7 +599,7 @@ pub fn apk_dir() -> PathBuf {
 
 /// Shows the primary display or an additional one on one device, in a thread of its own.
 pub struct Session {
-    stop: Arc<AtomicBool>,
+    patience: Patience,
     shared: Arc<Shared>,
     unfitted: Arc<Mutex<Option<(u32, u32)>>>,
     thread: Option<JoinHandle<()>>,
@@ -595,10 +613,10 @@ impl Session {
             let unfitted = unfitted.clone();
             move |window| *lock(&unfitted) = window
         };
-        let mut session = Session::start_with(adb, serial, apk_dir, move || {
+        let mut session = Session::start_with(adb, serial, apk_dir, move |patience| {
             Ok(match mode {
-                ScreenMode::Mirror => Box::new(Screen::primary()?),
-                ScreenMode::Extend => Box::new(ExtendedDisplay::new(on_fit)?),
+                ScreenMode::Mirror => Box::new(Screen::primary(patience)?),
+                ScreenMode::Extend => Box::new(ExtendedDisplay::new(on_fit, patience)?),
             })
         });
         session.unfitted = unfitted;
@@ -606,19 +624,20 @@ impl Session {
     }
 
     /// Like `start`, but shows what `open_source` returns. That is called, on the session's
-    /// thread, once the device has connected.
+    /// thread, once the device has connected. The source is to give up what it waits for when
+    /// the `Patience` is over.
     pub fn start_with(
         adb: Adb,
         serial: String,
         apk_dir: PathBuf,
-        open_source: impl FnOnce() -> anyhow::Result<Box<dyn FrameSource>> + Send + 'static,
+        open_source: impl FnOnce(&Patience) -> anyhow::Result<Box<dyn FrameSource>> + Send + 'static,
     ) -> Session {
-        let stop = Arc::new(AtomicBool::new(false));
+        let patience = Patience::default();
         let shared = Arc::new(Shared::default());
         let thread = thread::spawn({
-            let (stop, shared) = (stop.clone(), shared.clone());
+            let (patience, shared) = (patience.clone(), shared.clone());
             move || {
-                let serve = || serve(&adb, &serial, &apk_dir, open_source, &stop, &shared);
+                let serve = || serve(&adb, &serial, &apk_dir, open_source, &patience, &shared);
                 // Cleaning up is part of `serve`, whatever way it ends.
                 let result = catch_unwind(AssertUnwindSafe(serve));
                 let note = match result {
@@ -633,11 +652,11 @@ impl Session {
                     Err(_) => Some(UNEXPECTED.into()),
                 };
                 // Last, because the device can be used again from here on.
-                shared.set_state(SessionState::Ended(note.filter(|_| !stop.load(SeqCst))));
+                shared.set_state(SessionState::Ended(note.filter(|_| !patience.is_stopped())));
             }
         });
         Session {
-            stop,
+            patience,
             shared,
             unfitted: Arc::default(),
             thread: Some(thread),
@@ -670,10 +689,10 @@ impl Session {
     }
 
     /// Returns when the thread has ended, the additional display is gone and the device is
-    /// cleaned up. A call of `adb` that is already running can delay that, and so can a
-    /// change to the displays, by several seconds.
+    /// cleaned up. A call of `adb` that is already running can delay that, and so can adding or
+    /// removing a display, by several seconds.
     pub fn stop(&mut self) {
-        self.stop.store(true, SeqCst);
+        self.patience.stop();
         self.shared.interrupt();
         if let Some(thread) = self.thread.take() {
             // It catches its own panics.
@@ -693,13 +712,13 @@ fn serve(
     adb: &Adb,
     serial: &str,
     apk_dir: &Path,
-    open_source: impl FnOnce() -> anyhow::Result<Box<dyn FrameSource>>,
-    stop: &Arc<AtomicBool>,
-    shared: &Arc<Shared>,
+    open_source: impl FnOnce(&Patience) -> anyhow::Result<Box<dyn FrameSource>>,
+    patience: &Patience,
+    shared: &Shared,
 ) -> anyhow::Result<()> {
     adb.require_usb(serial).map_err(adb_failed)?;
     install(adb, serial, apk_dir)?;
-    if stop.load(SeqCst) {
+    if patience.is_stopped() {
         return Ok(());
     }
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
@@ -710,15 +729,15 @@ fn serve(
     // stays taken until the entry is gone, so it never leads to another program.
     let _cleanup = Cleanup { adb, serial, port };
     adb.reverse(serial, port).map_err(adb_failed)?;
-    if stop.load(SeqCst) {
+    if patience.is_stopped() {
         return Ok(());
     }
     let token = random_token()?;
     adb.launch(serial, port, &token).map_err(adb_failed)?;
-    let Some((stream, size)) = accept_unless(stop, &listener, &token, CONNECT_TIMEOUT)? else {
+    let Some((stream, size)) = accept_unless(patience, &listener, &token, CONNECT_TIMEOUT)? else {
         return Ok(());
     };
-    run_stream(stream, size, open_source()?, stop.clone(), shared.clone())
+    run_stream(stream, size, open_source, patience, shared)
 }
 
 /// Installs the app unless the device has this version of it.
@@ -787,7 +806,7 @@ mod tests {
     #[test]
     fn nothing_is_unfitted_after_the_end() {
         let session = Session {
-            stop: Arc::default(),
+            patience: Patience::default(),
             shared: Arc::default(),
             unfitted: Arc::new(Mutex::new(Some((1528, 720)))),
             thread: None,

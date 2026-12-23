@@ -146,6 +146,16 @@ impl Capture {
     }
 }
 
+#[cfg(test)]
+impl Capture {
+    /// As if no image had arrived in one piece for long, until the next one does.
+    pub(crate) fn fail(&self) {
+        let error = windows::Win32::Foundation::E_FAIL.into();
+        let long_ago = Instant::now() - 2 * TOLERANCE;
+        *lock(&self.shared.failure) = Some((long_ago, error));
+    }
+}
+
 impl Drop for Capture {
     fn drop(&mut self) {
         let stream = lock(&self.shared.stream).take();
