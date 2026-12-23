@@ -12,13 +12,23 @@ const MAX_RESTARTS: u32 = 5;
 /// takes a window apart before it says so; this leaves it time to say so.
 const RETRY_DELAY: Duration = Duration::from_millis(250);
 
+/// The least width and height of a real window, in pixels. Android lets an app shrink to
+/// 220 dp by default, which is 165 pixels on the coarsest screens. Placeholders are far
+/// smaller: 1x1 has been seen, on a phone that had just installed the app.
+const MIN_SIDE: u32 = 64;
+
+/// Whether a window can really have this width and height. If not, its size is not known yet.
+pub fn is_real_size((width, height): (u32, u32)) -> bool {
+    width >= MIN_SIDE && height >= MIN_SIDE
+}
+
 /// What the app knows about its window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Window {
     Gone,
     /// There is one, but it does not say how large it is.
     Unknown,
-    /// Width and height.
+    /// Width and height. The same as `Unknown` if that is no real size.
     Shown((u32, u32)),
 }
 
@@ -50,6 +60,10 @@ impl Viewer {
     /// Call with the state of the window after every event, and at `next_check`.
     pub fn window(&mut self, window: Window, now: Instant) {
         let due = self.check_at.is_none_or(|at| now >= at);
+        let window = match window {
+            Window::Shown(size) if !is_real_size(size) => Window::Unknown,
+            window => window,
+        };
         match window {
             Window::Gone => {
                 self.stop_decoding();
@@ -194,6 +208,30 @@ mod tests {
         viewer.window(SHOWN, later);
         assert_eq!(viewer.take_messages(), []);
         assert_eq!(viewer.next_check(), None);
+    }
+
+    /// Android can give a new window a size of 1x1 at first.
+    #[test]
+    fn a_window_too_small_to_be_real_has_no_size_yet() {
+        let mut now = Instant::now();
+        let mut viewer = Viewer::default();
+        for size in [(1, 1), (2, 2), (1280, 1), (16, 16), (63, 800)] {
+            assert!(!is_real_size(size), "{size:?}");
+            viewer.window(Window::Shown(size), now);
+            assert_eq!(viewer.take_messages(), [], "{size:?}");
+            assert_eq!(viewer.next_check(), Some(now + RETRY_DELAY));
+            now += RETRY_DELAY;
+        }
+        viewer.window(SHOWN, now);
+        viewer.window(SHOWN, now);
+        assert_eq!(viewer.take_messages(), [RESIZE]);
+        assert_eq!(viewer.next_check(), None);
+        // Later on it is no news either.
+        assert!(viewer.start());
+        viewer.window(Window::Shown((1, 1)), now);
+        viewer.window(SHOWN, now);
+        assert_eq!(viewer.take_messages(), []);
+        assert!(is_real_size((165, 165)));
     }
 
     #[test]

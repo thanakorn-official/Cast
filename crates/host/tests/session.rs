@@ -236,12 +236,16 @@ struct Stream {
 
 impl Stream {
     fn new(pc: TcpStream, screen: Screen) -> Stream {
+        Stream::with_size(pc, screen, SIZE)
+    }
+
+    fn with_size(pc: TcpStream, screen: Screen, size: (u32, u32)) -> Stream {
         let stop = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(Shared::default());
         shared.keep_history();
         let thread = thread::spawn({
             let (stop, shared, source) = (stop.clone(), shared.clone(), screen.source());
-            move || run_stream(pc, SIZE, source, stop, shared)
+            move || run_stream(pc, size, source, stop, shared)
         });
         Stream {
             screen,
@@ -404,6 +408,68 @@ fn resize_sends_start_then_keyframe() {
     assert_eq!(configured, [SIZE, (800, 1280)]);
 }
 
+#[test]
+fn a_first_size_too_small_to_be_real_is_waited_out() {
+    let (pc, device) = connection();
+    let stream = Stream::with_size(pc, Screen::default(), (1, 1));
+    let mut device = Device::new(device);
+    stream.screen.animate();
+    device.expect_silence(ms(300));
+    device.resize((1280, 1));
+    device.expect_silence(ms(300));
+    assert_eq!(stream.shared.state(), SessionState::Connecting);
+    device.resize(SIZE);
+    device.expect_start(SIZE);
+    assert!(device.next_frame().1);
+    assert_eq!(stream.shared.state(), SessionState::Streaming);
+    assert_eq!(*stream.screen.0.configured.lock().unwrap(), [SIZE]);
+}
+
+#[test]
+fn a_later_size_too_small_to_be_real_changes_nothing() {
+    let (stream, mut device) = streaming();
+    let (first, _) = device.next_frame();
+    device.ack(first);
+    device.resize((1, 1));
+    stream.screen.animate();
+    for _ in 0..20 {
+        let (seq, keyframe) = device.next_frame();
+        assert!(!keyframe);
+        device.ack(seq);
+    }
+    // It does not end a pause either.
+    device.send(Message::Pause);
+    device.resize((1, 1));
+    while device.messages.recv_timeout(ms(150)).is_ok() {}
+    assert_eq!(stream.shared.state(), SessionState::Paused);
+    device.resize(SIZE);
+    device.expect_start(SIZE);
+    assert!(device.next_frame().1);
+}
+
+/// Answering pings is not enough for ever.
+#[test]
+fn a_device_that_never_has_a_size_ends_the_stream() {
+    let (pc, device) = connection();
+    let stream = Stream::with_size(pc, Screen::default(), (1, 1));
+    let _device = Device::new(device);
+    let (result, took) = stream.end(22 * SECOND);
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("ขนาดหน้าจอ"), "{error}");
+    assert!(took > 19 * SECOND, "{took:?}");
+}
+
+#[test]
+fn silence_before_the_first_size_counts() {
+    let (pc, device) = connection();
+    let stream = Stream::with_size(pc, Screen::default(), (1, 1));
+    let device = Device::new(device);
+    device.answers_pings.store(false, SeqCst);
+    let (result, _) = stream.end(4 * SECOND);
+    let error = result.unwrap_err();
+    assert_eq!(error.downcast_ref(), Some(&Lost::Silent), "{error:#}");
+}
+
 /// The app asks for this when its decoder failed.
 #[test]
 fn resize_to_the_same_size_sends_start_then_keyframe() {
@@ -421,10 +487,10 @@ fn a_burst_of_resizes_ends_with_the_last_size() {
     stream.screen.animate();
     let mut bytes = Vec::new();
     for width in [100, 200, 300, 400] {
-        write_message(&mut bytes, &Message::Resize { width, height: 50 }).unwrap();
+        write_message(&mut bytes, &Message::Resize { width, height: 500 }).unwrap();
     }
     device.stream.write_all(&bytes).unwrap();
-    while device.wait_for_start() != (400, 50) {}
+    while device.wait_for_start() != (400, 500) {}
     assert!(device.next_frame().1);
 }
 

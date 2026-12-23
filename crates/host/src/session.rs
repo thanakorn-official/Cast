@@ -14,7 +14,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, anyhow, ensure};
+use anyhow::{Context, anyhow, bail, ensure};
+use castnoah_proto::viewer::is_real_size;
 use castnoah_proto::{Message, VERSION, read_message, write_message};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
@@ -286,7 +287,8 @@ fn random_token() -> anyhow::Result<[u8; 16]> {
 // ---- Streaming ----
 
 /// Sends frames from `source` to a device whose window has `size`, until something fails or
-/// `stop` is set. After setting `stop`, call `Shared::interrupt` so that it is seen at once.
+/// `stop` is set. If `size` is no real size, it first waits for one that is. After setting
+/// `stop`, call `Shared::interrupt` so that it is seen at once.
 pub fn run_stream(
     stream: TcpStream,
     size: (u32, u32),
@@ -322,7 +324,8 @@ pub fn run_stream(
             clock: DeviceClock::default(),
             first_ping: None,
             last_heard: now,
-            new_size: Some(size),
+            new_size: Some(size).filter(|size| is_real_size(*size)),
+            size_due: (!is_real_size(size)).then(|| now + CONNECT_TIMEOUT),
             paused: false,
             started: now,
             sent: VecDeque::new(),
@@ -382,6 +385,8 @@ struct Streamer<'a> {
     last_heard: Instant,
     /// The device waits for a `Start` of this size.
     new_size: Option<(u32, u32)>,
+    /// When to give up on a device that has not said a real size. `None` once it has.
+    size_due: Option<Instant>,
     paused: bool,
     /// When the last `Start` was sent.
     started: Instant,
@@ -409,6 +414,9 @@ impl Streamer<'_> {
             if !self.paused && now >= self.last_heard + SILENCE {
                 return Err(Lost::Silent.into());
             }
+            if !self.paused && self.size_due.is_some_and(|due| now >= due) {
+                bail!("แอปบนอุปกรณ์ยังไม่รู้ขนาดหน้าจอ ปลดล็อกหน้าจออุปกรณ์ {GO_AGAIN}");
+            }
             if now >= next_tick || self.new_size.is_some() {
                 next_tick = now + TICK;
                 self.source.check()?;
@@ -424,8 +432,10 @@ impl Streamer<'_> {
             }
             let mut wake = next_tick;
             if !self.paused {
-                self.send_frame()?;
                 wake = wake.min(self.last_heard + SILENCE);
+            }
+            if !self.paused && self.size_due.is_none() {
+                self.send_frame()?;
                 wake = self.gate.next_deadline().map_or(wake, |due| wake.min(due));
             }
             self.alarm.wait_until(wake).context(UNEXPECTED)?;
@@ -443,8 +453,11 @@ impl Streamer<'_> {
                         .answered(host_us as i64, device_us as i64, received);
                 }
             }
+            // The app is to send the real one as soon as it knows it.
+            Message::Resize { width, height } if !is_real_size((width, height)) => {}
             Message::Resize { width, height } => {
                 self.new_size = Some((width, height));
+                self.size_due = None;
                 self.paused = false;
             }
             Message::Pause => {
