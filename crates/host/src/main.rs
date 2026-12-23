@@ -1,5 +1,5 @@
 //! Without arguments, opens the control window.
-//! `castnoah --probe <serial> --seconds <n>` streams to one device and measures.
+//! `castnoah --probe <serial> --seconds <n> [--extend]` streams to one device and measures.
 //! `castnoah --fit-display <width>x<height>` is what the window runs as administrator.
 
 // No console window appears when the program is opened from Explorer.
@@ -13,6 +13,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use castnoah_host::fit;
+use castnoah_host::session::ScreenMode;
 use instance::Instance;
 use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 use windows::Win32::System::Threading::*;
@@ -20,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, w};
 
 const USAGE: &str = "วิธีใช้: castnoah\n\
-    castnoah --probe <หมายเลขอุปกรณ์จาก adb devices> --seconds <จำนวนวินาที>";
+    castnoah --probe <หมายเลขอุปกรณ์จาก adb devices> --seconds <จำนวนวินาที> [--extend]";
 
 /// `Local`: every user who is signed in can have one.
 const INSTANCE: &str = r"Local\dev.castnoah.instance";
@@ -33,6 +34,7 @@ enum Command<'a> {
     Probe {
         serial: &'a str,
         duration: Duration,
+        mode: ScreenMode,
     },
     /// Adds this size to the virtual display.
     FitDisplay((u32, u32)),
@@ -43,18 +45,25 @@ enum Command<'a> {
 fn parse_args<'a>(args: &[&'a str]) -> Command<'a> {
     let command = match *args {
         [] => Some(Command::Window),
-        ["--probe", serial, "--seconds", seconds] => seconds
-            .parse()
-            .ok()
-            .filter(|seconds| *seconds > 0)
-            .map(|seconds| Command::Probe {
-                serial,
-                duration: Duration::from_secs(seconds),
-            }),
+        ["--probe", serial, "--seconds", seconds] => {
+            parse_probe(serial, seconds, ScreenMode::Mirror)
+        }
+        ["--probe", serial, "--seconds", seconds, "--extend"] => {
+            parse_probe(serial, seconds, ScreenMode::Extend)
+        }
         ["--fit-display", size] => fit::parse_size(size).map(Command::FitDisplay),
         _ => None,
     };
     command.unwrap_or(Command::Usage)
+}
+
+fn parse_probe<'a>(serial: &'a str, seconds: &str, mode: ScreenMode) -> Option<Command<'a>> {
+    let seconds = seconds.parse().ok().filter(|seconds| *seconds > 0)?;
+    Some(Command::Probe {
+        serial,
+        duration: Duration::from_secs(seconds),
+        mode,
+    })
 }
 
 fn main() -> ExitCode {
@@ -69,7 +78,11 @@ fn main() -> ExitCode {
     // there is nothing to print to unless the output is redirected, which works without it.
     _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
     match command {
-        Command::Probe { serial, duration } => probe(serial, duration),
+        Command::Probe {
+            serial,
+            duration,
+            mode,
+        } => probe(serial, duration, mode),
         // Does not claim the instance, which is the window that waits for this.
         Command::FitDisplay(size) => match fit::add_size(size) {
             Ok(()) => ExitCode::SUCCESS,
@@ -85,12 +98,12 @@ fn main() -> ExitCode {
     }
 }
 
-fn probe(serial: &str, duration: Duration) -> ExitCode {
+fn probe(serial: &str, duration: Duration, mode: ScreenMode) -> ExitCode {
     let Some(_instance) = Instance::claim(INSTANCE) else {
         eprintln!("{ALREADY_RUNNING}");
         return ExitCode::FAILURE;
     };
-    match probe::run(serial, duration) {
+    match probe::run(serial, duration, mode) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("ไม่สำเร็จ: {e}");
@@ -153,17 +166,25 @@ mod tests {
 
     #[test]
     fn reads_the_arguments_of_a_probe() {
-        let probe = Command::Probe {
+        let probe = |mode| Command::Probe {
             serial: "abc",
             duration: Duration::from_secs(30),
+            mode,
         };
-        assert_eq!(parse_args(&["--probe", "abc", "--seconds", "30"]), probe);
+        let mirror = parse_args(&["--probe", "abc", "--seconds", "30"]);
+        assert_eq!(mirror, probe(ScreenMode::Mirror));
+        let extend = parse_args(&["--probe", "abc", "--seconds", "30", "--extend"]);
+        assert_eq!(extend, probe(ScreenMode::Extend));
         for wrong in [
             &["--probe", "abc"][..],
             &["--probe", "abc", "--seconds"],
             &["--probe", "abc", "--seconds", "0"],
             &["--probe", "abc", "--seconds", "-1"],
             &["--probe", "abc", "--seconds", "30", "more"],
+            &["--probe", "abc", "--seconds", "0", "--extend"],
+            &["--probe", "abc", "--seconds", "30", "--extend", "more"],
+            &["--probe", "abc", "--extend"],
+            &["--extend"],
         ] {
             assert_eq!(parse_args(wrong), Command::Usage, "{wrong:?}");
         }

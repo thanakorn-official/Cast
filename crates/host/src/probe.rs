@@ -7,10 +7,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use castnoah_host::adb::Adb;
+use castnoah_host::displays::{Display, attached};
 use castnoah_host::session::{FPS, ScreenMode, Session, SessionState, apk_dir};
 use castnoah_host::stats::{Sample, summarize};
 use windows::Win32::Foundation::{COLORREF, HWND, RECT};
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::HiDpi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
@@ -18,10 +20,13 @@ use windows::core::w;
 const SPAN: Duration = Duration::from_secs(10);
 
 /// Streams for `duration` from the first picture on, and prints what the device showed.
-pub fn run(serial: &str, duration: Duration) -> anyhow::Result<()> {
+pub fn run(serial: &str, duration: Duration, mode: ScreenMode) -> anyhow::Result<()> {
     let adb = Adb::locate()?;
-    let _animation = Animation::start();
-    let mut session = Session::start(adb, serial.into(), apk_dir(), ScreenMode::Mirror);
+    let place = Place::before_start(mode)?;
+    let mut session = Session::start(adb, serial.into(), apk_dir(), mode);
+    // After the session, so that it is dropped first: Windows would move the window of a
+    // display that goes away to the primary one.
+    let animation = Animation::start(place);
     session.keep_history();
     println!("กำลังเปิดแอปบน {serial}");
     let start = loop {
@@ -38,6 +43,7 @@ pub fn run(serial: &str, duration: Duration) -> anyhow::Result<()> {
         thread::sleep(Duration::from_millis(20));
     }
     let samples = session.history();
+    drop(animation);
     session.stop();
 
     let between = |from: Instant, to: Instant| {
@@ -66,6 +72,34 @@ fn still_running(session: &Session) -> anyhow::Result<()> {
     }
 }
 
+/// The display that the session shows.
+struct Place {
+    mode: ScreenMode,
+    /// The names of the displays from before the session, except those that went away since.
+    others: Vec<String>,
+}
+
+impl Place {
+    fn before_start(mode: ScreenMode) -> anyhow::Result<Place> {
+        let others = attached()?.into_iter().map(|display| display.name);
+        Ok(Place {
+            mode,
+            others: others.collect(),
+        })
+    }
+
+    /// `None` while there is no such display.
+    fn find(&mut self) -> Option<Display> {
+        let displays = attached().ok()?;
+        self.others
+            .retain(|name| displays.iter().any(|display| display.name == *name));
+        displays.into_iter().find(|display| match self.mode {
+            ScreenMode::Mirror => display.primary,
+            ScreenMode::Extend => !self.others.contains(&display.name),
+        })
+    }
+}
+
 /// A small window with a moving bar, on a thread of its own. Closes when dropped.
 struct Animation {
     stop: Arc<AtomicBool>,
@@ -73,12 +107,12 @@ struct Animation {
 }
 
 impl Animation {
-    fn start() -> Animation {
+    fn start(place: Place) -> Animation {
         let stop = Arc::new(AtomicBool::new(false));
         let thread = thread::spawn({
             let stop = stop.clone();
             move || {
-                if let Err(e) = animate(&stop) {
+                if let Err(e) = animate(place, &stop) {
                     eprintln!("แสดงภาพเคลื่อนไหวไม่ได้ ตัวเลขที่วัดได้จะต่ำกว่าจริง: {e}");
                 }
             }
@@ -99,20 +133,27 @@ impl Drop for Animation {
     }
 }
 
-fn animate(stop: &AtomicBool) -> windows::core::Result<()> {
+/// Shows the window as soon as its display is there, and keeps it on that display.
+fn animate(mut place: Place, stop: &AtomicBool) -> windows::core::Result<()> {
     const WIDTH: i32 = 400;
     const HEIGHT: i32 = 200;
     const BAR: i32 = 40;
     const STEP: i32 = 4;
+    /// From the corner of the display.
+    const OFFSET: i32 = 100;
+    /// A display can move or change its size at any time.
+    const FRAMES_PER_LOOK: u32 = FPS / 5;
     unsafe {
+        // `Display` is in real pixels.
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // It does not take the focus, and is not in the taskbar.
         let window = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             w!("STATIC"),
             w!("CastNoah"),
-            WS_POPUP | WS_VISIBLE,
-            100,
-            100,
+            WS_POPUP,
+            0,
+            0,
             WIDTH,
             HEIGHT,
             None,
@@ -128,6 +169,14 @@ fn animate(stop: &AtomicBool) -> windows::core::Result<()> {
             let mut message = MSG::default();
             while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
                 DispatchMessageW(&message);
+            }
+            if frame % FRAMES_PER_LOOK == 0
+                && let Some(display) = place.find()
+            {
+                let (x, y) = (display.origin.0 + OFFSET, display.origin.1 + OFFSET);
+                let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW;
+                // Tried again soon if it fails.
+                _ = SetWindowPos(window, None, x, y, WIDTH, HEIGHT, flags);
             }
             let left = (frame as i32 * STEP) % (WIDTH - BAR);
             let bar = RECT {
