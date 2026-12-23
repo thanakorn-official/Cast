@@ -12,6 +12,8 @@ use castnoah_host::session::{Session, SessionState, apk_dir};
 use castnoah_host::stats::StatsSnapshot;
 use eframe::egui::{self, Align, Button, FontData, FontDefinitions, FontFamily, Label, Layout};
 use eframe::egui::{RichText, TextStyle, ViewportCommand, vec2};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{HSTRING, w};
 
 const TITLE: &str = "CastNoah";
 /// egui's own font has no Thai. The first of these that exists is used.
@@ -39,12 +41,27 @@ pub fn run() -> eframe::Result {
     )
 }
 
+/// Brings the window of another copy of this program to the front, if it has one.
+pub fn show_existing() -> bool {
+    // The class name is that of every window made by winit, which eframe uses.
+    let window = unsafe { FindWindowW(w!("Window Class"), &HSTRING::from(TITLE)) };
+    let Ok(window) = window else { return false };
+    unsafe {
+        if IsIconic(window).as_bool() {
+            _ = ShowWindowAsync(window, SW_RESTORE);
+        }
+        // Windows allows this to a program that the user has just started.
+        _ = SetForegroundWindow(window);
+    }
+    true
+}
+
 /// What the line beside a device says.
 pub fn status_text(d: &Device, s: Option<&SessionState>) -> String {
     let text = match s {
         Some(SessionState::Connecting) => "กำลังเชื่อมต่อ…",
         Some(SessionState::Streaming) => "กำลังแสดง",
-        Some(SessionState::Paused) => "พักอยู่ เปิดแอป CastNoah บนอุปกรณ์เพื่อแสดงต่อ",
+        Some(SessionState::Paused) => "พักอยู่ เปิด CastNoah จากหน้าแอปล่าสุดบนอุปกรณ์เพื่อแสดงต่อ",
         Some(SessionState::Ended(Some(message))) => message,
         Some(SessionState::Ended(None)) | None => match d.state {
             DeviceState::Ready => "พร้อม",
