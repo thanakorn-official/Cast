@@ -12,11 +12,15 @@
         android:label="CastNoah"
         android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
 
-        <!-- Not in the app drawer: it only works when the PC opens it. -->
+        <!-- Not in the app drawer: it only works when the PC opens it. The permission keeps
+             other apps from opening it; `adb` has it. Once closed it is no longer among the
+             recent apps, which would show the last picture of the PC's screen. -->
         <activity
             android:name="android.app.NativeActivity"
+            android:autoRemoveFromRecents="true"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|density|keyboard|navigation|locale|layoutDirection|fontScale"
             android:exported="true"
+            android:permission="android.permission.DUMP"
             android:screenOrientation="fullUser">
             <meta-data
                 android:name="android.app.lib_name"

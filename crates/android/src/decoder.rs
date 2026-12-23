@@ -22,6 +22,9 @@ const COLOR_STANDARD_BT709: i32 = 1;
 const COLOR_RANGE_LIMITED: i32 = 2;
 const COLOR_TRANSFER_SDR_VIDEO: i32 = 3;
 
+/// Enough for a keyframe on a small screen.
+const MIN_INPUT_SIZE: u32 = 1 << 20;
+
 /// Has let go of the window once it is dropped.
 pub struct Decoder {
     codec: MediaCodec,
@@ -51,6 +54,10 @@ impl Decoder {
         format.set_i32("height", height.try_into()?);
         format.set_i32("frame-rate", fps.try_into()?);
         format.set_i32("low-latency", 1);
+        // As much as the picture has without compression. Some decoders choose less by
+        // themselves than a sharp keyframe takes.
+        let input_size = (width * height * 3 / 2).max(MIN_INPUT_SIZE);
+        format.set_i32("max-input-size", input_size.try_into()?);
         // The stream does not say what its colors are.
         format.set_i32("color-standard", COLOR_STANDARD_BT709);
         format.set_i32("color-range", COLOR_RANGE_LIMITED);
