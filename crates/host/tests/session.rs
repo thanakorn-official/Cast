@@ -12,9 +12,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use castnoah_host::adb::Adb;
+use castnoah_host::displays::{Display, attached};
 use castnoah_host::encoder::EncodedFrame;
 use castnoah_host::session::{
-    FrameSource, Lost, Session, SessionState, Shared, accept_device, run_stream,
+    FrameSource, Lost, ScreenMode, Session, SessionState, Shared, accept_device, run_stream,
 };
 use castnoah_proto::{Message, VERSION, parse_token, read_message, write_message};
 
@@ -42,6 +43,16 @@ struct ScreenState {
     frame_size: AtomicUsize,
     broken: AtomicBool,
     panics: AtomicBool,
+    /// How long the next `configure`, the next `check` and dropping take, in ms.
+    slow_configure: AtomicU64,
+    slow_check: AtomicU64,
+    slow_drop: AtomicU64,
+    dropped: AtomicBool,
+}
+
+/// Takes the time in `duration`, once.
+fn be_slow(duration: &AtomicU64) {
+    thread::sleep(ms(duration.swap(0, SeqCst)));
 }
 
 impl Screen {
@@ -83,6 +94,7 @@ struct FakeSource {
 impl FrameSource for FakeSource {
     fn configure(&mut self, out: (u32, u32)) -> anyhow::Result<()> {
         assert!(!self.screen.0.panics.load(SeqCst), "told to panic");
+        be_slow(&self.screen.0.slow_configure);
         self.screen.0.configured.lock().unwrap().push(out);
         self.keyframe = true;
         Ok(())
@@ -106,8 +118,16 @@ impl FrameSource for FakeSource {
     }
 
     fn check(&mut self) -> anyhow::Result<()> {
+        be_slow(&self.screen.0.slow_check);
         anyhow::ensure!(!self.screen.0.broken.load(SeqCst), "จอหาย");
         Ok(())
+    }
+}
+
+impl Drop for FakeSource {
+    fn drop(&mut self) {
+        be_slow(&self.screen.0.slow_drop);
+        self.screen.0.dropped.store(true, SeqCst);
     }
 }
 
@@ -708,6 +728,33 @@ fn silent_device_ends_after_three_seconds() {
     assert!((ms(2500)..ms(3300)).contains(&took), "{took:?}");
 }
 
+/// Switching a virtual display takes seconds, in which the device gets no pings.
+#[test]
+fn a_slow_source_is_not_a_silent_device() {
+    let (stream, mut device) = streaming();
+    let slow = 3500;
+    let (first, _) = device.next_frame();
+    device.ack(first);
+    stream.screen.0.slow_configure.store(slow, SeqCst);
+    device.resize((800, 1280));
+    thread::sleep(ms(slow + 100));
+    assert_eq!(device.wait_for_start(), (800, 1280));
+    assert!(device.next_frame().1);
+    stream.screen.0.slow_check.store(slow, SeqCst);
+    thread::sleep(ms(slow + 1200));
+    assert_eq!(stream.screen.0.slow_check.load(SeqCst), 0);
+    assert!(!stream.thread.is_finished());
+
+    // A cable that is pulled meanwhile is still noticed, 3 s after the source is done.
+    device.answers_pings.store(false, SeqCst);
+    stream.screen.0.slow_configure.store(slow, SeqCst);
+    device.resize(SIZE);
+    let (result, took) = stream.end(ms(slow) + 4 * SECOND);
+    let error = result.unwrap_err();
+    assert_eq!(error.downcast_ref(), Some(&Lost::Silent), "{error:#}");
+    assert!(took > ms(slow + 2500), "{took:?}");
+}
+
 #[test]
 fn answering_only_pings_is_enough() {
     let (stream, device) = streaming();
@@ -833,8 +880,16 @@ impl FakeAdb {
 
     fn start_on(&self, serial: &str, screen: &Screen) -> Session {
         let source = screen.source();
+        self.start_with(serial, move || Ok(source))
+    }
+
+    fn start_with(
+        &self,
+        serial: &str,
+        open: impl FnOnce() -> anyhow::Result<Box<dyn FrameSource>> + Send + 'static,
+    ) -> Session {
         let adb = Adb::at(self.dir.join("adb.bat"));
-        Session::start_with(adb, serial.into(), self.dir.clone(), move || Ok(source))
+        Session::start_with(adb, serial.into(), self.dir.clone(), open)
     }
 
     fn log(&self) -> Vec<String> {
@@ -910,6 +965,54 @@ fn session_streams_and_stops() {
     // The installed version is right, so there was nothing to install.
     assert!(!adb.log().iter().any(|line| line.contains("install")));
     session.stop();
+}
+
+#[test]
+fn the_source_is_opened_only_after_the_device_connects() {
+    let adb = FakeAdb::new("the_source_is_opened_only_after_the_device", "rem");
+    let opened = Arc::new(AtomicUsize::new(0));
+    let start = || {
+        let (opened, source) = (opened.clone(), Screen::default().source());
+        adb.start_with("SERIAL", move || {
+            opened.fetch_add(1, SeqCst);
+            Ok(source)
+        })
+    };
+    let mut session = start();
+    adb.launch();
+    thread::sleep(ms(300));
+    assert_eq!(opened.load(SeqCst), 0);
+    session.stop();
+    assert_eq!(opened.load(SeqCst), 0);
+
+    fs::write(adb.dir.join("log.txt"), "").unwrap();
+    let _session = start();
+    adb.device().expect_start(SIZE);
+    assert_eq!(opened.load(SeqCst), 1);
+}
+
+#[test]
+fn the_source_is_gone_before_the_session_ends() {
+    // It ends by itself, with a panic, and because it is told to.
+    for how in ["broken", "panics", "stopped"] {
+        let adb = FakeAdb::new(&format!("the_source_is_gone_{how}"), "rem");
+        let screen = Screen::default();
+        // Long enough to see an `Ended` that comes too early.
+        screen.0.slow_drop.store(200, SeqCst);
+        screen.0.panics.store(how == "panics", SeqCst);
+        let mut session = adb.start(&screen);
+        let device = adb.device();
+        if how != "panics" {
+            device.expect_start(SIZE);
+        }
+        assert!(!screen.0.dropped.load(SeqCst));
+        screen.0.broken.store(how == "broken", SeqCst);
+        if how == "stopped" {
+            session.stop();
+        }
+        wait_for_end(&session);
+        assert!(screen.0.dropped.load(SeqCst), "{how}");
+    }
 }
 
 #[test]
@@ -999,4 +1102,93 @@ fn says_when_the_app_file_is_missing() {
     let session = adb.start(&Screen::default());
     let note = wait_for_end(&session).unwrap();
     assert!(note.contains("castnoah.version"), "{note}");
+}
+
+// ---- With a real display ----
+
+/// The displays without their handles, which change for all of them when one comes or goes.
+fn arrangement() -> Vec<Display> {
+    let mut displays = attached().unwrap();
+    displays.iter_mut().for_each(|display| display.monitor = 0);
+    displays
+}
+
+/// Plays the app until the picture has `size`, and returns when a picture of it has come.
+fn show_until(device: &mut Device, size: (u32, u32)) {
+    let start = Instant::now();
+    let mut started = None;
+    while start.elapsed() < 30 * SECOND {
+        match device
+            .messages
+            .recv_timeout(20 * SECOND)
+            .expect("no message")
+        {
+            Message::Start { width, height, .. } => started = Some((width, height)),
+            Message::Frame { seq, keyframe, .. } => {
+                device.ack(seq);
+                if started == Some(size) {
+                    assert!(keyframe);
+                    return;
+                }
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+    panic!("no picture of {size:?}");
+}
+
+#[test]
+#[ignore = "needs the Parsec driver"]
+fn an_extended_display_lives_as_long_as_the_session() {
+    let before = arrangement();
+    let added = || {
+        let mut displays = arrangement();
+        displays.retain(|display| !before.contains(display));
+        let sizes: Vec<_> = displays.iter().map(|display| display.size).collect();
+        sizes
+    };
+    let adb = FakeAdb::new("an_extended_display", "rem");
+    let real = Adb::at(adb.dir.join("adb.bat"));
+    let mut session = Session::start(real, "SERIAL".into(), adb.dir.clone(), ScreenMode::Extend);
+    adb.launch();
+    thread::sleep(ms(500));
+    assert_eq!(arrangement(), before, "too early");
+
+    let start = Instant::now();
+    let mut device = adb.device();
+    show_until(&mut device, SIZE);
+    println!("first frame {:?} after connecting", start.elapsed());
+    assert_eq!(added(), [SIZE]);
+    assert_eq!(session.unfitted(), None);
+
+    // The device is turned several times, faster than the display can follow.
+    for size in [(800, 1280), SIZE, (800, 1280), SIZE, (800, 1280)] {
+        device.resize(size);
+        thread::sleep(ms(150));
+    }
+    let start = Instant::now();
+    show_until(&mut device, (800, 1280));
+    // An earlier `Start` may have had the same size.
+    while let Ok(Message::Start { .. } | Message::Frame { .. }) =
+        device.messages.recv_timeout(2 * SECOND)
+    {}
+    println!("turned for the last time {:?} ago", start.elapsed());
+    assert_eq!(session.state(), SessionState::Streaming);
+    assert_eq!(added(), [(800, 1280)]);
+
+    // No display has this size.
+    device.resize((1234, 566));
+    show_until(&mut device, (1234, 566));
+    assert_eq!(session.unfitted(), Some((1234, 566)));
+    let fitted = added();
+    assert_eq!(fitted.len(), 1);
+
+    device.send(Message::Pause);
+    thread::sleep(ms(1500));
+    assert_eq!(session.state(), SessionState::Paused);
+    assert_eq!(added(), fitted);
+
+    session.stop();
+    assert_eq!(session.state(), SessionState::Ended(None));
+    assert_eq!(arrangement(), before);
 }

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
 use castnoah_host::adb::Adb;
-use castnoah_host::session::{FPS, Session, SessionState, apk_dir};
+use castnoah_host::session::{FPS, ScreenMode, Session, SessionState, apk_dir};
 use castnoah_host::stats::{Sample, summarize};
 use windows::Win32::Foundation::{COLORREF, HWND, RECT};
 use windows::Win32::Graphics::Gdi::*;
@@ -21,7 +21,7 @@ const SPAN: Duration = Duration::from_secs(10);
 pub fn run(serial: &str, duration: Duration) -> anyhow::Result<()> {
     let adb = Adb::locate()?;
     let _animation = Animation::start();
-    let mut session = Session::start(adb, serial.into(), apk_dir());
+    let mut session = Session::start(adb, serial.into(), apk_dir(), ScreenMode::Mirror);
     session.keep_history();
     println!("กำลังเปิดแอปบน {serial}");
     let start = loop {

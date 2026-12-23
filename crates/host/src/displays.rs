@@ -17,6 +17,8 @@ const REFRESH_RATE: u32 = 60;
 const ATTEMPTS: u32 = 20;
 const ATTEMPT_INTERVAL: Duration = Duration::from_millis(50);
 
+const NOT_READABLE: &str = "อ่านรายชื่อจอจาก Windows ไม่ได้ ลองอีกครั้ง";
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Turn {
     Landscape,
@@ -79,7 +81,7 @@ pub fn attached() -> anyhow::Result<Vec<Display>> {
         }
         thread::sleep(ATTEMPT_INTERVAL);
     }
-    bail!("อ่านรายชื่อจอจาก Windows ไม่ได้ ลองอีกครั้ง")
+    bail!(NOT_READABLE)
 }
 
 /// `None` in the middle of a change.
@@ -291,7 +293,8 @@ impl Target {
             },
             ..Default::default()
         };
-        succeeded(unsafe { DisplayConfigGetDeviceInfo((&raw mut name).cast()) })?;
+        succeeded(unsafe { DisplayConfigGetDeviceInfo((&raw mut name).cast()) })
+            .context(NOT_READABLE)?;
         Ok(Some(text(&name.viewGdiDeviceName)))
     }
 
@@ -326,7 +329,9 @@ pub(crate) fn extend() -> windows::core::Result<()> {
 fn paths(which: QUERY_DISPLAY_CONFIG_FLAGS) -> anyhow::Result<Vec<DISPLAYCONFIG_PATH_INFO>> {
     for _ in 0..ATTEMPTS {
         let (mut path_count, mut mode_count) = (0, 0);
-        unsafe { GetDisplayConfigBufferSizes(which, &mut path_count, &mut mode_count) }.ok()?;
+        unsafe { GetDisplayConfigBufferSizes(which, &mut path_count, &mut mode_count) }
+            .ok()
+            .context(NOT_READABLE)?;
         let mut paths = vec![Default::default(); path_count as usize];
         let mut modes = vec![Default::default(); mode_count as usize];
         let result = unsafe {
@@ -343,11 +348,11 @@ fn paths(which: QUERY_DISPLAY_CONFIG_FLAGS) -> anyhow::Result<Vec<DISPLAYCONFIG_
         if result == ERROR_INSUFFICIENT_BUFFER {
             continue;
         }
-        result.ok()?;
+        result.ok().context(NOT_READABLE)?;
         paths.truncate(path_count as usize);
         return Ok(paths);
     }
-    bail!("the displays do not stop changing")
+    bail!(NOT_READABLE)
 }
 
 fn target_of(path: &DISPLAYCONFIG_PATH_INFO) -> Target {
@@ -388,6 +393,13 @@ mod tests {
         mode(1600, 1200),
         mode(3440, 1440),
     ];
+
+    /// These errors can get to the user as they are.
+    #[test]
+    fn a_failed_query_has_a_text_for_the_user() {
+        let error = paths(QUERY_DISPLAY_CONFIG_FLAGS(0)).err().unwrap();
+        assert_eq!(error.to_string(), NOT_READABLE);
+    }
 
     #[test]
     fn takes_the_exact_size_in_both_directions() {

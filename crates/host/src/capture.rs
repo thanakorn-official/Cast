@@ -1,4 +1,4 @@
-//! Captures the primary display with Windows.Graphics.Capture, cursor included.
+//! Captures one display with Windows.Graphics.Capture, cursor included.
 
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -67,11 +67,19 @@ impl Capture {
     /// Starts capturing the primary display. `on_frame` runs on a system thread
     /// after each new image; it must be quick, and must not drop the `Capture`.
     pub fn primary(on_frame: impl Fn() + Send + 'static) -> anyhow::Result<Capture> {
-        let display = Display::primary();
+        Self::monitor(Display::primary().0, on_frame)
+    }
+
+    /// Like `primary`, but for the display with the `HMONITOR` `monitor`.
+    pub fn monitor(
+        monitor: isize,
+        on_frame: impl Fn() + Send + 'static,
+    ) -> anyhow::Result<Capture> {
+        let display = Display(monitor);
         let (device, item) = open(display)?;
         let size = item.Size()?;
         Self::start(display, device, item, size, Box::new(on_frame))
-            .context("cannot start capturing the primary display")
+            .context("cannot start capturing the display")
     }
 
     /// Captures `item`, on `display`, beginning with a frame pool of `pool_size`.
@@ -102,7 +110,7 @@ impl Capture {
         Ok(Capture { shared, display })
     }
 
-    /// The device that owns the captured images, on the primary display's adapter.
+    /// The device that owns the captured images, on the display's adapter.
     pub fn device(&self) -> &ID3D11Device {
         &self.shared.device
     }
@@ -307,13 +315,14 @@ fn open(display: Display) -> anyhow::Result<(ID3D11Device, GraphicsCaptureItem)>
         "screen capture is not supported on this version of Windows"
     );
     let monitor = display.monitor();
-    let device = create_device(&adapter_of(monitor)?)?;
+    let adapter = adapter_of(monitor)?;
     let item: GraphicsCaptureItem = unsafe {
         factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?
             .CreateForMonitor(monitor)
-            .context("cannot capture the primary display")?
+            .context("cannot capture the display")?
     };
-    Ok((device, item))
+    // Last, because it takes the longest and the others can fail for a while.
+    Ok((create_device(&adapter)?, item))
 }
 
 /// Keeps COM usable on every thread that has not initialized it itself. This lasts for
@@ -359,7 +368,7 @@ pub(crate) fn adapter_of(monitor: HMONITOR) -> anyhow::Result<IDXGIAdapter1> {
             }
         }
     }
-    anyhow::bail!("no graphics adapter drives the primary display")
+    anyhow::bail!("no graphics adapter drives the display")
 }
 
 fn create_device(adapter: &IDXGIAdapter1) -> anyhow::Result<ID3D11Device> {

@@ -12,3 +12,11 @@ mod screen;
 pub mod session;
 pub mod stats;
 pub mod vdd;
+
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../tests/decoder/mod.rs"]
+mod decoder;
+// So that it can say `castnoah_host`, like the other tests that use it.
+#[cfg(test)]
+extern crate self as castnoah_host;

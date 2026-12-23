@@ -26,7 +26,7 @@ use crate::alarm::Alarm;
 use crate::encoder::EncodedFrame;
 use crate::gate::FrameGate;
 use crate::layout::encode_size;
-use crate::screen::PrimaryDisplay;
+use crate::screen::{ExtendedDisplay, Screen};
 use crate::stats::{DeviceClock, Sample, Stats, StatsSnapshot};
 
 pub const FPS: u32 = 60;
@@ -47,7 +47,18 @@ const GO_AGAIN: &str = "แล้วกด \"เริ่ม\" อีกคร�
 /// For errors that the user can do nothing else about.
 const UNEXPECTED: &str = "CastNoah ทำงานผิดพลาด ปิดแล้วเปิดโปรแกรมใหม่ แล้วกด \"เริ่ม\" อีกครั้ง";
 
+/// What the device shows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ScreenMode {
+    /// The same as the primary display.
+    #[default]
+    Mirror,
+    /// A display of its own, beside the others.
+    Extend,
+}
+
 /// Where the frames come from. Errors are shown to the user, so they are in Thai.
+/// `configure` and `check` may take several seconds.
 pub trait FrameSource: Send {
     /// Sets the size of the encoded picture. The next frame is a keyframe.
     fn configure(&mut self, out: (u32, u32)) -> anyhow::Result<()>;
@@ -403,7 +414,7 @@ impl Streamer<'_> {
         loop {
             // All of them, so that of several new sizes only the last one is used.
             while let Ok((at, message)) = incoming.try_recv() {
-                self.last_heard = at;
+                self.last_heard = self.last_heard.max(at);
                 self.handle(at, message?)?;
             }
             if stop.load(SeqCst) {
@@ -419,10 +430,10 @@ impl Streamer<'_> {
             }
             if now >= next_tick || self.new_size.is_some() {
                 next_tick = now + TICK;
-                self.source.check()?;
+                self.ask_source(|source| source.check())?;
                 if !self.paused {
                     // Before `Start`, which keeps the device busy for a while.
-                    let host_us = self.micros(now) as u64;
+                    let host_us = self.micros(Instant::now()) as u64;
                     self.first_ping.get_or_insert(host_us);
                     self.send(&Message::Ping { host_us })?;
                 }
@@ -488,10 +499,21 @@ impl Streamer<'_> {
         lock(&self.shared.stats).rendered(Sample { at, latency });
     }
 
+    /// Calls the source, which can take seconds when it has to change a display. The device
+    /// gets no pings meanwhile, so its silence counts only from then on.
+    fn ask_source<T>(&mut self, call: impl FnOnce(&mut dyn FrameSource) -> T) -> T {
+        let start = Instant::now();
+        let answer = call(&mut *self.source);
+        if start.elapsed() >= TICK {
+            self.last_heard = Instant::now();
+        }
+        answer
+    }
+
     /// The device has a new decoder, or needs one.
     fn restart(&mut self, size: (u32, u32)) -> anyhow::Result<()> {
         let (width, height) = encode_size(size);
-        self.source.configure((width, height))?;
+        self.ask_source(|source| source.configure((width, height)))?;
         self.gate.restart();
         self.sent.clear();
         self.send(&Message::Start {
@@ -557,19 +579,30 @@ pub fn apk_dir() -> PathBuf {
     }
 }
 
-/// Shows the primary display on one device, in a thread of its own.
+/// Shows the primary display or an additional one on one device, in a thread of its own.
 pub struct Session {
     stop: Arc<AtomicBool>,
     shared: Arc<Shared>,
+    unfitted: Arc<Mutex<Option<(u32, u32)>>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Session {
     /// `apk_dir` holds the app to install. Returns at once.
-    pub fn start(adb: Adb, serial: String, apk_dir: PathBuf) -> Session {
-        Session::start_with(adb, serial, apk_dir, || {
-            Ok(Box::new(PrimaryDisplay::new()?))
-        })
+    pub fn start(adb: Adb, serial: String, apk_dir: PathBuf, mode: ScreenMode) -> Session {
+        let unfitted = Arc::<Mutex<_>>::default();
+        let on_fit = {
+            let unfitted = unfitted.clone();
+            move |window| *lock(&unfitted) = window
+        };
+        let mut session = Session::start_with(adb, serial, apk_dir, move || {
+            Ok(match mode {
+                ScreenMode::Mirror => Box::new(Screen::primary()?),
+                ScreenMode::Extend => Box::new(ExtendedDisplay::new(on_fit)?),
+            })
+        });
+        session.unfitted = unfitted;
+        session
     }
 
     /// Like `start`, but shows what `open_source` returns. That is called, on the session's
@@ -606,6 +639,7 @@ impl Session {
         Session {
             stop,
             shared,
+            unfitted: Arc::default(),
             thread: Some(thread),
         }
     }
@@ -628,8 +662,15 @@ impl Session {
         self.shared.history()
     }
 
-    /// Returns when the thread has ended and the device is cleaned up. Only a call of `adb`
-    /// that is already running can delay that.
+    /// The size of the device's window while the additional display has no mode that fits it,
+    /// so that the picture has black bars.
+    pub fn unfitted(&self) -> Option<(u32, u32)> {
+        *lock(&self.unfitted)
+    }
+
+    /// Returns when the thread has ended, the additional display is gone and the device is
+    /// cleaned up. A call of `adb` that is already running can delay that, and so can a
+    /// change to the displays, by several seconds.
     pub fn stop(&mut self) {
         self.stop.store(true, SeqCst);
         self.shared.interrupt();

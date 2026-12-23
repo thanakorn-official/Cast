@@ -8,7 +8,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use castnoah_host::adb::{Adb, AdbError, Device, DeviceState};
-use castnoah_host::session::{Session, SessionState, apk_dir};
+use castnoah_host::session::{ScreenMode, Session, SessionState, apk_dir};
 use castnoah_host::stats::StatsSnapshot;
 use eframe::egui::{self, Align, Button, FontData, FontDefinitions, FontFamily, Label, Layout};
 use eframe::egui::{RichText, TextStyle, ViewportCommand, vec2};
@@ -258,7 +258,8 @@ impl App {
         match Adb::locate() {
             Ok(adb) => {
                 self.roster.started(&device.serial);
-                let session = Session::start(adb, device.serial.clone(), apk_dir());
+                let session =
+                    Session::start(adb, device.serial.clone(), apk_dir(), ScreenMode::Mirror);
                 self.active = Some(Active {
                     device,
                     phase: Phase::Running(session),

@@ -5,7 +5,7 @@ use std::fs::OpenOptions;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -43,11 +43,13 @@ const PING_TIMEOUT: Duration = Duration::from_secs(2);
 /// The driver adds or removes one display every 3 s, and a request may wait for its turn.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 const ADD_TIMEOUT: Duration = Duration::from_secs(8);
-/// How long dropping waits. A removal right after adding can take a little longer.
-const REMOVE_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long dropping waits. Right after adding, a removal takes a little over 3 s.
+const REMOVE_TIMEOUT: Duration = Duration::from_secs(4);
 /// For Windows to follow, or for the driver to notice that the pings have stopped.
 const GONE_TIMEOUT: Duration = Duration::from_secs(5);
 const FIT_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long Windows' lists may disagree about a display that is still connected.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long the driver can take to remove a display that gets no pings.
 const UNUSED_TIMEOUT: Duration = Duration::from_millis(3500);
 /// For Direct3D to learn of a change to the displays, such as the end of the last one.
@@ -210,9 +212,25 @@ impl VirtualDisplay {
     /// The display as it is now. Fails if it is not there any more, or will not stay.
     pub fn display(&self) -> anyhow::Result<Display> {
         self.ping.check()?;
-        let name = self.target.context(GONE)?.name()?.context(GONE)?;
-        let display = attached()?.into_iter().find(|d| d.name == name);
-        display.context(GONE)
+        let target = self.target.context(GONE)?;
+        let read = || {
+            let Some(name) = target.name()? else {
+                return Ok(None);
+            };
+            Ok(attached()?.into_iter().find(|d| d.name == name))
+        };
+        // Not being able to tell is no reason to give up.
+        let is_connected =
+            || displays::connected(MONITOR_ID).map_or(true, |all| all.contains(&target));
+        settled(read, is_connected, SETTLE_TIMEOUT)
+    }
+
+    /// Has the driver remove it without our knowledge, as if it had crashed.
+    #[cfg(test)]
+    pub(crate) fn take_away(&self) {
+        let index = (self.index as u16).to_be_bytes();
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        self.driver.change(REMOVE, &index, deadline).unwrap();
     }
 }
 
@@ -228,6 +246,32 @@ impl Drop for VirtualDisplay {
         let thread = thread::spawn(move || removal.run());
         while !thread.is_finished() && Instant::now() < deadline {
             thread::sleep(CHECK_INTERVAL);
+        }
+        *LAST_REMOVAL.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    }
+}
+
+static LAST_REMOVAL: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// When this program last removed a display, if it ever did.
+pub(crate) fn last_removal() -> Option<Instant> {
+    *LAST_REMOVAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What `read` finds, which can be nothing for a moment while the displays change. There is
+/// no point in waiting for a display that is not connected any more.
+fn settled<T>(
+    read: impl Fn() -> anyhow::Result<Option<T>>,
+    is_connected: impl Fn() -> bool,
+    timeout: Duration,
+) -> anyhow::Result<T> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match read() {
+            Ok(Some(found)) => return Ok(found),
+            _ if is_connected() && Instant::now() < deadline => thread::sleep(CHECK_INTERVAL),
+            Ok(None) => bail!(GONE),
+            Err(e) => return Err(e.context(GONE)),
         }
     }
 }
@@ -247,7 +291,11 @@ impl Removal {
         // Big-endian, unlike the answer to `ADD`.
         let index = (self.index as u16).to_be_bytes();
         let deadline = Instant::now() + REQUEST_TIMEOUT;
-        if let Err(e) = self.driver.change(REMOVE, &index, deadline) {
+        // If it went away by itself, another program's display can have its number by now.
+        let is_gone = self.target.is_some_and(|target| {
+            displays::connected(MONITOR_ID).is_ok_and(|all| !all.contains(&target))
+        });
+        if !is_gone && let Err(e) = self.driver.change(REMOVE, &index, deadline) {
             eprintln!("the driver did not remove the virtual display: {e}");
         }
         // Without pings the driver removes it in any case.
@@ -531,7 +579,7 @@ fn strings(list: &[u16]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use std::cell::Cell;
     use windows::Win32::Foundation::E_FAIL;
     use windows::Win32::Graphics::Dxgi::*;
 
@@ -603,6 +651,40 @@ mod tests {
     fn a_number_that_is_already_in_use_is_an_error() {
         let result = own_display(&[numbered(0)], &[numbered(0)], 0);
         assert!(matches!(result, Err(VddError::NotWorking(_))), "{result:?}");
+    }
+
+    /// Reads that find nothing twice, then fail, then find something.
+    fn unsettled() -> impl Fn() -> anyhow::Result<Option<u32>> {
+        let reads = Cell::new(0);
+        move || {
+            reads.set(reads.get() + 1);
+            match reads.get() {
+                1 | 2 => Ok(None),
+                3 => bail!("inconsistent"),
+                reads => Ok(Some(reads)),
+            }
+        }
+    }
+
+    #[test]
+    fn a_connected_display_is_read_again() {
+        let found = settled(unsettled(), || true, SETTLE_TIMEOUT);
+        assert_eq!(found.unwrap(), 4);
+    }
+
+    #[test]
+    fn a_display_that_cannot_be_read_is_gone() {
+        let start = Instant::now();
+        let gone = settled(unsettled(), || false, SETTLE_TIMEOUT);
+        assert_eq!(gone.unwrap_err().to_string(), GONE);
+        assert!(start.elapsed() < SETTLE_TIMEOUT / 2, "waited for nothing");
+
+        // Such as one that the user has switched off.
+        let off = settled(|| Ok(None::<u32>), || true, Duration::from_millis(100));
+        assert_eq!(off.unwrap_err().to_string(), GONE);
+        let failing = || -> anyhow::Result<Option<u32>> { bail!("not in Thai") };
+        let error = settled(failing, || true, Duration::from_millis(100));
+        assert_eq!(error.unwrap_err().to_string(), GONE);
     }
 
     #[test]
