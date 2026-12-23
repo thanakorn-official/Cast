@@ -2,7 +2,6 @@
 
 use std::fmt;
 use std::fs::OpenOptions;
-use std::mem;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -28,6 +27,9 @@ use crate::displays::{self, Display, Target, attached, best_mode};
 const INTERFACE: GUID = GUID::from_u128(0x00b41627_04c4_429e_a26e_0265cf50c8fa);
 const HARDWARE_ID: &str = r"Root\Parsec\VDA";
 const MONITOR_ID: &str = "PSCCDD0";
+
+/// The `Target::id` of the driver's display number 0. The others follow in order.
+const FIRST_TARGET: u32 = 256;
 
 const ADD: u32 = 0x0022_e004;
 const REMOVE: u32 = 0x0022_a008;
@@ -57,6 +59,8 @@ const CHECK_INTERVAL: Duration = Duration::from_millis(20);
 const GONE: &str = "จอเสริมหายไป (ถูกปิดใน Windows หรือไดรเวอร์เอาออก) กด \"เริ่ม\" อีกครั้ง";
 const NOT_EXTENDED: &str =
     "Windows ไม่ยอมขยายหน้าจอไปที่จอเสริม ถ้าล็อกหน้าจออยู่ให้ปลดล็อก แล้วกด \"เริ่ม\" อีกครั้ง";
+const NOT_ALL_ON: &str =
+    "จอจริงบางจอปิดอยู่หรือแสดงภาพซ้ำกัน กด Win+P แล้วเลือก \"ขยาย\" จากนั้นกด \"เริ่ม\" อีกครั้ง";
 const NOT_FITTED: &str = "ตั้งขนาดจอเสริมไม่ได้ กด \"เริ่ม\" อีกครั้ง";
 const IS_PRIMARY: &str = "จอเสริมถูกตั้งเป็นจอหลักอยู่ เปิดการตั้งค่าจอของ Windows แล้วตั้งจอจริงเป็นจอหลักก่อน";
 
@@ -93,7 +97,7 @@ pub struct VirtualDisplay {
     driver: Arc<Driver>,
     /// The driver's number for it.
     index: u32,
-    /// The driver's displays from before, which belong to other programs.
+    /// The driver's displays from before, except those that went away since.
     others: Vec<Target>,
     /// `None` until Windows has noticed it.
     target: Option<Target>,
@@ -113,19 +117,40 @@ impl VirtualDisplay {
     /// Has the driver add a display, which Windows may not have noticed yet.
     fn connect(deadline: Instant) -> anyhow::Result<VirtualDisplay> {
         let driver = Arc::new(Driver::open(&INTERFACE, HARDWARE_ID)?);
-        let others = displays_of_others()?;
+        ensure!(displays::all_extended_except(MONITOR_ID)?, NOT_ALL_ON);
+        wait_for_unused_displays()?;
         // Capturing and encoding work with any choice, only slower.
         if let Err(e) = choose_primary_gpu(&driver) {
             eprintln!("the virtual display may be on another GPU: {e:#}");
         }
+        let others = displays::connected(MONITOR_ID)?;
+        Self::connect_beside(others, driver, deadline)
+    }
+
+    fn connect_beside(
+        mut others: Vec<Target>,
+        driver: Arc<Driver>,
+        deadline: Instant,
+    ) -> anyhow::Result<VirtualDisplay> {
         let ping = Ping::start({
             let driver = driver.clone();
             move || driver.request(PING, &[], PING_TIMEOUT).map(|_| ())
         });
-        let index = driver.change(ADD, &[], deadline).map_err(not_working)?;
+        let index = thread::scope(|scope| {
+            let request = scope.spawn(|| driver.change(ADD, &[], deadline));
+            // Ours can get the number of one that goes away meanwhile. The driver leaves 3 s
+            // between the two, so this sees it go.
+            while !request.is_finished() {
+                if let Ok(connected) = displays::connected(MONITOR_ID) {
+                    others.retain(|target| connected.contains(target));
+                }
+                thread::sleep(CHECK_INTERVAL);
+            }
+            request.join().expect("the request does not panic")
+        });
         Ok(VirtualDisplay {
+            index: index.map_err(not_working)?,
             driver,
-            index,
             others,
             target: None,
             ping,
@@ -139,14 +164,15 @@ impl VirtualDisplay {
         loop {
             self.ping.check()?;
             if self.target.is_none() {
-                self.target = new_display(&self.others)?;
+                let connected = displays::connected(MONITOR_ID)?;
+                self.target = own_display(&connected, &self.others, self.index)?;
             }
             if let Some(target) = self.target {
                 if is_ready(target) {
                     return Ok(());
                 }
                 if Instant::now() >= next_extend {
-                    refusal = displays::extend().err();
+                    refusal = extend().err();
                     next_extend = Instant::now() + EXTEND_INTERVAL;
                     continue;
                 }
@@ -158,7 +184,7 @@ impl VirtualDisplay {
         }
         match (self.target, refusal) {
             (None, _) => Err(not_working("สั่งเพิ่มจอแล้ว แต่จอไม่ขึ้น").into()),
-            (_, Some(e)) => Err(e).context(NOT_EXTENDED),
+            (_, Some(e)) => Err(e),
             _ => bail!(NOT_EXTENDED),
         }
     }
@@ -195,7 +221,6 @@ impl Drop for VirtualDisplay {
         let removal = Removal {
             driver: self.driver.clone(),
             index: self.index,
-            others: mem::take(&mut self.others),
             target: self.target,
             stop_pings: self.ping.stop.take(),
         };
@@ -211,7 +236,6 @@ impl Drop for VirtualDisplay {
 struct Removal {
     driver: Arc<Driver>,
     index: u32,
-    others: Vec<Target>,
     target: Option<Target>,
     stop_pings: Option<Sender<()>>,
 }
@@ -228,9 +252,9 @@ impl Removal {
         }
         // Without pings the driver removes it in any case.
         drop(self.stop_pings);
-        let is_connected = || match self.target {
-            Some(target) => displays::connected(MONITOR_ID).is_ok_and(|all| all.contains(&target)),
-            None => new_display(&self.others).is_ok_and(|new| new.is_some()),
+        let is_connected = || {
+            displays::connected(MONITOR_ID)
+                .is_ok_and(|all| all.iter().any(|target| has_number(target, self.index)))
         };
         let is_attached = || {
             attached().is_ok_and(|all| {
@@ -245,29 +269,40 @@ impl Removal {
     }
 }
 
-/// The driver's displays that other programs use. Our pings would also keep alive a display
-/// that nobody uses any more, such as that of a program that was killed, so this waits for
-/// those to go.
-fn displays_of_others() -> anyhow::Result<Vec<Target>> {
+/// Our pings would also keep alive a display that nobody uses any more, such as that of a
+/// program that was killed. Those that stay belong to other programs.
+fn wait_for_unused_displays() -> anyhow::Result<()> {
     let deadline = Instant::now() + UNUSED_TIMEOUT;
-    loop {
-        let displays = displays::connected(MONITOR_ID)?;
-        if displays.is_empty() || Instant::now() >= deadline {
-            return Ok(displays);
-        }
+    while !displays::connected(MONITOR_ID)?.is_empty() && Instant::now() < deadline {
         thread::sleep(CHECK_INTERVAL);
+    }
+    Ok(())
+}
+
+/// The display with the driver's number `index`, or `None` if Windows does not list it yet.
+/// Fails if it was there before ours was added, because then the numbers mean something else.
+fn own_display(
+    connected: &[Target],
+    others: &[Target],
+    index: u32,
+) -> Result<Option<Target>, VddError> {
+    let own = connected.iter().find(|target| has_number(target, index));
+    match own {
+        Some(target) if others.contains(target) => {
+            Err(not_working("เลขจอจากไดรเวอร์ไม่ตรงกับจอใน Windows"))
+        }
+        own => Ok(own.copied()),
     }
 }
 
-/// The display that is not one of `others`, if there is one.
-fn new_display(others: &[Target]) -> anyhow::Result<Option<Target>> {
-    let mut new = displays::connected(MONITOR_ID)?;
-    new.retain(|target| !others.contains(target));
-    ensure!(
-        new.len() <= 1,
-        "มีโปรแกรมอื่นเพิ่มจอเสมือนพร้อมกัน กด \"เริ่ม\" อีกครั้ง"
-    );
-    Ok(new.pop())
+fn has_number(target: &Target, index: u32) -> bool {
+    target.id.checked_sub(FIRST_TARGET) == Some(index)
+}
+
+/// Never changes a real display.
+fn extend() -> anyhow::Result<()> {
+    ensure!(displays::all_extended_except(MONITOR_ID)?, NOT_ALL_ON);
+    displays::extend().context(NOT_EXTENDED)
 }
 
 fn is_ready(target: Target) -> bool {
@@ -547,6 +582,29 @@ mod tests {
         assert!(matches!(error, VddError::NotWorking(_)), "{error:?}");
     }
 
+    /// The driver's display with this number.
+    fn numbered(index: u32) -> Target {
+        Target {
+            adapter: LUID::default(),
+            id: FIRST_TARGET + index,
+        }
+    }
+
+    #[test]
+    fn a_display_that_another_program_adds_is_not_taken() {
+        let [other, own] = [numbered(0), numbered(1)];
+        // Both came after the others were listed. Windows shows ours last.
+        assert_eq!(own_display(&[], &[], 1), Ok(None));
+        assert_eq!(own_display(&[other], &[], 1), Ok(None));
+        assert_eq!(own_display(&[other, own], &[], 1), Ok(Some(own)));
+    }
+
+    #[test]
+    fn a_number_that_is_already_in_use_is_an_error() {
+        let result = own_display(&[numbered(0)], &[numbered(0)], 0);
+        assert!(matches!(result, Err(VddError::NotWorking(_))), "{result:?}");
+    }
+
     #[test]
     fn tells_when_the_driver_is_not_installed() {
         let result = Driver::open(&NO_INTERFACE, r"Root\CastNoah\Missing");
@@ -601,6 +659,37 @@ mod tests {
 
     #[test]
     #[ignore = "needs the Parsec driver"]
+    fn is_told_apart_from_the_display_of_another_program() {
+        let soon = || Instant::now() + ADD_TIMEOUT;
+        let driver = Arc::new(Driver::open(&INTERFACE, HARDWARE_ID).unwrap());
+        let _ping = Ping::start({
+            let driver = driver.clone();
+            move || driver.request(PING, &[], PING_TIMEOUT).map(|_| ())
+        });
+        // Another program adds one after the displays of others were listed.
+        let other = driver.change(ADD, &[], soon()).unwrap();
+        let mut own = VirtualDisplay::connect_beside(vec![], driver.clone(), soon()).unwrap();
+        own.join_desktop(soon()).unwrap();
+        assert_ne!(own.index, other);
+        assert!(has_number(&own.target.unwrap(), own.index));
+        drop(own);
+        // Dropping can stop waiting just before it is gone.
+        sleep(1000);
+        let left = displays::connected(MONITOR_ID).unwrap();
+        assert_eq!(left.len(), 1);
+        assert!(has_number(&left[0], other));
+
+        // The other one goes away while ours waits for its turn, and ours gets its number.
+        let index = (other as u16).to_be_bytes();
+        driver.change(REMOVE, &index, soon()).unwrap();
+        let mut own = VirtualDisplay::connect_beside(left, driver, soon()).unwrap();
+        assert_eq!(own.index, other);
+        own.join_desktop(soon()).unwrap();
+        own.display().unwrap();
+    }
+
+    #[test]
+    #[ignore = "needs the Parsec driver"]
     fn a_display_without_pings_is_an_error() {
         let mut display = VirtualDisplay::add().unwrap();
         display.display().unwrap();
@@ -614,8 +703,12 @@ mod tests {
     fn leaves_no_display_when_adding_fails_halfway() {
         let before = displays::connected(MONITOR_ID).unwrap();
         let mut display = VirtualDisplay::connect(Instant::now() + ADD_TIMEOUT).unwrap();
-        // It gives up at once, before Windows shows the display.
-        assert!(display.join_desktop(Instant::now()).is_err());
+        // Its number now seems to belong to a display from before, which is an error.
+        while display.others == before {
+            display.others = displays::connected(MONITOR_ID).unwrap();
+        }
+        let error = display.join_desktop(Instant::now() + ADD_TIMEOUT);
+        assert!(error.unwrap_err().is::<VddError>());
         // The driver removes it 3 s after adding it, which is just when dropping stops waiting.
         drop(display);
         let dropped = Instant::now();

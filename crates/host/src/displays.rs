@@ -216,23 +216,53 @@ fn offers(name: &str) -> Vec<(Mode, DEVMODEW)> {
 /// long as it is connected.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Target {
-    adapter: LUID,
-    id: u32,
+    pub(crate) adapter: LUID,
+    pub(crate) id: u32,
 }
 
 /// The connected displays whose monitor ID is `monitor`.
 pub(crate) fn connected(monitor: &str) -> anyhow::Result<Vec<Target>> {
+    let mut targets = available(&paths(QDC_ALL_PATHS)?);
+    // One without a path was disconnected just now.
+    targets.retain(|target| target.has_id(monitor));
+    Ok(targets)
+}
+
+/// Whether every connected display is part of the desktop on its own, so that extending it
+/// changes none of them. Those whose monitor ID is `ignored` do not count.
+pub(crate) fn all_extended_except(ignored: &str) -> anyhow::Result<bool> {
+    let paths = paths(QDC_ALL_PATHS)?;
+    let mut counted = available(&paths);
+    counted.retain(|target| !target.has_id(ignored));
+    Ok(are_extended(&paths, &counted))
+}
+
+/// Whether each of `targets` shows a part of the desktop that no other of them shows.
+fn are_extended(paths: &[DISPLAYCONFIG_PATH_INFO], targets: &[Target]) -> bool {
+    let shown: Vec<_> = paths
+        .iter()
+        .filter(|path| path.flags & DISPLAYCONFIG_PATH_ACTIVE != 0)
+        .filter(|path| targets.contains(&target_of(path)))
+        .collect();
+    targets.iter().all(|target| {
+        let path = shown.iter().find(|path| target_of(path) == *target);
+        path.is_some_and(|path| {
+            let same = shown.iter().filter(|p| source_of(p) == source_of(path));
+            same.count() == 1
+        })
+    })
+}
+
+/// The connected displays, each once.
+fn available(paths: &[DISPLAYCONFIG_PATH_INFO]) -> Vec<Target> {
     let mut targets = Vec::new();
-    for path in paths(QDC_ALL_PATHS)? {
-        let target = target_of(&path);
+    for path in paths {
+        let target = target_of(path);
         if path.targetInfo.targetAvailable.as_bool() && !targets.contains(&target) {
             targets.push(target);
         }
     }
-    let marker = format!("#{monitor}#");
-    // One without a path was disconnected just now.
-    targets.retain(|target| target.path().is_ok_and(|path| path.contains(&marker)));
-    Ok(targets)
+    targets
 }
 
 impl Target {
@@ -240,8 +270,6 @@ impl Target {
     /// same as another.
     pub(crate) fn name(self) -> anyhow::Result<Option<String>> {
         let paths = paths(QDC_ONLY_ACTIVE_PATHS)?;
-        let source_of =
-            |path: &DISPLAYCONFIG_PATH_INFO| (path.sourceInfo.adapterId, path.sourceInfo.id);
         let Some(path) = paths.iter().find(|path| target_of(path) == self) else {
             return Ok(None);
         };
@@ -267,6 +295,11 @@ impl Target {
         Ok(Some(text(&name.viewGdiDeviceName)))
     }
 
+    fn has_id(self, monitor: &str) -> bool {
+        let marker = format!("#{monitor}#");
+        self.path().is_ok_and(|path| path.contains(&marker))
+    }
+
     /// Contains the monitor ID between `#`.
     fn path(self) -> anyhow::Result<String> {
         let mut name = DISPLAYCONFIG_TARGET_DEVICE_NAME {
@@ -284,7 +317,7 @@ impl Target {
 }
 
 /// Makes every connected display a part of the desktop of its own, where the user last had
-/// them.
+/// them. That includes those that are off or show the same as another.
 pub(crate) fn extend() -> windows::core::Result<()> {
     succeeded(unsafe { SetDisplayConfig(None, None, SDC_APPLY | SDC_TOPOLOGY_EXTEND) })
 }
@@ -322,6 +355,11 @@ fn target_of(path: &DISPLAYCONFIG_PATH_INFO) -> Target {
         adapter: path.targetInfo.adapterId,
         id: path.targetInfo.id,
     }
+}
+
+/// The part of the desktop that `path` shows.
+fn source_of(path: &DISPLAYCONFIG_PATH_INFO) -> (LUID, u32) {
+    (path.sourceInfo.adapterId, path.sourceInfo.id)
 }
 
 fn succeeded(code: i32) -> windows::core::Result<()> {
@@ -396,5 +434,67 @@ mod tests {
     #[test]
     fn finds_nothing_without_modes() {
         assert_eq!(best_mode(&[], (1280, 800)), None);
+    }
+
+    const REAL: u32 = 1;
+    const SECOND: u32 = 2;
+    const VIRTUAL: u32 = 256;
+
+    /// A path between part `source` of the desktop and the connected display `target`.
+    fn path(source: u32, target: u32, active: bool) -> DISPLAYCONFIG_PATH_INFO {
+        let mut path = DISPLAYCONFIG_PATH_INFO::default();
+        path.sourceInfo.id = source;
+        path.targetInfo.id = target;
+        path.targetInfo.targetAvailable = true.into();
+        path.flags = if active { DISPLAYCONFIG_PATH_ACTIVE } else { 0 };
+        path
+    }
+
+    /// As in `all_extended_except`, without the virtual display.
+    fn real_are_extended(paths: &[DISPLAYCONFIG_PATH_INFO]) -> bool {
+        let mut real = available(paths);
+        real.retain(|target| target.id != VIRTUAL);
+        are_extended(paths, &real)
+    }
+
+    #[test]
+    fn real_displays_that_are_all_on_are_extended() {
+        // Every display is listed with every part of the desktop that it could show.
+        let one = [path(0, REAL, true), path(1, REAL, false)];
+        assert!(real_are_extended(&one));
+        let two = [
+            path(0, REAL, true),
+            path(1, REAL, false),
+            path(0, SECOND, false),
+            path(1, SECOND, true),
+        ];
+        assert!(real_are_extended(&two));
+        // The same number on another graphics adapter is another part.
+        let mut other_adapter = path(0, SECOND, true);
+        other_adapter.sourceInfo.adapterId.LowPart = 1;
+        assert!(real_are_extended(&[path(0, REAL, true), other_adapter]));
+    }
+
+    #[test]
+    fn mirrored_or_unused_real_displays_are_not_extended() {
+        let mirrored = [path(0, REAL, true), path(0, SECOND, true)];
+        assert!(!real_are_extended(&mirrored));
+        let one_off = [
+            path(0, REAL, true),
+            path(0, SECOND, false),
+            path(1, SECOND, false),
+        ];
+        assert!(!real_are_extended(&one_off));
+    }
+
+    #[test]
+    fn virtual_and_absent_displays_do_not_matter() {
+        let not_on_yet = [path(0, REAL, true), path(1, VIRTUAL, false)];
+        assert!(real_are_extended(&not_on_yet));
+        let mirrored = [path(0, REAL, true), path(0, VIRTUAL, true)];
+        assert!(real_are_extended(&mirrored));
+        let mut absent = path(1, SECOND, false);
+        absent.targetInfo.targetAvailable = false.into();
+        assert!(real_are_extended(&[path(0, REAL, true), absent]));
     }
 }
