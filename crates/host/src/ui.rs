@@ -370,13 +370,7 @@ impl eframe::App for App {
                         };
                         ui.add(Label::new(text).wrap());
                     }
-                    for row in &rows {
-                        let (status, button, enabled) = self.view(row);
-                        if show_row(ui, &row.device.model, &status, button, enabled) {
-                            clicked = Some(row.device.clone());
-                        }
-                        ui.separator();
-                    }
+                    clicked = show_rows(ui, &rows, |row| self.view(row));
                 });
         });
         if let Some(device) = clicked {
@@ -393,6 +387,29 @@ impl eframe::App for App {
             ui.ctx().request_repaint();
         }
     }
+}
+
+/// Returns the device whose button was pressed. `view` gives the status of a row, and what
+/// its button says and does.
+fn show_rows(
+    ui: &mut egui::Ui,
+    rows: &[Row],
+    view: impl Fn(&Row) -> (String, &'static str, bool),
+) -> Option<Device> {
+    let mut clicked = None;
+    for row in rows {
+        let (status, button, enabled) = view(row);
+        // Without an id of its own, a button would take over the press on the one that was in
+        // its place before.
+        let pressed = ui.push_id(&row.device.serial, |ui| {
+            show_row(ui, &row.device.model, &status, button, enabled)
+        });
+        if pressed.inner {
+            clicked = Some(row.device.clone());
+        }
+        ui.separator();
+    }
+    clicked
 }
 
 /// Name, status and button. The button keeps its place however long the texts are.
@@ -497,7 +514,7 @@ mod tests {
         assert_eq!(text(SessionState::Streaming), "กำลังแสดง");
         assert_eq!(
             text(SessionState::Paused),
-            "พักอยู่ เปิดแอป CastNoah บนอุปกรณ์เพื่อแสดงต่อ"
+            "พักอยู่ เปิด CastNoah จากหน้าแอปล่าสุดบนอุปกรณ์เพื่อแสดงต่อ"
         );
         assert_eq!(text(SessionState::Ended(Some("สายหลุด".into()))), "สายหลุด");
         assert_eq!(text(SessionState::Ended(None)), "พร้อม");
@@ -582,6 +599,49 @@ mod tests {
             roster.rows(None),
             [row("a", true, None), row("b", true, Some("m"))]
         );
+    }
+
+    /// Presses the mouse button on the first row while `pressed` are listed, and lets go
+    /// while `released` are. Returns the device that this starts.
+    fn click(pressed: &[Row], released: &[Row]) -> Option<Device> {
+        let ctx = egui::Context::default();
+        set_style(&ctx).unwrap();
+        // Where the first button is in a window of this size.
+        let pos = egui::pos2(350.0, 16.0);
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut clicked = None;
+        for (rows, event) in [
+            (pressed, egui::Event::PointerMoved(pos)),
+            (pressed, button(true)),
+            (released, button(false)),
+        ] {
+            let size = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0));
+            let input = egui::RawInput {
+                screen_rect: Some(size),
+                events: vec![event],
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                clicked = show_rows(ui, rows, |_| ("พร้อม".into(), "เริ่ม", true));
+            });
+            // egui wants to be told that nothing is drawn.
+            output.textures_delta.clear();
+        }
+        clicked
+    }
+
+    #[test]
+    fn a_press_does_not_move_to_another_device() {
+        let only_b = [row("b", true, None)];
+        assert_eq!(click(&only_b, &only_b), Some(ready("b")));
+        // `a` is plugged in at that moment, and takes the place of `b`.
+        let both = [row("a", true, None), row("b", true, None)];
+        assert_eq!(click(&only_b, &both), None);
     }
 
     #[test]
