@@ -17,6 +17,7 @@ use anyhow::{Context, bail};
 use castnoah_proto::viewer::{Viewer, Window};
 use castnoah_proto::{Message, VERSION, parse_token};
 use jni::objects::{JObject, JString, JValue};
+use jni::sys::jint;
 use jni::{JavaVM, jni_sig, jni_str};
 use ndk::native_window::NativeWindow;
 
@@ -140,7 +141,12 @@ impl<'a> Receiver<'a> {
     /// Android waits for this to return, so it must be quick. Returns whether to close.
     fn handle_event(&mut self, event: MainEvent) -> bool {
         match event {
-            MainEvent::InitWindow { .. } => self.window = self.app.native_window(),
+            MainEvent::InitWindow { .. } => {
+                self.window = self.app.native_window();
+                hide_system_bars(self.app);
+            }
+            // The bars can have come back while something else had the focus.
+            MainEvent::GainedFocus => hide_system_bars(self.app),
             MainEvent::TerminateWindow { .. } => {
                 // In this order: the decoder draws into the window.
                 self.decoder = None;
@@ -251,6 +257,72 @@ impl<'a> Receiver<'a> {
         }
         Ok(())
     }
+}
+
+/// Hides the status bar and the navigation bar, soon after this returns. A swipe from the
+/// edge shows them for a moment. The space around the camera stays free.
+fn hide_system_bars(app: &AndroidApp) {
+    let on_main_thread = app.clone();
+    app.run_on_java_main_thread(Box::new(move || {
+        if let Err(e) = try_hide_system_bars(&on_main_thread) {
+            eprintln!("the system bars stay: {e}");
+        }
+    }));
+}
+
+/// Only for the Java main thread. A Java exception is cleared and becomes the error.
+fn try_hide_system_bars(app: &AndroidApp) -> jni::errors::Result<()> {
+    /// `WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE`
+    const SHOW_TRANSIENT_BARS_BY_SWIPE: jint = 2;
+
+    let activity = app.activity_as_ptr().cast();
+    JavaVM::singleton()?.attach_current_thread(|env| {
+        // SAFETY: `app` keeps its global reference to the activity alive.
+        let activity = unsafe { env.as_cast_raw::<JObject>(&activity)? };
+        let window = env
+            .call_method(
+                &activity,
+                jni_str!("getWindow"),
+                jni_sig!(() -> android.view.Window),
+                &[],
+            )?
+            .l()?;
+        env.call_method(
+            &window,
+            jni_str!("setDecorFitsSystemWindows"),
+            jni_sig!((fits: jboolean)),
+            &[JValue::Bool(false)],
+        )?;
+        let controller = env
+            .call_method(
+                &window,
+                jni_str!("getInsetsController"),
+                jni_sig!(() -> android.view.WindowInsetsController),
+                &[],
+            )?
+            .l()?;
+        env.call_method(
+            &controller,
+            jni_str!("setSystemBarsBehavior"),
+            jni_sig!((behavior: jint)),
+            &[JValue::Int(SHOW_TRANSIENT_BARS_BY_SWIPE)],
+        )?;
+        let system_bars = env
+            .call_static_method(
+                jni_str!("android/view/WindowInsets$Type"),
+                jni_str!("systemBars"),
+                jni_sig!(() -> jint),
+                &[],
+            )?
+            .i()?;
+        env.call_method(
+            &controller,
+            jni_str!("hide"),
+            jni_sig!((types: jint)),
+            &[JValue::Int(system_bars)],
+        )?;
+        Ok(())
+    })
 }
 
 /// Microseconds on this device's monotonic clock, since the app first asked.
