@@ -445,6 +445,7 @@ impl Recoveries {
             }
             Next::CaptureAgain | Next::Fail => Err(error),
             Next::End => Err(error.context(GONE)),
+            // Another one could not be captured in time.
             Next::Replace if now >= deadline => Err(error),
             Next::Replace if self.allow(now) => {
                 eprintln!("adding the virtual display again: {error:#}");

@@ -1213,10 +1213,11 @@ fn arrangement() -> Vec<Display> {
 fn show_until(device: &mut Device, size: (u32, u32)) {
     let start = Instant::now();
     let mut started = None;
-    while start.elapsed() < 30 * SECOND {
+    // Windows may not allow capturing the display for up to 45 s.
+    while start.elapsed() < 60 * SECOND {
         match device
             .messages
-            .recv_timeout(20 * SECOND)
+            .recv_timeout(60 * SECOND)
             .expect("no message")
         {
             Message::Start { width, height, .. } => started = Some((width, height)),
@@ -1331,7 +1332,9 @@ fn a_device_that_turns_while_the_display_opens_gets_its_last_direction() {
         thread::sleep(ms(700));
         device.resize(size);
     }
+    let start = Instant::now();
     show_until(&mut device, (800, 1280));
+    println!("shown {:?} after the last turn", start.elapsed());
     let mut now = arrangement();
     now.retain(|display| !before.contains(display));
     let sizes: Vec<_> = now.iter().map(|display| display.size).collect();

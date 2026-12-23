@@ -34,8 +34,8 @@ const OPENING_EXTENDED: &str = "กำลังเชื่อมต่อแล
 const BLACK_BARS: &str = "มีแถบดำ เพราะยังไม่มีขนาดจอที่พอดี";
 /// The driver was given the size before.
 const REGISTERED: &str = "เพิ่มขนาดไว้แล้ว แต่ไดรเวอร์ยังไม่ใช้ รีสตาร์ตคอมหนึ่งครั้ง \
-    (เลือก Restart ไม่ใช่ปิดแล้วเปิด) ถ้ายังมีแถบดำแปลว่าไดรเวอร์ไม่รับขนาดนี้ ใช้ต่อได้ตามปกติ";
-const NO_REMEDY: &str = "มีแถบดำ เพราะไดรเวอร์จอเสมือนไม่มีขนาดที่พอดีกับอุปกรณ์นี้ ใช้ต่อได้ตามปกติ";
+    (เลือก Restart ไม่ใช่ปิดแล้วเปิด) ถ้ายังมีแถบดำ แปลว่าไดรเวอร์ไม่รับขนาดนี้ ใช้ต่อได้ตามปกติ";
+const NO_REMEDY: &str = "มีแถบดำ เพราะไดรเวอร์ไม่มีขนาดที่พอดี ใช้ต่อได้ตามปกติ";
 const FIT: &str = "ปรับให้พอดีจอ";
 const FITTING: &str = "กำลังปรับขนาดจอ ถ้า Windows ถามว่าจะอนุญาตหรือไม่ ให้กด \"ใช่\"";
 const MODES: [(ScreenMode, &str); 2] = [
@@ -909,12 +909,12 @@ mod tests {
             (Some(text.into()), Some((1528, 720)))
         );
         // Asking for administrator rights again would change nothing.
-        let registered = "เพิ่มขนาดไว้แล้ว แต่ไดรเวอร์ยังไม่ใช้ รีสตาร์ตคอมหนึ่งครั้ง (เลือก Restart ไม่ใช่ปิดแล้วเปิด) ถ้ายังมีแถบดำแปลว่าไดรเวอร์ไม่รับขนาดนี้ ใช้ต่อได้ตามปกติ";
+        let registered = "เพิ่มขนาดไว้แล้ว แต่ไดรเวอร์ยังไม่ใช้ รีสตาร์ตคอมหนึ่งครั้ง (เลือก Restart ไม่ใช่ปิดแล้วเปิด) ถ้ายังมีแถบดำ แปลว่าไดรเวอร์ไม่รับขนาดนี้ ใช้ต่อได้ตามปกติ";
         assert_eq!(
             bars(streaming(), None, Some(Remedy::Registered)),
             (Some(registered.into()), None)
         );
-        let nothing = "มีแถบดำ เพราะไดรเวอร์จอเสมือนไม่มีขนาดที่พอดีกับอุปกรณ์นี้ ใช้ต่อได้ตามปกติ";
+        let nothing = "มีแถบดำ เพราะไดรเวอร์ไม่มีขนาดที่พอดี ใช้ต่อได้ตามปกติ";
         assert_eq!(
             bars(streaming(), None, Some(Remedy::Nothing)),
             (Some(nothing.into()), None)
