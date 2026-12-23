@@ -633,6 +633,7 @@ fn serve(
     stop: &Arc<AtomicBool>,
     shared: &Arc<Shared>,
 ) -> anyhow::Result<()> {
+    adb.require_usb(serial).map_err(adb_failed)?;
     install(adb, serial, apk_dir)?;
     if stop.load(SeqCst) {
         return Ok(());

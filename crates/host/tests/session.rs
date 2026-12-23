@@ -705,9 +705,13 @@ impl FakeAdb {
     }
 
     fn start(&self, screen: &Screen) -> Session {
+        self.start_on("SERIAL", screen)
+    }
+
+    fn start_on(&self, serial: &str, screen: &Screen) -> Session {
         let source = screen.source();
         let adb = Adb::at(self.dir.join("adb.bat"));
-        Session::start_with(adb, "SERIAL".into(), self.dir.clone(), move || Ok(source))
+        Session::start_with(adb, serial.into(), self.dir.clone(), move || Ok(source))
     }
 
     fn log(&self) -> Vec<String> {
@@ -833,6 +837,36 @@ fn stop_does_not_wait_for_the_device() {
     assert!(start.elapsed() < SECOND, "{:?}", start.elapsed());
     assert_eq!(session.state(), SessionState::Ended(None));
     adb.assert_cleaned_up();
+}
+
+/// `adb -s` would take every one of these.
+#[test]
+fn refuses_devices_that_are_not_on_usb() {
+    let adb = FakeAdb::new("refuses_devices_that_are_not_on_usb", "rem");
+    let paired = "adb-SERIAL-x1Yz2A._adb-tls-connect._tcp";
+    let list = format!(
+        "List of devices attached\r\n\
+         SERIAL device model:Phone\r\n\
+         192.168.1.20:5555 device model:Wifi\r\n\
+         {paired} device model:Paired\r\n\
+         emulator-5554 device model:Emulator\r\n"
+    );
+    fs::write(adb.dir.join("devices.txt"), list).unwrap();
+    for serial in [
+        "192.168.1.20:5555",
+        "192.168.1.20",
+        paired,
+        "emulator-5554",
+        "model:Wifi",
+    ] {
+        let session = adb.start_on(serial, &Screen::default());
+        let note = wait_for_end(&session).unwrap();
+        assert!(note.contains(serial), "{note}");
+        assert!(note.contains("สาย USB เท่านั้น"), "{note}");
+    }
+    // Nothing was asked of any device.
+    let log = adb.log();
+    assert!(log.iter().all(|line| line == "devices -l"), "{log:#?}");
 }
 
 #[test]

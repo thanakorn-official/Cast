@@ -36,6 +36,8 @@ pub struct Device {
 pub enum AdbError {
     NotFound,
     InstallBlocked,
+    /// No device with this serial number is on USB.
+    NotOnUsb(String),
     Failed(String),
 }
 
@@ -48,6 +50,11 @@ impl fmt::Display for AdbError {
             AdbError::InstallBlocked => f.write_str(
                 "อุปกรณ์ไม่ยอมให้ติดตั้งแอป: กดอนุญาตบนหน้าจออุปกรณ์ แล้วลองอีกครั้ง \
                  (บางรุ่นต้องเปิด \"ติดตั้งผ่าน USB\" ในตัวเลือกสำหรับนักพัฒนาก่อน)",
+            ),
+            AdbError::NotOnUsb(serial) => write!(
+                f,
+                "ไม่พบอุปกรณ์ {serial} ที่สาย USB: CastNoah ส่งภาพผ่านสาย USB เท่านั้น \
+                 ใช้กับอุปกรณ์ที่ต่อ adb ผ่านเครือข่ายหรืออีมูเลเตอร์ไม่ได้ เสียบสาย USB แล้วลองอีกครั้ง"
             ),
             AdbError::Failed(message) => f.write_str(message),
         }
@@ -85,9 +92,20 @@ impl Adb {
         .ok_or(AdbError::NotFound)
     }
 
+    /// The devices on USB. Others are left out, because the screen must not leave the cable.
     pub fn devices(&self) -> Result<Vec<Device>, AdbError> {
         let out = checked(run(&self.path, &["devices", "-l"], TIMEOUT)?)?;
         Ok(parse_devices(&out.stdout))
+    }
+
+    /// Fails unless `devices` lists `serial`. To be called before anything else is done with
+    /// it: `adb -s` also takes other names for a device, such as an address without a port.
+    pub fn require_usb(&self, serial: &str) -> Result<(), AdbError> {
+        if self.devices()?.iter().any(|d| d.serial == serial) {
+            Ok(())
+        } else {
+            Err(AdbError::NotOnUsb(serial.into()))
+        }
     }
 
     /// `None` when the app is not installed.
@@ -140,13 +158,19 @@ impl Adb {
     }
 }
 
-/// Parses the output of `adb devices -l`.
+/// Parses the output of `adb devices -l`, leaving out devices that are not on USB.
 pub fn parse_devices(out: &str) -> Vec<Device> {
     out.lines()
         .filter(|line| !line.starts_with('*') && !line.starts_with("List of devices"))
+        // Found on the network by name. Such a name can contain spaces.
+        .filter(|line| !line.contains("._adb"))
         .filter_map(|line| {
             let mut words = line.split_whitespace();
             let serial = words.next()?;
+            // An address on the network, or an emulator.
+            if serial.contains(':') || serial.starts_with("emulator-") {
+                return None;
+            }
             let state = match words.next()? {
                 "device" => DeviceState::Ready,
                 "unauthorized" => DeviceState::Unauthorized,
@@ -383,6 +407,25 @@ DDD     no permissions (missing udev rules); see [url]
                 device("CCC", "CCC", DeviceState::Offline),
                 device("DDD", "DDD", DeviceState::Offline),
             ]
+        );
+    }
+
+    /// The picture of the screen must not leave the cable.
+    #[test]
+    fn lists_only_devices_on_usb() {
+        let out = "List of devices attached
+192.168.1.20:5555      device product:a model:Wifi device:a transport_id:1
+[fe80::1%wlan0]:5555   device product:a model:Wifi6 device:a transport_id:2
+localhost:5555         offline transport_id:3
+adb-TABLET01-x1Yz2A._adb-tls-connect._tcp device product:a model:Paired device:a transport_id:4
+adb-TABLET01-x1Yz2A (2)._adb-tls-connect._tcp. device product:a model:Again device:a transport_id:5
+adb-OLD._adb._tcp      unauthorized transport_id:6
+emulator-5554          device product:sdk model:sdk_gphone64 device:emu transport_id:7
+TABLET01               device product:a model:Cable device:a transport_id:8
+";
+        assert_eq!(
+            parse_devices(out),
+            [device("TABLET01", "Cable", DeviceState::Ready)]
         );
     }
 
