@@ -8,19 +8,19 @@
 mod decoder;
 mod net;
 
-use std::collections::VecDeque;
 use std::sync::LazyLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use android_activity::input::{InputEvent, KeyAction, Keycode};
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent, WindowManagerFlags};
 use anyhow::{Context, bail};
+use castnoah_proto::viewer::{Viewer, Window};
 use castnoah_proto::{Message, VERSION, parse_token};
 use jni::objects::{JObject, JString, JValue};
 use jni::{JavaVM, jni_sig, jni_str};
 use ndk::native_window::NativeWindow;
 
-use decoder::{Decoder, Frame};
+use decoder::Decoder;
 use net::Connection;
 
 #[unsafe(no_mangle)]
@@ -94,12 +94,9 @@ struct Receiver<'a> {
     window: Option<NativeWindow>,
     /// Exists only while there is a window, from `Start` on.
     decoder: Option<Decoder>,
-    /// Frames that have arrived and are not acknowledged yet.
-    frames: VecDeque<Frame>,
     /// Opened when the first window appears.
     connection: Option<Connection>,
-    /// The window size as last sent to the PC; `None` while there is no window.
-    sent_size: Option<(u32, u32)>,
+    viewer: Viewer,
 }
 
 impl<'a> Receiver<'a> {
@@ -109,18 +106,22 @@ impl<'a> Receiver<'a> {
             target,
             window: None,
             decoder: None,
-            frames: VecDeque::new(),
             connection: None,
-            sent_size: None,
+            viewer: Viewer::default(),
         }
     }
 
-    /// Returns when the user or the system closes the app, and fails when the
-    /// connection is lost.
+    /// Returns when the user or the system closes the app. Fails when the connection is
+    /// lost, or the decoder keeps failing.
     fn run(mut self) -> anyhow::Result<()> {
         loop {
+            // Rounded up: Android counts in whole milliseconds.
+            let timeout = self
+                .viewer
+                .next_check()
+                .map(|at| at.saturating_duration_since(Instant::now()) + Duration::from_millis(1));
             let mut close = false;
-            self.app.poll_events(None, |event| {
+            self.app.poll_events(timeout, |event| {
                 if let PollEvent::Main(event) = event {
                     close = self.handle_event(event);
                 }
@@ -129,9 +130,10 @@ impl<'a> Receiver<'a> {
                 return Ok(());
             }
             // A wake-up can be hidden behind another event, so look every time.
-            self.report_window()?;
+            self.viewer.window(self.window_state(), Instant::now());
             self.handle_messages()?;
             self.advance_decoder()?;
+            self.send_messages()?;
         }
     }
 
@@ -167,57 +169,36 @@ impl<'a> Receiver<'a> {
         pressed
     }
 
-    /// Tells the PC when the window has appeared, changed its size or gone.
-    fn report_window(&mut self) -> anyhow::Result<()> {
-        let size = match &self.window {
-            None => None,
-            Some(window) => match (window.width().try_into(), window.height().try_into()) {
-                (Ok(width @ 1..), Ok(height @ 1..)) => Some((width, height)),
-                _ => bail!("the window has no size"),
-            },
+    fn window_state(&self) -> Window {
+        let Some(window) = &self.window else {
+            return Window::Gone;
         };
-        if size == self.sent_size {
-            return Ok(());
+        // Android can take the window apart before it says so. The size is then an error.
+        match (window.width().try_into(), window.height().try_into()) {
+            (Ok(width @ 1..), Ok(height @ 1..)) => Window::Shown((width, height)),
+            _ => Window::Unknown,
         }
-        match (&mut self.connection, size) {
-            (Some(connection), Some((width, height))) => {
-                connection.send(&Message::Resize { width, height })?;
-            }
-            (Some(connection), None) => connection.send(&Message::Pause)?,
-            (None, Some((width, height))) => {
-                let mut connection = Connection::open(self.target.port, self.app.create_waker())
-                    .context("cannot connect to the PC")?;
-                connection.send(&Message::Hello {
-                    version: VERSION,
-                    token: self.target.token,
-                    width,
-                    height,
-                })?;
-                self.connection = Some(connection);
-            }
-            (None, None) => {}
-        }
-        self.sent_size = size;
-        Ok(())
     }
 
     fn handle_messages(&mut self) -> anyhow::Result<()> {
-        let Some(connection) = &mut self.connection else {
-            return Ok(());
-        };
-        while let Some(message) = connection.receive().context("connection lost")? {
+        while let Some(connection) = &mut self.connection
+            && let Some(message) = connection.receive().context("connection lost")?
+        {
             match message {
                 Message::Start { width, height, fps } => {
-                    // What is left belongs to the old size.
-                    discard(&mut self.frames, connection)?;
                     // The window takes only one decoder at a time.
                     self.decoder = None;
-                    if let Some(window) = &self.window {
+                    if self.viewer.start()
+                        && let Some(window) = &self.window
+                    {
                         let waker = self.app.create_waker();
-                        self.decoder = Some(Decoder::new(window, (width, height), fps, waker)?);
+                        match Decoder::new(window, (width, height), fps, waker) {
+                            Ok(decoder) => self.decoder = Some(decoder),
+                            Err(e) => self.decoder_failed(e)?,
+                        }
                     }
                 }
-                Message::Frame { seq, data, .. } => self.frames.push_back(Frame { seq, data }),
+                Message::Frame { seq, data, .. } => self.viewer.frame(seq, data),
                 Message::Ping { host_us } => connection.send(&Message::Pong {
                     host_us,
                     device_us: now_us(),
@@ -229,35 +210,47 @@ impl<'a> Receiver<'a> {
     }
 
     fn advance_decoder(&mut self) -> anyhow::Result<()> {
-        let Some(connection) = &mut self.connection else {
-            return Ok(());
-        };
-        let Some(decoder) = &mut self.decoder else {
-            // Sent before the PC knew that the window was gone.
-            return discard(&mut self.frames, connection);
-        };
-        let progress = decoder.advance(&mut self.frames)?;
-        // Some decoders hold on to a frame until the next one comes. So the PC must not
-        // wait for a frame to be shown, only for it to be queued.
-        for seq in progress.queued {
-            connection.send(&Message::Ack { seq })?;
+        match &mut self.decoder {
+            Some(decoder) => match decoder.advance(&mut self.viewer) {
+                Ok(()) => Ok(()),
+                Err(e) => self.decoder_failed(e),
+            },
+            None => Ok(()),
         }
-        if let Some(seq) = progress.rendered {
-            connection.send(&Message::Rendered {
-                seq,
-                device_us: now_us(),
-            })?;
+    }
+
+    /// Lets go of the decoder. Fails if it is not worth trying again.
+    fn decoder_failed(&mut self, error: anyhow::Error) -> anyhow::Result<()> {
+        self.decoder = None;
+        if !self.viewer.decoder_failed(Instant::now()) {
+            return Err(error.context("the decoder keeps failing"));
+        }
+        eprintln!("decoder dropped: {error:#}");
+        Ok(())
+    }
+
+    fn send_messages(&mut self) -> anyhow::Result<()> {
+        for message in self.viewer.take_messages() {
+            match (&mut self.connection, message) {
+                (Some(connection), message) => connection.send(&message)?,
+                (None, Message::Resize { width, height }) => {
+                    let mut connection =
+                        Connection::open(self.target.port, self.app.create_waker())
+                            .context("cannot connect to the PC")?;
+                    connection.send(&Message::Hello {
+                        version: VERSION,
+                        token: self.target.token,
+                        width,
+                        height,
+                    })?;
+                    self.connection = Some(connection);
+                }
+                // Without a connection, only a first window can have caused a message.
+                (None, _) => {}
+            }
         }
         Ok(())
     }
-}
-
-/// Drops frames. The PC still counts them until they are acknowledged.
-fn discard(frames: &mut VecDeque<Frame>, connection: &mut Connection) -> anyhow::Result<()> {
-    for frame in frames.drain(..) {
-        connection.send(&Message::Ack { seq: frame.seq })?;
-    }
-    Ok(())
 }
 
 /// Microseconds on this device's monotonic clock, since the app first asked.

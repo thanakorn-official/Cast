@@ -5,9 +5,12 @@ use std::sync::mpsc::{self, Receiver};
 
 use android_activity::AndroidAppWaker;
 use anyhow::{Context, bail, ensure};
+use castnoah_proto::viewer::{Frame, Viewer};
 use ndk::media::media_codec::{AsyncNotifyCallback, MediaCodec, MediaCodecDirection};
 use ndk::media::media_format::MediaFormat;
 use ndk::native_window::NativeWindow;
+
+use crate::now_us;
 
 const MIME: &str = "video/avc";
 /// The decoder hands back only a timestamp with each picture, so that carries the
@@ -27,26 +30,11 @@ pub struct Decoder {
     free: VecDeque<usize>,
 }
 
-/// One encoded picture.
-pub struct Frame {
-    pub seq: u32,
-    pub data: Vec<u8>,
-}
-
 /// What the codec reports from its own thread.
 enum Event {
     InputFree(usize),
     Decoded { buffer: usize, seq: u32 },
     Failed(String),
-}
-
-/// What happened to frames, by sequence number.
-#[derive(Default)]
-pub struct Progress {
-    /// Handed to the codec.
-    pub queued: Vec<u32>,
-    /// Sent to the screen.
-    pub rendered: Option<u32>,
 }
 
 impl Decoder {
@@ -89,8 +77,13 @@ impl Decoder {
                 }
             })),
             on_format_changed: None,
-            on_error: Some(Box::new(move |error, _, detail| {
-                notify(Event::Failed(format!("{error}: {detail:?}")));
+            on_error: Some(Box::new(move |error, action, detail| {
+                let error = format!("{error}: {detail:?}");
+                if action.is_transient() {
+                    eprintln!("the decoder goes on after {error}");
+                } else {
+                    notify(Event::Failed(error));
+                }
             })),
         }))?;
         codec
@@ -104,10 +97,9 @@ impl Decoder {
         })
     }
 
-    /// Shows what has been decoded, and takes from `frames` what the codec has room for.
-    /// Never waits.
-    pub fn advance(&mut self, frames: &mut VecDeque<Frame>) -> anyhow::Result<Progress> {
-        let mut progress = Progress::default();
+    /// Shows what has been decoded, and takes from the viewer's frames what the codec has
+    /// room for. Never waits. After an error, make a new decoder.
+    pub fn advance(&mut self, viewer: &mut Viewer) -> anyhow::Result<()> {
         let mut newest = None;
         while let Ok(event) = self.events.try_recv() {
             match event {
@@ -123,16 +115,17 @@ impl Decoder {
         }
         if let Some((buffer, seq)) = newest {
             self.codec.release_output_buffer_by_index(buffer, true)?;
-            progress.rendered = Some(seq);
+            viewer.rendered(seq, now_us());
         }
-        while !self.free.is_empty()
-            && let Some(frame) = frames.pop_front()
-            && let Some(buffer) = self.free.pop_front()
-        {
-            self.fill(buffer, &frame)?;
-            progress.queued.push(frame.seq);
+        while let (Some(&buffer), Some(frame)) = (self.free.front(), viewer.frames.front()) {
+            self.fill(buffer, frame)?;
+            let seq = frame.seq;
+            // Only now, so that a frame that could not be queued is not lost.
+            self.free.pop_front();
+            viewer.frames.pop_front();
+            viewer.queued(seq);
         }
-        Ok(progress)
+        Ok(())
     }
 
     fn fill(&self, buffer: usize, Frame { seq, data }: &Frame) -> anyhow::Result<()> {

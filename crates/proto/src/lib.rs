@@ -5,6 +5,8 @@
 //! byte (0 or 1). `Frame::data` is not length-prefixed; it is the rest of the
 //! payload.
 
+pub mod viewer;
+
 use std::io::{self, Read, Write};
 
 /// Protocol version carried by [`Message::Hello`].
