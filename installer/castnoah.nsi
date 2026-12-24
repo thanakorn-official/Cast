@@ -72,6 +72,7 @@ Section
   File "${DIST}\castnoah.exe"
   File "${DIST}\castnoah.apk"
   File "${DIST}\castnoah.version"
+  File "THIRD-PARTY-LICENSES.txt"
   WriteUninstaller "$INSTDIR\uninstall.exe"
   ${If} ${Errors}
     SetErrorLevel 2

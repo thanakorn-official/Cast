@@ -1,0 +1,193 @@
+//! The look that all NOAH programs share. The colours are those of `packages/ui/tokens.css` in the
+//! NOAH repository; change them there first.
+
+use std::sync::Arc;
+
+use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, RichText, Stroke, vec2};
+use eframe::egui::{Button, CornerRadius, Margin, Sense, TextStyle, Theme, Visuals};
+
+const ANUPHAN: &[u8] = include_bytes!("../assets/Anuphan.ttf");
+const STRONG: &str = "strong";
+/// The height of a button.
+pub const BUTTON: f32 = 36.0;
+const ROUND: CornerRadius = CornerRadius::same(9);
+
+pub struct Colours {
+    sky: Color32,
+    field: Color32,
+    hover: Color32,
+    line: Color32,
+    ink: Color32,
+    pub ink_2: Color32,
+    stone_light: Color32,
+    stone_dark: Color32,
+    accent: Color32,
+    accent_ink: Color32,
+    danger: Color32,
+    danger_soft: Color32,
+}
+
+const fn hex(rgb: u32) -> Color32 {
+    let [_, r, g, b] = rgb.to_be_bytes();
+    Color32::from_rgb(r, g, b)
+}
+
+const LIGHT: Colours = Colours {
+    sky: hex(0xeceaec),
+    field: hex(0xffffff),
+    hover: hex(0xe2dfe3),
+    line: hex(0xd5d1d6),
+    ink: hex(0x252327),
+    ink_2: hex(0x5d5960),
+    stone_light: hex(0xb9b2b7),
+    stone_dark: hex(0x938c94),
+    accent: hex(0x2b57d6),
+    accent_ink: hex(0xffffff),
+    danger: hex(0xa92a20),
+    danger_soft: hex(0xf8e4e2),
+};
+
+const DARK: Colours = Colours {
+    sky: hex(0x28262a),
+    field: hex(0x3a373d),
+    hover: hex(0x434047),
+    line: hex(0x454148),
+    ink: hex(0xf0eef0),
+    ink_2: hex(0xb9b4bb),
+    stone_light: hex(0x9d969c),
+    stone_dark: hex(0x79727a),
+    accent: hex(0x9db3ff),
+    accent_ink: hex(0x17171c),
+    danger: hex(0xff9c93),
+    danger_soft: hex(0x4a2b2b),
+};
+
+pub fn colours(ui: &egui::Ui) -> &'static Colours {
+    if ui.visuals().dark_mode {
+        &DARK
+    } else {
+        &LIGHT
+    }
+}
+
+pub fn apply(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::empty();
+    for (name, weight) in [("regular", 400.0), (STRONG, 600.0)] {
+        let mut font = FontData::from_static(ANUPHAN);
+        font.tweak.coords.push(b"wght", weight);
+        fonts.font_data.insert(name.into(), Arc::new(font));
+    }
+    for (family, name) in [
+        (FontFamily::Proportional, "regular"),
+        (FontFamily::Monospace, "regular"),
+        (FontFamily::Name(STRONG.into()), STRONG),
+    ] {
+        fonts.families.insert(family, vec![name.into()]);
+    }
+    ctx.set_fonts(fonts);
+    for (theme, colours) in [(Theme::Light, &LIGHT), (Theme::Dark, &DARK)] {
+        ctx.set_visuals_of(theme, visuals(theme.default_visuals(), colours));
+    }
+    ctx.all_styles_mut(|style| {
+        for (kind, font) in &mut style.text_styles {
+            if matches!(kind, TextStyle::Body | TextStyle::Button) {
+                font.size = 15.0;
+            }
+        }
+        style.spacing.button_padding = vec2(13.0, 5.0);
+        style.spacing.item_spacing = vec2(8.0, 6.0);
+        style.spacing.interact_size.y = BUTTON;
+    });
+}
+
+fn visuals(mut visuals: Visuals, colours: &Colours) -> Visuals {
+    let line = Stroke::new(1.0, colours.line);
+    for (widget, fill) in [
+        (&mut visuals.widgets.noninteractive, colours.sky),
+        (&mut visuals.widgets.inactive, colours.field),
+        (&mut visuals.widgets.hovered, colours.hover),
+        (&mut visuals.widgets.active, colours.hover),
+        (&mut visuals.widgets.open, colours.hover),
+    ] {
+        widget.bg_fill = fill;
+        widget.weak_bg_fill = fill;
+        widget.bg_stroke = line;
+        widget.fg_stroke = Stroke::new(1.0, colours.ink);
+        widget.corner_radius = ROUND;
+        widget.expansion = 0.0;
+    }
+    // What is chosen is ink, not blue: blue is for the one thing to do next.
+    visuals.selection.bg_fill = colours.ink;
+    visuals.selection.stroke = Stroke::new(1.0, colours.sky);
+    visuals.panel_fill = colours.sky;
+    visuals.window_fill = colours.sky;
+    visuals.warn_fg_color = colours.danger;
+    visuals.error_fg_color = colours.danger;
+    visuals.disabled_alpha = 0.6;
+    visuals
+}
+
+pub fn strong(text: &str) -> RichText {
+    RichText::new(text).family(FontFamily::Name(STRONG.into()))
+}
+
+/// The button for the one thing to do next.
+pub fn primary(ui: &egui::Ui, text: &str) -> Button<'static> {
+    let colours = colours(ui);
+    Button::new(RichText::new(text).color(colours.accent_ink))
+        .fill(colours.accent)
+        .stroke(Stroke::new(1.0, colours.accent))
+}
+
+/// What went wrong and what to do about it.
+pub fn problem(ui: &mut egui::Ui, text: &str) {
+    let colours = colours(ui);
+    egui::Frame::new()
+        .fill(colours.danger_soft)
+        .corner_radius(ROUND)
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.add(egui::Label::new(RichText::new(text).color(colours.danger)).wrap());
+        });
+}
+
+/// How a device stands: whole while it shows the screen, an outline when it can start, and half
+/// filled while something is missing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Stone {
+    Whole,
+    Half,
+    Outline,
+}
+
+pub fn stone(ui: &mut egui::Ui, stone: Stone) {
+    let colours = colours(ui);
+    let (place, _) = ui.allocate_exact_size(vec2(24.0, 32.0), Sense::hover());
+    let shape = CornerRadius {
+        nw: 11,
+        ne: 11,
+        sw: 3,
+        se: 3,
+    };
+    let painter = ui.painter();
+    match stone {
+        Stone::Whole => {
+            // The left face of the stone lies in the shade.
+            painter.rect_filled(place, shape, colours.stone_light);
+            let shade = place.with_max_x(place.left() + place.width() * 0.4);
+            painter
+                .with_clip_rect(shade)
+                .rect_filled(place, shape, colours.stone_dark);
+        }
+        Stone::Half => {
+            painter
+                .with_clip_rect(place.with_min_y(place.center().y))
+                .rect_filled(place, shape, colours.stone_dark);
+        }
+        Stone::Outline => {}
+    }
+    if stone != Stone::Whole {
+        let line = Stroke::new(2.0, colours.stone_dark);
+        painter.rect_stroke(place, shape, line, egui::StrokeKind::Inside);
+    }
+}

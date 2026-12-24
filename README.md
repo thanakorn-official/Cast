@@ -25,7 +25,7 @@
 
 ## ดาวน์โหลด
 
-1. โหลดไฟล์ `CastNoah-<รุ่น>-windows.zip` จาก [หน้า Releases](https://github.com/thanakorn-official/Cast/releases/latest) แล้วแตกไฟล์ทั้งหมดไว้โฟลเดอร์เดียวกัน
+1. ติดตั้งจาก [NOAH](https://github.com/thanakorn-official/NOAH/releases/latest) หรือโหลด `CastNoah_<รุ่น>_x64-setup.exe` จาก [หน้า Releases](https://github.com/thanakorn-official/Cast/releases/latest) ถ้าไม่อยากติดตั้ง โหลด `CastNoah-<รุ่น>-windows.zip` แล้วแตกไฟล์ทั้งหมดไว้โฟลเดอร์เดียวกัน
 2. โหลด [SDK Platform-Tools](https://developer.android.com/tools/releases/platform-tools) ของ Google (ถ้ายังไม่มี `adb`) แล้ววาง `adb.exe` พร้อมไฟล์ `.dll` ที่มากับมันไว้ข้าง `castnoah.exe`
 3. เปิด `castnoah.exe` Windows อาจเตือนว่าไม่รู้จักผู้เผยแพร่ เพราะโปรแกรมไม่ได้เซ็นลายเซ็นดิจิทัล
 

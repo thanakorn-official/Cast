@@ -7,6 +7,7 @@
 
 mod instance;
 mod probe;
+mod theme;
 mod ui;
 
 use std::process::ExitCode;

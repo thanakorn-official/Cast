@@ -16,15 +16,18 @@ use castnoah_host::fit::{self, FitError, Remedy};
 use castnoah_host::session::{ScreenMode, Session, SessionState, apk_dir};
 use castnoah_host::settings::Settings;
 use castnoah_host::stats::StatsSnapshot;
-use eframe::egui::{self, Align, Button, FontData, FontDefinitions, FontFamily, Label, Layout};
-use eframe::egui::{RichText, TextStyle, ViewportCommand, vec2};
+use eframe::egui::{self, Align, Button, Label, Layout, TextStyle, ViewportCommand, vec2};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, w};
 
+use crate::theme::{self, Stone};
+
 const TITLE: &str = "CastNoah";
-/// egui's own font has no Thai. The first of these that exists is used.
-const FONTS: [&str; 2] = ["LeelawUI.ttf", "tahoma.ttf"];
+/// Between the edge of the window and what is in it.
+const MARGIN: i8 = 20;
+const START: &str = "เริ่ม";
+const STOP: &str = "หยุด";
 const SCAN_EVERY: Duration = Duration::from_secs(2);
 /// How often a session is looked at, which also updates its figures.
 const LOOK_EVERY: Duration = Duration::from_millis(500);
@@ -63,7 +66,7 @@ pub fn run() -> eframe::Result {
     eframe::run_native(
         TITLE,
         options,
-        Box::new(|creation| Ok(Box::new(App::new(&creation.egui_ctx)?))),
+        Box::new(|creation| Ok(Box::new(App::new(&creation.egui_ctx)))),
     )
 }
 
@@ -132,6 +135,16 @@ struct View {
     enabled: bool,
 }
 
+impl View {
+    fn stone(&self) -> Stone {
+        match self.button {
+            STOP => Stone::Whole,
+            START if self.enabled => Stone::Outline,
+            _ => Stone::Half,
+        }
+    }
+}
+
 /// What the user can press in a row.
 #[derive(Debug, PartialEq)]
 enum Action {
@@ -180,7 +193,7 @@ fn running_view(
         },
         mode,
         can_choose: false,
-        button: "หยุด",
+        button: STOP,
         enabled: true,
     }
 }
@@ -198,7 +211,7 @@ fn waiting_view(row: &Row, mode: ScreenMode) -> View {
         fit: None,
         mode,
         can_choose: false,
-        button: "หยุด",
+        button: STOP,
         enabled: true,
     }
 }
@@ -497,9 +510,9 @@ struct App {
 }
 
 impl App {
-    fn new(ctx: &egui::Context) -> Result<App, String> {
-        set_style(ctx)?;
-        Ok(App {
+    fn new(ctx: &egui::Context) -> App {
+        theme::apply(ctx);
+        App {
             scans: scan(ctx.clone()),
             adb_error: None,
             scanned: false,
@@ -509,7 +522,7 @@ impl App {
             resumed: Resumed::default(),
             settings: Settings::load(&settings_path()),
             closing: false,
-        })
+        }
     }
 
     fn why_not(&self, serial: &str) -> Option<WhyNot> {
@@ -687,11 +700,11 @@ impl App {
                 (text.unwrap_or_else(|| "กำลังหยุด…".into()), "กำลังหยุด…")
             }
             None if row.note.is_none() && is_ready && why_not.is_some() => {
-                (ONE_EXTENDS.into(), "เริ่ม")
+                (ONE_EXTENDS.into(), START)
             }
             None => {
                 let ended = row.note.clone().map(|n| SessionState::Ended(Some(n)));
-                (status_text(&row.device, ended.as_ref()), "เริ่ม")
+                (status_text(&row.device, ended.as_ref()), START)
             }
         };
         View {
@@ -745,21 +758,25 @@ impl eframe::App for App {
         let waiting = self.waiting.iter().map(|resume| &resume.device);
         let rows = self.roster.rows(&active.chain(waiting).collect::<Vec<_>>());
         let mut clicked = None;
-        egui::CentralPanel::default().show(ui, |ui| {
+        let frame = egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin::same(MARGIN));
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .auto_shrink(false)
                 .show(ui, |ui| {
                     if let Some(error) = &self.adb_error {
-                        let color = ui.visuals().warn_fg_color;
-                        ui.add(Label::new(RichText::new(error).color(color)).wrap());
-                        ui.separator();
+                        theme::problem(ui, error);
+                        ui.add_space(8.0);
                     } else if rows.is_empty() {
                         let text = if self.scanned {
                             NO_DEVICE
                         } else {
                             "กำลังค้นหาอุปกรณ์…"
                         };
-                        ui.add(Label::new(text).wrap());
+                        ui.horizontal_top(|ui| {
+                            theme::stone(ui, Stone::Outline);
+                            ui.add_space(6.0);
+                            ui.add(Label::new(text).wrap());
+                        });
                     }
                     clicked = show_rows(ui, &rows, |row| self.view(row));
                 });
@@ -788,38 +805,51 @@ fn show_rows(
         if let Some(action) = pressed.inner {
             clicked = Some((row.device.clone(), action));
         }
+        ui.add_space(4.0);
         ui.separator();
+        ui.add_space(4.0);
     }
     clicked
 }
 
 /// Name, status, mode and button. The last two keep their place however long the texts are.
 fn show_row(ui: &mut egui::Ui, name: &str, view: &View) -> Option<Action> {
-    const BUTTON: egui::Vec2 = vec2(104.0, 32.0);
+    const BUTTON: egui::Vec2 = vec2(104.0, theme::BUTTON);
     let mut action = None;
     ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-        let button = Button::new(view.button).min_size(BUTTON);
-        if ui.add_enabled(view.enabled, button).clicked() {
-            action = Some(Action::StartOrStop);
-        }
         // Puts the first line of text level with the middle of the button.
         let top = (BUTTON.y - ui.text_style_height(&TextStyle::Body)).max(0.0) / 2.0;
-        if let Some(mode) = show_mode(ui, view, vec2(72.0, BUTTON.y), top) {
+        // This layout would put a button's own text at its top.
+        ui.spacing_mut().button_padding.y = top;
+        let button = if view.button == START && view.enabled {
+            theme::primary(ui, view.button)
+        } else {
+            Button::new(view.button)
+        };
+        if ui
+            .add_enabled(view.enabled, button.min_size(BUTTON))
+            .clicked()
+        {
+            action = Some(Action::StartOrStop);
+        }
+        if let Some(mode) = show_mode(ui, view, vec2(78.0, BUTTON.y), top) {
             action = Some(Action::Choose(mode));
         }
         ui.with_layout(Layout::left_to_right(Align::TOP), |ui| {
+            theme::stone(ui, view.stone());
+            ui.add_space(2.0);
             // Narrower in a narrow window, which leaves room for the status.
             let name_width = (ui.available_width() * 0.35).min(140.0);
             show_column(ui, name_width, |ui| {
                 ui.add_space(top);
-                ui.add(Label::new(RichText::new(name).strong()).wrap());
+                ui.add(Label::new(theme::strong(name)).wrap());
             });
             show_column(ui, ui.available_width(), |ui| {
                 ui.add_space(top);
                 ui.add(Label::new(&view.status).wrap());
                 if let Some(bars) = &view.bars {
-                    let color = ui.visuals().warn_fg_color;
-                    ui.add(Label::new(RichText::new(bars).color(color)).wrap());
+                    let hint = egui::RichText::new(bars).color(theme::colours(ui).ink_2);
+                    ui.add(Label::new(hint).wrap());
                 }
                 if let Some(size) = view.fit
                     && ui.button(FIT).clicked()
@@ -859,32 +889,6 @@ fn show_column(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui)) {
         ui.set_width(width);
         add(ui);
     });
-}
-
-fn set_style(ctx: &egui::Context) -> Result<(), String> {
-    let windows = std::env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into());
-    let folder = std::path::Path::new(&windows).join("Fonts");
-    let (name, data) = FONTS
-        .iter()
-        .find_map(|name| Some((*name, std::fs::read(folder.join(name)).ok()?)))
-        .ok_or_else(|| format!("ไม่พบฟอนต์ภาษาไทยใน {}", folder.display()))?;
-    let mut fonts = FontDefinitions::empty();
-    fonts
-        .font_data
-        .insert(name.into(), Arc::new(FontData::from_owned(data)));
-    for family in [FontFamily::Proportional, FontFamily::Monospace] {
-        fonts.families.insert(family, vec![name.into()]);
-    }
-    ctx.set_fonts(fonts);
-    // Thai is hard to read at egui's usual size.
-    ctx.all_styles_mut(|style| {
-        for (kind, font) in &mut style.text_styles {
-            if matches!(kind, TextStyle::Body | TextStyle::Button) {
-                font.size = 16.0;
-            }
-        }
-    });
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1254,7 +1258,8 @@ mod tests {
         rows: &[Row],
         view: impl Fn(&Row) -> View,
     ) -> (egui::FullOutput, Option<(Device, Action)>) {
-        let size = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 300.0));
+        // High enough for every row: the real window scrolls.
+        let size = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 800.0));
         let input = egui::RawInput {
             screen_rect: Some(size),
             events,
@@ -1281,7 +1286,7 @@ mod tests {
         let rows = [row("a", true, None)];
         let context = || {
             let ctx = egui::Context::default();
-            set_style(&ctx).unwrap();
+            theme::apply(&ctx);
             ctx.enable_accesskit();
             ctx
         };
@@ -1333,7 +1338,8 @@ mod tests {
             button: "หยุด",
             ..self::idle()
         };
-        for width in [560.0, 640.0] {
+        // The narrowest window and the first one, without their margins.
+        for width in [560.0, 640.0].map(|w| w - 2.0 * f32::from(MARGIN)) {
             for (view, expected) in [
                 (
                     idle as fn() -> View,
@@ -1388,7 +1394,7 @@ mod tests {
     /// while `released` are. Returns the device that this starts.
     fn click(pressed: &[Row], released: &[Row]) -> Option<Device> {
         let ctx = egui::Context::default();
-        set_style(&ctx).unwrap();
+        theme::apply(&ctx);
         // Where the first button is in a window of this size.
         let pos = egui::pos2(550.0, 16.0);
         let mut clicked = None;
