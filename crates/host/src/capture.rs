@@ -115,6 +115,11 @@ impl Capture {
         &self.shared.device
     }
 
+    /// The `HMONITOR` of the display.
+    pub fn monitor_handle(&self) -> isize {
+        self.display.0
+    }
+
     /// The display's current size in pixels.
     pub fn size(&self) -> (u32, u32) {
         lock(&self.shared.state).size

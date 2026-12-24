@@ -28,6 +28,7 @@ use crate::layout::encode_size;
 use crate::patience::Patience;
 use crate::screen::{ExtendedDisplay, Screen};
 use crate::stats::{DeviceClock, Sample, Stats, StatsSnapshot};
+use crate::touch::{self, Aim, Command, Target};
 
 pub const FPS: u32 = 60;
 /// The first launch after an install took 6.9 s on one phone.
@@ -72,6 +73,11 @@ pub trait FrameSource: Send {
     fn encode(&mut self, sharpen: bool) -> anyhow::Result<Vec<EncodedFrame>>;
     /// Fails if no new images can come any more. Called about once a second.
     fn check(&mut self) -> anyhow::Result<()>;
+    /// The `HMONITOR` of the display in the picture, for touches. `None` if they are to do
+    /// nothing.
+    fn monitor(&self) -> Option<isize> {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -318,11 +324,15 @@ pub fn run_stream(
     let alarm = Arc::new(Alarm::new().context(UNEXPECTED)?);
     *lock(&shared.stream) = Some(handle);
     let (sender, incoming) = mpsc::channel();
+    let (touches, commands) = mpsc::channel();
+    let aim = Aim::default();
     let result = thread::scope(|scope| {
-        // Ends the other thread, also after a panic in this one.
+        // Ends the other threads, also after a panic in this one.
         let _hang_up = HangUp(shared);
+        // By itself, so that a finger is not kept waiting by a picture or a display.
+        scope.spawn(|| touch::run(commands, &aim));
         scope.spawn(|| {
-            receive(&stream, sender, &alarm);
+            receive(&stream, sender, touches, &alarm);
             // Only now, so that the reason is there for whoever this interrupts.
             patience.lose_device();
         });
@@ -337,6 +347,8 @@ pub fn run_stream(
             source,
             shared,
             alarm: &alarm,
+            aim: &aim,
+            picture: None,
             gate: FrameGate::new(FPS),
             start: now,
             clock: DeviceClock::default(),
@@ -383,10 +395,19 @@ type Received = (Instant, Result<Message, Lost>);
 
 /// Reads until the connection ends. There is no time limit on a read: one that ran out in
 /// the middle of a message would lose the place in the stream.
-fn receive(stream: &TcpStream, sender: Sender<Received>, alarm: &Alarm) {
+fn receive(stream: &TcpStream, sender: Sender<Received>, touches: Sender<Command>, alarm: &Alarm) {
     let mut reader = BufReader::new(stream);
     loop {
         let message = read_message(&mut reader).map_err(Lost::from);
+        // The other end stays until this one is dropped, unless it has panicked.
+        match message {
+            Ok(Message::Touch { cancelled, fingers }) => {
+                _ = touches.send(Command::Touch { fingers, cancelled });
+                continue;
+            }
+            Ok(Message::Resize { .. } | Message::Pause) => _ = touches.send(Command::Cancel),
+            _ => {}
+        }
         let last = message.is_err();
         if sender.send((Instant::now(), message)).is_err() {
             break;
@@ -404,6 +425,9 @@ struct Streamer<'a> {
     source: Box<dyn FrameSource>,
     shared: &'a Shared,
     alarm: &'a Alarm,
+    aim: &'a Aim,
+    /// The size in the last `Start`.
+    picture: Option<(u32, u32)>,
     gate: FrameGate,
     /// What the microseconds in `Ping` count from.
     start: Instant,
@@ -449,6 +473,8 @@ impl Streamer<'_> {
             if now >= next_tick || self.new_size.is_some() {
                 next_tick = now + TICK;
                 self.ask_source(|source| source.check())?;
+                // It may have had to replace the display.
+                self.take_aim();
                 if !self.paused {
                     // Before `Start`, which keeps the device busy for a while.
                     let host_us = self.micros(Instant::now()) as u64;
@@ -528,9 +554,17 @@ impl Streamer<'_> {
         answer
     }
 
+    /// Leads touches to what the device shows.
+    fn take_aim(&self) {
+        let target = self.source.monitor().zip(self.picture);
+        self.aim
+            .set(target.map(|(monitor, picture)| Target { monitor, picture }));
+    }
+
     /// The device has a new decoder, or needs one.
     fn restart(&mut self, size: (u32, u32)) -> anyhow::Result<()> {
         let (width, height) = encode_size(size);
+        self.aim.set(None);
         self.ask_source(|source| source.configure((width, height)))?;
         self.gate.restart();
         self.sent.clear();
@@ -539,6 +573,8 @@ impl Streamer<'_> {
             height,
             fps: FPS,
         })?;
+        self.picture = Some((width, height));
+        self.take_aim();
         self.started = Instant::now();
         self.shared.set_state(SessionState::Streaming);
         Ok(())

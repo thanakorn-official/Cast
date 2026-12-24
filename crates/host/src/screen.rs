@@ -144,6 +144,10 @@ impl FrameSource for Screen {
     fn check(&mut self) -> anyhow::Result<()> {
         self.capture.check().context(self.capture_failed)
     }
+
+    fn monitor(&self) -> Option<isize> {
+        Some(self.capture.monitor_handle())
+    }
 }
 
 /// Calls what is in `wake` by then.
@@ -365,6 +369,10 @@ impl FrameSource for ExtendedDisplay {
         let deadline = Instant::now() + CAPTURE_TIMEOUT;
         self.recoveries
             .show_again(&mut self.stage, window, monitor, e, deadline)
+    }
+
+    fn monitor(&self) -> Option<isize> {
+        self.stage.shown.as_ref()?.screen.monitor()
     }
 }
 

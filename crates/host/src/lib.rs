@@ -14,6 +14,7 @@ mod screen;
 pub mod session;
 pub mod settings;
 pub mod stats;
+mod touch;
 pub mod vdd;
 
 #[cfg(test)]

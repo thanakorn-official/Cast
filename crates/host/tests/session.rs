@@ -19,7 +19,7 @@ use castnoah_host::patience::Patience;
 use castnoah_host::session::{
     FrameSource, Lost, ScreenMode, Session, SessionState, Shared, accept_device, run_stream,
 };
-use castnoah_proto::{Message, VERSION, parse_token, read_message, write_message};
+use castnoah_proto::{Finger, Message, VERSION, parse_token, read_message, write_message};
 
 const TOKEN: [u8; 16] = *b"0123456789abcdef";
 const SIZE: (u32, u32) = (1280, 800);
@@ -323,6 +323,27 @@ impl Stream {
         let took = start.elapsed();
         (self.thread.join().unwrap(), took)
     }
+}
+
+/// The source has no `monitor`, so Windows gets none of these.
+#[test]
+fn touches_do_not_disturb_the_stream() {
+    let (stream, mut device) = streaming();
+    let mut seq = device.next_frame().0;
+    for x in 0..5 {
+        let (id, y) = (0, 0);
+        let fingers = vec![Finger { id, x, y }];
+        let cancelled = false;
+        device.send(Message::Touch { cancelled, fingers });
+        device.ack(seq);
+        stream.screen.draw();
+        seq = device.next_frame().0;
+    }
+    // With the finger still there.
+    stream.stop();
+    let (result, took) = stream.end(SECOND);
+    result.unwrap();
+    assert!(took < ms(500), "took {took:?}");
 }
 
 /// A stream whose device has been told the first size. Nothing has been drawn yet, but the
