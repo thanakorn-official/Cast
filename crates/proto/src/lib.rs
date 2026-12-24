@@ -2,17 +2,29 @@
 //!
 //! Wire format: type `u8`, payload length `u32` little-endian, then the payload:
 //! the fields in declaration order, integers little-endian, booleans as one
-//! byte (0 or 1). `Frame::data` is not length-prefixed; it is the rest of the
-//! payload.
+//! byte (0 or 1). `Frame::data` and `Touch::fingers` are not length-prefixed; they
+//! are the rest of the payload.
 
 pub mod viewer;
 
 use std::io::{self, Read, Write};
 
 /// Protocol version carried by [`Message::Hello`].
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 /// Largest payload either side may send.
 pub const MAX_PAYLOAD: usize = 8 * 1024 * 1024;
+/// Most fingers in one [`Message::Touch`].
+pub const MAX_FINGERS: usize = 10;
+
+/// A finger on the window. Its position is in 65536ths of the window's width and height,
+/// from the top left corner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Finger {
+    /// Stays the same until the finger is lifted.
+    pub id: u8,
+    pub x: u16,
+    pub y: u16,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
@@ -57,6 +69,13 @@ pub enum Message {
         host_us: u64,
         device_us: u64,
     },
+    /// Android -> PC, whenever a finger comes, moves or goes.
+    Touch {
+        /// The fingers that are gone were not lifted: Android has taken the touch away.
+        cancelled: bool,
+        /// All that are there now.
+        fingers: Vec<Finger>,
+    },
 }
 
 // Type bytes on the wire.
@@ -69,6 +88,7 @@ const START: u8 = 6;
 const FRAME: u8 = 7;
 const PING: u8 = 8;
 const PONG: u8 = 9;
+const TOUCH: u8 = 10;
 
 /// Type byte and payload length.
 const HEADER_LEN: usize = 5;
@@ -151,6 +171,15 @@ pub fn write_message(w: &mut impl Write, m: &Message) -> io::Result<()> {
             head.extend_from_slice(&device_us.to_le_bytes());
             PONG
         }
+        Message::Touch { cancelled, fingers } => {
+            head.push(u8::from(*cancelled));
+            for Finger { id, x, y } in fingers {
+                head.push(*id);
+                head.extend_from_slice(&x.to_le_bytes());
+                head.extend_from_slice(&y.to_le_bytes());
+            }
+            TOUCH
+        }
     };
 
     let len = head.len() - HEADER_LEN + data.len();
@@ -223,6 +252,20 @@ pub fn read_message(r: &mut impl Read) -> io::Result<Message> {
             host_us: p.u64()?,
             device_us: p.u64()?,
         },
+        TOUCH => {
+            let cancelled = p.bool()?;
+            let mut fingers = Vec::new();
+            while !p.0.is_empty() {
+                if fingers.len() == MAX_FINGERS {
+                    return Err(invalid_data("too many fingers"));
+                }
+                let [id] = p.take()?;
+                let x = u16::from_le_bytes(p.take()?);
+                let y = u16::from_le_bytes(p.take()?);
+                fingers.push(Finger { id, x, y });
+            }
+            Message::Touch { cancelled, fingers }
+        }
         _ => return Err(invalid_data("unknown message type")),
     };
     if !p.0.is_empty() {
@@ -324,7 +367,19 @@ mod tests {
                 host_us: 123,
                 device_us: 456,
             },
+            Message::Touch {
+                cancelled: false,
+                fingers: vec![finger(0, 0, 65535), finger(255, 0x0102, 0x0304)],
+            },
+            Message::Touch {
+                cancelled: true,
+                fingers: vec![],
+            },
         ]
+    }
+
+    fn finger(id: u8, x: u16, y: u16) -> Finger {
+        Finger { id, x, y }
     }
 
     fn encode(m: &Message) -> Vec<u8> {
@@ -420,7 +475,7 @@ mod tests {
 
     #[test]
     fn rejects_unknown_type_and_short_payload() {
-        for kind in [0, 10, 255] {
+        for kind in [0, 11, 255] {
             assert_eq!(read_error(&raw(kind, &[])), ErrorKind::InvalidData);
         }
         // Every variant with fields, cut one byte short of its fixed part.
@@ -449,6 +504,27 @@ mod tests {
             let long = raw(bytes[0], &payload);
             assert_eq!(read_error(&long), ErrorKind::InvalidData, "{m:?}");
         }
+    }
+
+    #[test]
+    fn takes_only_as_many_fingers_as_there_can_be() {
+        let touch = |n: usize| Message::Touch {
+            cancelled: false,
+            fingers: vec![finger(1, 2, 3); n],
+        };
+        let most = touch(MAX_FINGERS);
+        assert_eq!(read_message(&mut &encode(&most)[..]).unwrap(), most);
+        let too_many = encode(&touch(MAX_FINGERS + 1));
+        assert_eq!(read_error(&too_many), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn writes_fingers_one_after_the_other() {
+        let touch = Message::Touch {
+            cancelled: false,
+            fingers: vec![finger(9, 0x0201, 0x0403)],
+        };
+        assert_eq!(encode(&touch), [10, 6, 0, 0, 0, 0, 9, 1, 2, 3, 4]);
     }
 
     #[test]

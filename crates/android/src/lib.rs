@@ -11,7 +11,7 @@ mod net;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-use android_activity::input::{InputEvent, KeyAction, Keycode};
+use android_activity::input::{InputEvent, KeyAction, Keycode, MotionAction, MotionEvent};
 use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent, WindowManagerFlags};
 use anyhow::{Context, bail};
 use castnoah_proto::viewer::{Viewer, Window};
@@ -152,15 +152,15 @@ impl<'a> Receiver<'a> {
                 self.decoder = None;
                 self.window = None;
             }
-            MainEvent::InputAvailable => return self.back_pressed(),
+            MainEvent::InputAvailable => return self.read_input(),
             MainEvent::Destroy => return true,
             _ => {}
         }
         false
     }
 
-    /// Reads all waiting input.
-    fn back_pressed(&self) -> bool {
+    /// Reads all waiting input, and passes touches on. Returns whether to go back.
+    fn read_input(&mut self) -> bool {
         let mut pressed = false;
         let Ok(mut events) = self.app.input_events_iter() else {
             return false;
@@ -170,6 +170,7 @@ impl<'a> Receiver<'a> {
                 pressed |= key.action() == KeyAction::Up;
                 InputStatus::Handled
             }
+            InputEvent::MotionEvent(motion) => touched(&mut self.viewer, motion),
             _ => InputStatus::Unhandled,
         }) {}
         pressed
@@ -257,6 +258,27 @@ impl<'a> Receiver<'a> {
         }
         Ok(())
     }
+}
+
+/// Passes a touch on. A pen, or a mouse with a button pressed, counts as a finger.
+fn touched(viewer: &mut Viewer, motion: &MotionEvent) -> InputStatus {
+    let action = motion.action();
+    let lifted = match action {
+        MotionAction::Down | MotionAction::PointerDown | MotionAction::Move => None,
+        // Still among the pointers.
+        MotionAction::PointerUp => Some(motion.pointer_index()),
+        MotionAction::Up | MotionAction::Cancel => {
+            viewer.touched([], action == MotionAction::Cancel);
+            return InputStatus::Handled;
+        }
+        _ => return InputStatus::Unhandled,
+    };
+    let fingers = motion
+        .pointers()
+        .filter(|pointer| Some(pointer.pointer_index()) != lifted)
+        .map(|pointer| (pointer.pointer_id(), pointer.x(), pointer.y()));
+    viewer.touched(fingers, false);
+    InputStatus::Handled
 }
 
 /// Hides the status bar and the navigation bar, soon after this returns. A swipe from the

@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use crate::Message;
+use crate::{Finger, MAX_FINGERS, Message};
 
 /// Restarts of the decoder in a row, with no picture shown, before giving up.
 const MAX_RESTARTS: u32 = 5;
@@ -54,6 +54,10 @@ pub struct Viewer {
     check_at: Option<Instant>,
     /// Decoder failures since the last picture.
     failures: u32,
+    /// The ids of the fingers in the last `Touch`.
+    touching: Vec<u8>,
+    /// The last `Touch` had the same fingers as the one before.
+    only_moved: bool,
 }
 
 impl Viewer {
@@ -125,6 +129,36 @@ impl Viewer {
     pub fn rendered(&mut self, seq: u32, device_us: u64) {
         self.failures = 0;
         self.messages.push(Message::Rendered { seq, device_us });
+    }
+
+    /// The touch has changed. `fingers` are all that are there now, with their ids and their
+    /// positions in the window, in pixels. `cancelled` says that the others were not lifted.
+    pub fn touched(&mut self, fingers: impl IntoIterator<Item = (i32, f32, f32)>, cancelled: bool) {
+        let Some((width, height)) = self.reported else {
+            return;
+        };
+        // The conversion keeps what is outside at the edge.
+        let part = |at: f32, of: u32| (at / of as f32 * 65536.0) as u16;
+        let fingers: Vec<_> = fingers
+            .into_iter()
+            .filter_map(|(id, x, y)| {
+                Some(Finger {
+                    id: id.try_into().ok()?,
+                    x: part(x, width),
+                    y: part(y, height),
+                })
+            })
+            .take(MAX_FINGERS)
+            .collect();
+        let touching: Vec<_> = fingers.iter().map(|finger| finger.id).collect();
+        let moves = touching == self.touching;
+        // Of several moves only the last one matters. Where a finger came or went does too.
+        if moves && self.only_moved && matches!(self.messages.last(), Some(Message::Touch { .. })) {
+            self.messages.pop();
+        }
+        self.messages.push(Message::Touch { cancelled, fingers });
+        self.touching = touching;
+        self.only_moved = moves;
     }
 
     /// The decoder failed, or could not be made, and is gone. Returns false when it is
@@ -232,6 +266,73 @@ mod tests {
         viewer.window(SHOWN, now);
         assert_eq!(viewer.take_messages(), []);
         assert!(is_real_size((165, 165)));
+    }
+
+    fn touch(fingers: &[(u8, u16, u16)]) -> Message {
+        let finger = |&(id, x, y): &(u8, u16, u16)| Finger { id, x, y };
+        Message::Touch {
+            cancelled: false,
+            fingers: fingers.iter().map(finger).collect(),
+        }
+    }
+
+    #[test]
+    fn touches_are_parts_of_the_window() {
+        let mut viewer = decoding(Instant::now());
+        viewer.touched([(0, 0.0, 0.0), (1, 640.0, 200.0)], false);
+        assert_eq!(
+            viewer.take_messages(),
+            [touch(&[(0, 0, 0), (1, 32768, 16384)])]
+        );
+        // Outside, as when a finger slides off the edge.
+        viewer.touched([(0, -5.0, 800.0), (1, 9999.0, f32::NAN)], false);
+        assert_eq!(
+            viewer.take_messages(),
+            [touch(&[(0, 0, 65535), (1, 65535, 0)])]
+        );
+        // No finger that Windows would not take, and none taken for another.
+        viewer.touched((-1..300).map(|id| (id, 0.0, 0.0)), false);
+        let first: Vec<_> = (0..10).map(|id| (id, 0, 0)).collect();
+        assert_eq!(viewer.take_messages(), [touch(&first)]);
+        viewer.touched([], true);
+        let fingers = vec![];
+        let cancelled = true;
+        assert_eq!(
+            viewer.take_messages(),
+            [Message::Touch { cancelled, fingers }]
+        );
+    }
+
+    #[test]
+    fn without_a_window_nothing_is_touched() {
+        let mut viewer = Viewer::default();
+        viewer.touched([(0, 1.0, 1.0)], false);
+        assert_eq!(viewer.take_messages(), []);
+    }
+
+    #[test]
+    fn only_the_last_of_several_moves_is_sent() {
+        let mut viewer = decoding(Instant::now());
+        let at = |x: u16| f32::from(x) / 65536.0 * 1280.0;
+        viewer.touched([(0, at(256), 0.0)], false);
+        viewer.touched([(0, at(512), 0.0)], false);
+        viewer.touched([(0, at(1024), 0.0)], false);
+        viewer.touched([], false);
+        // The next one begins somewhere else.
+        viewer.touched([(0, at(2048), 0.0)], false);
+        viewer.touched([(0, at(4096), 0.0)], false);
+        viewer.touched([(0, at(4096), 0.0), (1, 0.0, 0.0)], false);
+        assert_eq!(
+            viewer.take_messages(),
+            [
+                touch(&[(0, 256, 0)]),
+                touch(&[(0, 1024, 0)]),
+                touch(&[]),
+                touch(&[(0, 2048, 0)]),
+                touch(&[(0, 4096, 0)]),
+                touch(&[(0, 4096, 0), (1, 0, 0)]),
+            ]
+        );
     }
 
     #[test]
