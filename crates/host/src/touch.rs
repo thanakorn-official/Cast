@@ -241,7 +241,10 @@ impl TouchScreen {
     fn take(&mut self, step: Step) -> windows::core::Result<()> {
         let result = match step {
             Step::Touch(contacts) => self.touch(&contacts),
-            Step::LetGo => Ok(self.0 = None),
+            Step::LetGo => {
+                self.0 = None;
+                Ok(())
+            }
         };
         if result.is_err() {
             self.0 = None;
