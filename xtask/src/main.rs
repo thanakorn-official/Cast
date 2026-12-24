@@ -37,12 +37,30 @@ fn dist() -> anyhow::Result<()> {
         .args(["build", "--release", "--package", "castnoah-host"])
         .args(["--bin", "castnoah"])
         .args([OsStr::new("--target-dir"), target_dir.as_ref()])
-        .current_dir(root))?;
+        .current_dir(root)
+        // With the C runtime inside, other PCs need no Visual C++ package.
+        .env(
+            "CARGO_ENCODED_RUSTFLAGS",
+            rustflags(root, &["-Ctarget-feature=+crt-static"])?,
+        ))?;
     let output = root.join("dist/castnoah.exe");
     fs::copy(target_dir.join("release/castnoah.exe"), &output)
         .with_context(|| format!("cannot replace {}; is it running?", output.display()))?;
     println!("{}", output.display());
     Ok(())
+}
+
+/// Compiler flags, in cargo's encoding, that keep the paths of this PC, and so the user's name,
+/// out of what is given to others.
+fn rustflags(root: &Path, more: &[&str]) -> anyhow::Result<String> {
+    let home = env::var("USERPROFILE").context("USERPROFILE is not set")?;
+    let mut flags = vec![
+        format!("--remap-path-prefix={home}=~"),
+        // The last one that fits counts.
+        format!("--remap-path-prefix={}=castnoah", root.display()),
+    ];
+    flags.extend(more.iter().map(|flag| flag.to_string()));
+    Ok(flags.join("\u{1f}"))
 }
 
 fn root() -> anyhow::Result<&'static Path> {
@@ -146,6 +164,7 @@ fn build_library(root: &Path, sdk: &Path) -> anyhow::Result<Vec<u8>> {
         .args(["--target", RUST_TARGET])
         .args([OsStr::new("--target-dir"), target_dir.as_ref()])
         .current_dir(root)
+        .env("CARGO_ENCODED_RUSTFLAGS", rustflags(root, &[])?)
         .env("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", &linker))?;
     let library = target_dir.join(RUST_TARGET).join("release/libcastnoah.so");
     fs::read(&library).with_context(|| format!("cannot read {}", library.display()))

@@ -23,6 +23,12 @@
 
 แบบแสดงซ้ำไม่ต้องใช้ไดรเวอร์จอ ส่วนแบบจอเสริมต้องติดตั้งไดรเวอร์ตามหัวข้อ "ติดตั้งไดรเวอร์สำหรับจอเสริม"
 
+## ดาวน์โหลด
+
+1. โหลดไฟล์ `CastNoah-<รุ่น>-windows.zip` จาก [หน้า Releases](https://github.com/thanakorn-official/Cast/releases/latest) แล้วแตกไฟล์ทั้งหมดไว้โฟลเดอร์เดียวกัน
+2. โหลด [SDK Platform-Tools](https://developer.android.com/tools/releases/platform-tools) ของ Google (ถ้ายังไม่มี `adb`) แล้ววาง `adb.exe` พร้อมไฟล์ `.dll` ที่มากับมันไว้ข้าง `castnoah.exe`
+3. เปิด `castnoah.exe` Windows อาจเตือนว่าไม่รู้จักผู้เผยแพร่ เพราะโปรแกรมไม่ได้เซ็นลายเซ็นดิจิทัล
+
 ## สร้างจากซอร์ส
 
 เครื่องมือที่ต้องมี
