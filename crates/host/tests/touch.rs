@@ -153,6 +153,16 @@ fn touch(device: &mut TcpStream, at: &[(u32, u32)]) {
     send(device, &Message::Touch { cancelled, fingers });
 }
 
+/// The same, but first waits for `message`. Windows was seen to pass touches on 0.7 s late.
+fn seen_with(message: u32) -> Vec<(u32, (i32, i32))> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let has_come = || SEEN.lock().unwrap().iter().any(|(m, _)| *m == message);
+    while !has_come() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    seen()
+}
+
 /// What the window has been told since the last call, once nothing more comes.
 fn seen() -> Vec<(u32, (i32, i32))> {
     thread::sleep(Duration::from_millis(400));
@@ -209,6 +219,9 @@ fn touches_reach_a_window_on_the_extended_display() {
             }
         }
     });
+    // Windows is still busy with the new display, and a finger that it does not hear of for
+    // 0.5 s is lifted.
+    thread::sleep(Duration::from_secs(2));
     seen();
 
     // Taps, at the corners and in the middle of the image.
@@ -219,7 +232,7 @@ fn touches_reach_a_window_on_the_extended_display() {
     ] {
         touch(&mut device, &[finger]);
         touch(&mut device, &[]);
-        let seen = mouse(&seen());
+        let seen = mouse(&seen_with(WM_LBUTTONUP));
         let messages: Vec<_> = seen.iter().map(|(m, _)| *m).collect();
         assert_eq!(messages, [WM_LBUTTONDOWN, WM_LBUTTONUP], "{finger:?}");
         for (_, at) in seen {
@@ -236,7 +249,7 @@ fn touches_reach_a_window_on_the_extended_display() {
     thread::sleep(Duration::from_millis(1200));
     assert_eq!(mouse(&seen()), []);
     touch(&mut device, &[]);
-    let held = mouse(&seen());
+    let held = mouse(&seen_with(WM_RBUTTONUP));
     assert_eq!(
         held.iter().map(|(m, _)| *m).collect::<Vec<_>>(),
         [WM_RBUTTONUP]
@@ -250,7 +263,7 @@ fn touches_reach_a_window_on_the_extended_display() {
     touch(&mut device, &[(764, 360)]);
     thread::sleep(Duration::from_millis(50));
     device.shutdown(std::net::Shutdown::Both).unwrap();
-    let ended = seen();
+    let ended = seen_with(WM_POINTERUP);
     assert_eq!(mouse(&ended), []);
     let last = ended.last().map(|(m, _)| *m);
     assert_eq!(
