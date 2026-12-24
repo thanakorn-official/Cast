@@ -3,13 +3,14 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, mpsc};
 use std::time::{Duration, Instant};
 use std::{env, io, thread};
 
 use castnoah_host::displays::{Display, attached};
 use castnoah_host::patience::Patience;
 use castnoah_host::vdd::VirtualDisplay;
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
 use windows::core::HSTRING;
 
@@ -131,6 +132,51 @@ fn add_right_after_drop() {
         assert!(dropped.elapsed() < Duration::from_secs(2), "still there");
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// How many times `removal_keeps_windows_drawing` adds and removes a display.
+const REMOVALS: &str = "CASTNOAH_REMOVALS";
+
+/// How long DWM may take to draw a frame before it counts as frozen.
+const DRAW_DEADLINE: Duration = Duration::from_secs(2);
+
+/// Whether DWM finishes drawing a frame within `DRAW_DEADLINE`. A frozen DWM can block
+/// `DwmFlush` for good, so it runs on a thread of its own that is left behind if it hangs.
+fn dwm_draws() -> Result<(), String> {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let flushed = unsafe { DwmFlush() }.map_err(|e| e.to_string());
+        _ = sender.send(flushed);
+    });
+    match receiver.recv_timeout(DRAW_DEADLINE) {
+        Ok(flushed) => flushed,
+        Err(_) => Err(format!("DwmFlush did not return within {DRAW_DEADLINE:?}")),
+    }
+}
+
+/// Removes the display the way the program does, with `drop`, many times over, and checks
+/// after each removal that Windows still draws.
+#[test]
+#[ignore = "needs the Parsec driver"]
+fn removal_keeps_windows_drawing() {
+    let _guard = exclusive();
+    let passes: u32 = match env::var(REMOVALS) {
+        Ok(passes) => passes.parse().expect("CASTNOAH_REMOVALS must be a number"),
+        Err(_) => 100,
+    };
+    let before = arrangement();
+    for pass in 1..=passes {
+        let display = VirtualDisplay::add(&Patience::default())
+            .unwrap_or_else(|e| panic!("pass {pass}: could not add a display: {e:?}"));
+        // So the driver really removes it.
+        thread::sleep(DRIVER_PAUSE);
+        drop(display);
+        if let Err(e) = dwm_draws() {
+            panic!("pass {pass} of {passes}: Windows stopped drawing after the removal: {e}");
+        }
+    }
+    println!("{passes} removals, and Windows still draws");
+    assert_eq!(arrangement(), before);
 }
 
 /// This test program once more, with a display of its own, until this is dropped.
