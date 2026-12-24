@@ -1,4 +1,4 @@
-//! Builds what cargo alone cannot: `cargo xtask apk` and `cargo xtask dist`.
+//! Builds what cargo alone cannot: `cargo xtask apk`, `cargo xtask dist` and `cargo xtask installer`.
 
 use std::env;
 use std::ffi::OsStr;
@@ -24,7 +24,8 @@ fn main() -> anyhow::Result<()> {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["apk"] => apk(),
         ["dist"] => dist(),
-        _ => bail!("usage: cargo xtask apk|dist"),
+        ["installer"] => installer(),
+        _ => bail!("usage: cargo xtask apk|dist|installer"),
     }
 }
 
@@ -48,6 +49,50 @@ fn dist() -> anyhow::Result<()> {
         .with_context(|| format!("cannot replace {}; is it running?", output.display()))?;
     println!("{}", output.display());
     Ok(())
+}
+
+/// Packs the files in `dist`, as `cargo xtask dist` left them, into one installer.
+fn installer() -> anyhow::Result<()> {
+    let root = root()?;
+    let dist = root.join("dist");
+    for file in ["castnoah.exe", "castnoah.apk", "castnoah.version"] {
+        ensure!(
+            dist.join(file).is_file(),
+            "no dist/{file}; run `cargo xtask dist` first"
+        );
+    }
+    let version = env!("CARGO_PKG_VERSION");
+    let made = fs::read_to_string(dist.join("castnoah.version"))?;
+    ensure!(
+        made.split('+').next() == Some(version),
+        "dist holds version {made}, not {version}; run `cargo xtask dist` first"
+    );
+    let output = dist.join(format!("CastNoah_{version}_x64-setup.exe"));
+    let define = |name: &str, value: &Path| format!("/D{name}={}", value.display());
+    run(Command::new(makensis()?)
+        .args(["/V2", "/WX", "/INPUTCHARSET", "UTF8"])
+        .arg(define("VERSION", Path::new(version)))
+        .arg(define("DIST", &dist))
+        .arg(define("OUT", &output))
+        .arg(root.join("installer/castnoah.nsi")))?;
+    println!("{}", output.display());
+    Ok(())
+}
+
+/// NSIS as its own installer or the Tauri tools put it on this PC.
+fn makensis() -> anyhow::Result<PathBuf> {
+    let mut folders = vec![PathBuf::from(r"C:\Program Files (x86)\NSIS")];
+    if let Some(local) = env::var_os("LOCALAPPDATA") {
+        let tauri = Path::new(&local).join("tauri");
+        if let Ok(entries) = fs::read_dir(tauri) {
+            folders.extend(entries.flatten().map(|entry| entry.path()));
+        }
+    }
+    folders
+        .into_iter()
+        .map(|folder| folder.join("makensis.exe"))
+        .find(|program| program.is_file())
+        .context("NSIS was not found; get it with `winget install NSIS.NSIS`")
 }
 
 /// Compiler flags, in cargo's encoding, that keep the paths of this PC, and so the user's name,
