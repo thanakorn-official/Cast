@@ -512,6 +512,8 @@ impl Streamer<'_> {
             Message::Resize { width, height } if !is_real_size((width, height)) => {}
             Message::Resize { width, height } => {
                 self.new_size = Some((width, height));
+                // What the device is about to show is somewhere else in the picture.
+                self.take_aim();
                 self.size_due = None;
                 self.paused = false;
             }
@@ -554,9 +556,10 @@ impl Streamer<'_> {
         answer
     }
 
-    /// Leads touches to what the device shows.
+    /// Leads touches to what the device shows, or nowhere while that is about to change.
     fn take_aim(&self) {
         let target = self.source.monitor().zip(self.picture);
+        let target = target.filter(|_| self.new_size.is_none());
         self.aim
             .set(target.map(|(monitor, picture)| Target { monitor, picture }));
     }
@@ -564,6 +567,7 @@ impl Streamer<'_> {
     /// The device has a new decoder, or needs one.
     fn restart(&mut self, size: (u32, u32)) -> anyhow::Result<()> {
         let (width, height) = encode_size(size);
+        // Also before the first `Start`.
         self.aim.set(None);
         self.ask_source(|source| source.configure((width, height)))?;
         self.gate.restart();
