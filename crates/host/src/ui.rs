@@ -3,12 +3,13 @@
 //! Nothing here waits: `adb` runs on its own thread, and so does the end of a session, with
 //! what may follow it.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use castnoah_host::adb::{Adb, AdbError, Device, DeviceState};
 use castnoah_host::fit::{self, FitError, Remedy};
@@ -27,6 +28,9 @@ const FONTS: [&str; 2] = ["LeelawUI.ttf", "tahoma.ttf"];
 const SCAN_EVERY: Duration = Duration::from_secs(2);
 /// How often a session is looked at, which also updates its figures.
 const LOOK_EVERY: Duration = Duration::from_millis(500);
+/// After this, a device that ends its session and is still listed has been plugged in again
+/// between two scans.
+const UNNOTICED: Duration = Duration::from_secs(5);
 const NO_DEVICE: &str = "เสียบสาย USB และเปิด USB debugging บนอุปกรณ์";
 /// Installing the app and adding the display take 3 to 9 s, unless Windows takes long to allow
 /// capturing it.
@@ -36,6 +40,8 @@ const BLACK_BARS: &str = "มีแถบดำ เพราะยังไม�
 const REGISTERED: &str = "เพิ่มขนาดไว้แล้ว แต่ไดรเวอร์ยังไม่ใช้ รีสตาร์ตคอมหนึ่งครั้ง \
     (เลือก Restart ไม่ใช่ปิดแล้วเปิด) ถ้ายังมีแถบดำ แปลว่าไดรเวอร์ไม่รับขนาดนี้ ใช้ต่อได้ตามปกติ";
 const NO_REMEDY: &str = "มีแถบดำ เพราะไดรเวอร์ไม่มีขนาดที่พอดี ใช้ต่อได้ตามปกติ";
+const OTHER_EXTENDS: &str = "มีแถบดำ จะปรับให้พอดีจอได้เมื่อหยุดจอเสริมของอีกเครื่องก่อน";
+const UNPLUGGED: &str = "สายหลุด เสียบกลับแล้วจะแสดงต่อเอง";
 const FIT: &str = "ปรับให้พอดีจอ";
 const FITTING: &str = "กำลังปรับขนาดจอ ถ้า Windows ถามว่าจะอนุญาตหรือไม่ ให้กด \"ใช่\"";
 const MODES: [(ScreenMode, &str); 2] = [
@@ -179,6 +185,24 @@ fn running_view(
     }
 }
 
+/// The row of a device that is to go on when it is plugged in again.
+fn waiting_view(row: &Row, mode: ScreenMode) -> View {
+    let status = if row.attached && row.device.state != DeviceState::Ready {
+        status_text(&row.device, None)
+    } else {
+        UNPLUGGED.into()
+    };
+    View {
+        status,
+        bars: None,
+        fit: None,
+        mode,
+        can_choose: false,
+        button: "หยุด",
+        enabled: true,
+    }
+}
+
 /// What follows an attempt to fit the display.
 #[derive(Debug, PartialEq)]
 enum AfterFit {
@@ -267,8 +291,9 @@ impl Roster {
         }
     }
 
-    /// `busy` is the device of the session, which stays even if `adb` no longer lists it.
-    fn rows(&self, busy: Option<&Device>) -> Vec<Row> {
+    /// The devices in `busy` stay even if `adb` no longer lists them.
+    fn rows(&self, busy: &[&Device]) -> Vec<Row> {
+        let busy = busy.iter().copied();
         let others = self.notes.iter().map(|note| &note.device).chain(busy);
         let mut rows: Vec<Row> = Vec::new();
         for (device, attached) in self
@@ -292,6 +317,73 @@ impl Roster {
             (&a.device.model, &a.device.serial).cmp(&(&b.device.model, &b.device.serial))
         });
         rows
+    }
+}
+
+// ---- Several devices ----
+
+/// What matters to the others about a device with a session.
+#[derive(Clone, Copy)]
+struct Busy<'a> {
+    serial: &'a str,
+    mode: ScreenMode,
+    /// The driver of the additional displays restarts now.
+    fitting: bool,
+}
+
+fn can_start(serial: &str, mode: ScreenMode, busy: &[Busy]) -> bool {
+    let extends = mode == ScreenMode::Extend;
+    busy.iter()
+        .all(|other| other.serial != serial && !(extends && other.fitting))
+}
+
+/// The driver restarts for that, and takes away the displays of the others.
+fn can_fit(serial: &str, busy: &[Busy]) -> bool {
+    busy.iter()
+        .all(|other| other.serial == serial || other.mode != ScreenMode::Extend)
+}
+
+/// A device that was unplugged while it showed the screen.
+struct Resume {
+    device: Device,
+    since: Instant,
+    seen_gone: bool,
+}
+
+impl Resume {
+    fn new(device: Device, now: Instant) -> Resume {
+        Resume {
+            device,
+            since: now,
+            seen_gone: false,
+        }
+    }
+
+    /// Whether the device is there again, going by what `adb` listed last.
+    fn is_due(&mut self, listed: &[Device], now: Instant) -> bool {
+        let found = listed.iter().find(|d| d.serial == self.device.serial);
+        self.seen_gone |= found.is_none();
+        let is_back = self.seen_gone || now >= self.since + UNNOTICED;
+        is_back && found.is_some_and(|d| d.state == DeviceState::Ready)
+    }
+}
+
+/// When sessions went on by themselves.
+#[derive(Default)]
+struct Resumed(VecDeque<(String, Instant)>);
+
+impl Resumed {
+    const MAX: usize = 3;
+    const PERIOD: Duration = Duration::from_secs(60);
+
+    fn allows(&self, serial: &str, now: Instant) -> bool {
+        let recent = |(s, at): &&(String, Instant)| s == serial && now < *at + Self::PERIOD;
+        self.0.iter().filter(recent).count() < Self::MAX
+    }
+
+    fn add(&mut self, serial: &str, now: Instant) {
+        self.0.retain(|(_, at)| now < *at + Self::PERIOD);
+        self.0.push_back((serial.into(), now));
     }
 }
 
@@ -321,9 +413,10 @@ fn scan(ctx: egui::Context) -> Receiver<Scan> {
     scans
 }
 
-/// The one session that there can be at a time.
+/// The session of a device. Each device has one at most.
 struct Active {
     device: Device,
+    mode: ScreenMode,
     phase: Phase,
 }
 
@@ -343,6 +436,14 @@ enum Phase {
 }
 
 impl Active {
+    fn busy(&self) -> Busy<'_> {
+        Busy {
+            serial: &self.device.serial,
+            mode: self.mode,
+            fitting: matches!(self.phase, Phase::Fitting { .. }),
+        }
+    }
+
     fn end(self, ctx: &egui::Context) -> Active {
         let phase = match self.phase {
             Phase::Running { session, .. } => {
@@ -394,9 +495,11 @@ struct App {
     adb_error: Option<String>,
     scanned: bool,
     roster: Roster,
-    active: Option<Active>,
+    active: Vec<Active>,
+    waiting: Vec<Resume>,
+    resumed: Resumed,
     settings: Settings,
-    /// The window is to close as soon as the session has ended.
+    /// The window is to close as soon as all sessions have ended.
     closing: bool,
 }
 
@@ -408,24 +511,41 @@ impl App {
             adb_error: None,
             scanned: false,
             roster: Roster::default(),
-            active: None,
+            active: Vec::new(),
+            waiting: Vec::new(),
+            resumed: Resumed::default(),
             settings: Settings::load(&settings_path()),
             closing: false,
         })
     }
 
+    /// Every device with a session.
+    fn busy(&self) -> Vec<Busy<'_>> {
+        self.active.iter().map(Active::busy).collect()
+    }
+
+    fn active(&self, serial: &str) -> Option<&Active> {
+        self.active.iter().find(|a| a.device.serial == serial)
+    }
+
+    fn take_active(&mut self, serial: &str) -> Option<Active> {
+        let i = self.active.iter().position(|a| a.device.serial == serial)?;
+        Some(self.active.swap_remove(i))
+    }
+
     /// `note` stays below the status.
     fn start(&mut self, device: Device, note: Option<String>) {
-        if self.active.is_some() || self.closing {
+        let mode = self.settings.mode(&device.serial);
+        if self.closing || !can_start(&device.serial, mode, &self.busy()) {
             return;
         }
         match Adb::locate() {
             Ok(adb) => {
                 self.roster.started(&device.serial);
-                let mode = self.settings.mode(&device.serial);
                 let session = Session::start(adb, device.serial.clone(), apk_dir(), mode);
-                self.active = Some(Active {
+                self.active.push(Active {
                     device,
+                    mode,
                     phase: Phase::Running { session, note },
                 });
             }
@@ -433,68 +553,107 @@ impl App {
         }
     }
 
-    fn stop(&mut self, ctx: &egui::Context) {
-        self.active = self.active.take().map(|active| active.end(ctx));
+    fn stop(&mut self, serial: &str, ctx: &egui::Context) {
+        if let Some(active) = self.take_active(serial) {
+            self.active.push(active.end(ctx));
+        }
     }
 
     fn act(&mut self, device: Device, action: Action, ctx: &egui::Context) {
-        let active = self.active.as_ref();
-        let is_active = active.is_some_and(|a| a.device.serial == device.serial);
+        let serial = &device.serial;
+        let is_waiting = |resume: &Resume| resume.device.serial == *serial;
         match action {
-            // Only the busy device and idle ones have a button that can be pressed.
-            Action::StartOrStop if is_active => self.stop(ctx),
+            Action::StartOrStop if self.active(serial).is_some() => self.stop(serial, ctx),
+            Action::StartOrStop if self.waiting.iter().any(is_waiting) => {
+                self.waiting.retain(|resume| !is_waiting(resume));
+            }
             Action::StartOrStop => self.start(device, None),
             Action::Choose(mode) => {
-                if let Err(e) = self.settings.set_mode(&device.serial, mode) {
+                if let Err(e) = self.settings.set_mode(serial, mode) {
                     eprintln!("cannot save the settings: {e}");
                 }
             }
-            Action::Fit(size) if is_active => {
-                self.active = self.active.take().map(|active| active.fit(size, ctx));
+            Action::Fit(size) if can_fit(serial, &self.busy()) => {
+                // Without one, the session has just ended.
+                if let Some(active) = self.take_active(serial) {
+                    self.active.push(active.fit(size, ctx));
+                }
             }
-            // The session has just ended.
             Action::Fit(_) => {}
         }
     }
 
-    /// Notices a session that has ended by itself, and one that has finished ending.
-    fn watch_session(&mut self, ctx: &egui::Context) {
-        let Some(active) = &self.active else { return };
+    /// Notices sessions that have ended by themselves, and those that have finished ending.
+    fn watch_sessions(&mut self, ctx: &egui::Context) {
+        let serials: Vec<_> = self
+            .active
+            .iter()
+            .map(|a| a.device.serial.clone())
+            .collect();
+        for serial in serials {
+            self.watch_session(&serial, ctx);
+        }
+        if !self.active.is_empty() || !self.waiting.is_empty() {
+            // Their states do not announce changes, and the figures change all the time.
+            ctx.request_repaint_after(LOOK_EVERY);
+        }
+    }
+
+    fn watch_session(&mut self, serial: &str, ctx: &egui::Context) {
+        let Some(active) = self.active(serial) else {
+            return;
+        };
         match &active.phase {
             Phase::Running { session, .. } => {
                 if let SessionState::Ended(note) = session.state() {
-                    self.roster.ended(active.device.clone(), note);
-                    self.stop(ctx);
+                    let (device, now) = (active.device.clone(), Instant::now());
+                    if session.unplugged() && !self.closing && self.resumed.allows(serial, now) {
+                        self.roster.ended(device.clone(), None);
+                        self.waiting.push(Resume::new(device, now));
+                    } else {
+                        self.roster.ended(device, note);
+                    }
+                    self.stop(serial, ctx);
                 }
-                // Its state does not announce changes, and the figures change all the time.
-                ctx.request_repaint_after(LOOK_EVERY);
             }
             Phase::Ending(thread) => {
                 if thread.is_finished() {
-                    self.active = None;
+                    self.take_active(serial);
                     ctx.request_repaint();
-                } else {
-                    // In case its own request came just before it was finished.
-                    ctx.request_repaint_after(LOOK_EVERY);
                 }
             }
             Phase::Fitting { thread, .. } => {
                 if thread.is_finished() {
-                    self.finish_fit();
+                    self.finish_fit(serial);
                     ctx.request_repaint();
-                } else {
-                    ctx.request_repaint_after(LOOK_EVERY);
                 }
+            }
+        }
+    }
+
+    /// Goes on with the devices that have been plugged in again.
+    fn resume(&mut self) {
+        let now = Instant::now();
+        for mut resume in std::mem::take(&mut self.waiting) {
+            let serial = resume.device.serial.clone();
+            let is_due = resume.is_due(&self.roster.listed, now);
+            // The old session may still be cleaning up.
+            if is_due && can_start(&serial, self.settings.mode(&serial), &self.busy()) {
+                self.resumed.add(&serial, now);
+                self.start(resume.device, None);
+            } else {
+                self.waiting.push(resume);
             }
         }
     }
 
     /// Shows the screen again after the display was fitted, or was not.
-    fn finish_fit(&mut self) {
+    fn finish_fit(&mut self, serial: &str) {
         let Some(Active {
             device,
             phase: Phase::Fitting { thread, .. },
-        }) = self.active.take()
+            ..
+        }) = self.take_active(serial)
         else {
             return;
         };
@@ -510,13 +669,11 @@ impl App {
     }
 
     fn view(&self, row: &Row) -> View {
-        let active = self.active.as_ref();
-        let mode = self.settings.mode(&row.device.serial);
-        let phase = active
-            .filter(|a| a.device.serial == row.device.serial)
-            .map(|a| &a.phase);
+        let serial = &row.device.serial;
+        let mode = self.settings.mode(serial);
+        let phase = self.active(serial).map(|a| &a.phase);
         if let Some(Phase::Running { session, note }) = phase {
-            return running_view(
+            let view = running_view(
                 &row.device,
                 mode,
                 note.as_deref(),
@@ -524,6 +681,18 @@ impl App {
                 session.stats(),
                 session.unfitted().map(fit::remedy),
             );
+            return if view.fit.is_some() && !can_fit(serial, &self.busy()) {
+                View {
+                    fit: None,
+                    bars: Some(OTHER_EXTENDS.into()),
+                    ..view
+                }
+            } else {
+                view
+            };
+        }
+        if phase.is_none() && self.waiting.iter().any(|r| r.device.serial == *serial) {
+            return waiting_view(row, mode);
         }
         let (status, button) = match phase {
             Some(Phase::Fitting { .. }) => (FITTING.into(), "กำลังปรับ…"),
@@ -543,7 +712,7 @@ impl App {
             mode,
             can_choose: phase.is_none(),
             button,
-            enabled: active.is_none()
+            enabled: can_start(serial, mode, &self.busy())
                 && !self.closing
                 && row.attached
                 && row.device.state == DeviceState::Ready,
@@ -569,20 +738,26 @@ impl eframe::App for App {
                 Err(e) => self.adb_error = Some(e.to_string()),
             }
         }
-        self.watch_session(ctx);
-        // The window stays, and says that it is stopping, until the device is cleaned up.
-        if ctx.input(|i| i.viewport().close_requested()) && self.active.is_some() {
+        self.watch_sessions(ctx);
+        // The window stays, and says that it is stopping, until every device is cleaned up.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.active.is_empty() {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.closing = true;
-            self.stop(ctx);
+            self.waiting.clear();
+            for active in std::mem::take(&mut self.active) {
+                self.active.push(active.end(ctx));
+            }
         }
-        if self.closing && self.active.is_none() {
+        self.resume();
+        if self.closing && self.active.is_empty() {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
-        let rows = self.roster.rows(self.active.as_ref().map(|a| &a.device));
+        let active = self.active.iter().map(|a| &a.device);
+        let waiting = self.waiting.iter().map(|resume| &resume.device);
+        let rows = self.roster.rows(&active.chain(waiting).collect::<Vec<_>>());
         let mut clicked = None;
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical()
@@ -731,6 +906,7 @@ mod tests {
     use castnoah_host::adb::DeviceState;
 
     use super::*;
+    use ScreenMode::{Extend, Mirror};
 
     fn device(serial: &str, state: DeviceState) -> Device {
         Device {
@@ -808,7 +984,7 @@ mod tests {
         let mut roster = Roster::default();
         roster.update(vec![ready("b"), ready("a")]);
         assert_eq!(
-            roster.rows(None),
+            roster.rows(&[]),
             [row("a", true, None), row("b", true, None)]
         );
     }
@@ -817,7 +993,94 @@ mod tests {
     fn keeps_the_device_of_a_session_that_adb_no_longer_lists() {
         let mut roster = Roster::default();
         roster.update(vec![]);
-        assert_eq!(roster.rows(Some(&ready("a"))), [row("a", false, None)]);
+        let rows = roster.rows(&[&ready("b"), &ready("a")]);
+        assert_eq!(rows, [row("a", false, None), row("b", false, None)]);
+    }
+
+    fn busy(serial: &str, mode: ScreenMode, fitting: bool) -> Busy<'_> {
+        Busy {
+            serial,
+            mode,
+            fitting,
+        }
+    }
+
+    #[test]
+    fn two_devices_can_run_at_once_but_each_only_once() {
+        for first in [Mirror, Extend] {
+            for second in [Mirror, Extend] {
+                let running = [busy("a", first, false)];
+                assert!(can_start("b", second, &running));
+                assert!(!can_start("a", second, &running));
+            }
+        }
+    }
+
+    /// Its restart would take the new display away.
+    #[test]
+    fn no_extended_display_starts_while_the_driver_restarts() {
+        let fitting = [busy("a", Extend, true)];
+        assert!(!can_start("b", Extend, &fitting));
+        assert!(can_start("b", Mirror, &fitting));
+    }
+
+    #[test]
+    fn the_display_cannot_be_fitted_while_another_device_extends() {
+        let own = busy("a", Extend, false);
+        assert!(can_fit("a", &[own]));
+        assert!(can_fit("a", &[own, busy("b", Mirror, false)]));
+        assert!(!can_fit("a", &[own, busy("b", Extend, false)]));
+    }
+
+    const S: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn resumes_when_the_device_is_back_and_may_be_used() {
+        let start = Instant::now();
+        let mut resume = Resume::new(ready("a"), start);
+        assert!(!resume.is_due(&[ready("b")], start));
+        for state in [DeviceState::Offline, DeviceState::Unauthorized] {
+            assert!(!resume.is_due(&[device("a", state)], start + 60 * S));
+        }
+        assert!(resume.is_due(&[ready("b"), ready("a")], start + 61 * S));
+    }
+
+    #[test]
+    fn resumes_after_a_gap_that_no_scan_saw() {
+        let start = Instant::now();
+        let mut resume = Resume::new(ready("a"), start);
+        // This can still be the list from before.
+        assert!(!resume.is_due(&[ready("a")], start + 2 * S));
+        assert!(resume.is_due(&[ready("a")], start + UNNOTICED));
+    }
+
+    #[test]
+    fn a_loose_cable_does_not_go_on_for_ever() {
+        let start = Instant::now();
+        let mut resumed = Resumed::default();
+        for i in 0..3 {
+            assert!(resumed.allows("a", start + i * S));
+            resumed.add("a", start + i * S);
+        }
+        assert!(!resumed.allows("a", start + 4 * S));
+        assert!(resumed.allows("b", start + 4 * S));
+        assert!(resumed.allows("a", start + 60 * S));
+    }
+
+    #[test]
+    fn waiting_for_the_cable_can_be_stopped() {
+        let view = waiting_view(&row("a", false, None), Extend);
+        assert_eq!((view.button, view.enabled), ("หยุด", true));
+        assert_eq!((view.mode, view.can_choose), (Extend, false));
+        assert_eq!(view.status, UNPLUGGED);
+        // Then the user has to do something else.
+        let asks = Row {
+            device: device("a", DeviceState::Unauthorized),
+            ..row("a", true, None)
+        };
+        let view = waiting_view(&asks, Extend);
+        assert_eq!(view.status, "กดอนุญาต USB debugging บนหน้าจออุปกรณ์");
+        assert!(view.enabled);
     }
 
     #[test]
@@ -826,13 +1089,13 @@ mod tests {
         roster.update(vec![ready("a")]);
         roster.ended(ready("a"), Some("m".into()));
         roster.update(vec![ready("a"), ready("b")]);
-        assert_eq!(roster.rows(None)[0], row("a", true, Some("m")));
+        assert_eq!(roster.rows(&[])[0], row("a", true, Some("m")));
 
         roster.update(vec![ready("b")]);
-        assert_eq!(roster.rows(None)[0], row("a", false, Some("m")));
+        assert_eq!(roster.rows(&[])[0], row("a", false, Some("m")));
 
         roster.update(vec![ready("a"), ready("b")]);
-        assert_eq!(roster.rows(None)[0], row("a", true, None));
+        assert_eq!(roster.rows(&[])[0], row("a", true, None));
     }
 
     /// The cable was pulled before the session had cleaned up.
@@ -841,9 +1104,9 @@ mod tests {
         let mut roster = Roster::default();
         roster.update(vec![]);
         roster.ended(ready("a"), Some("m".into()));
-        assert_eq!(roster.rows(None), [row("a", false, Some("m"))]);
+        assert_eq!(roster.rows(&[]), [row("a", false, Some("m"))]);
         roster.update(vec![ready("a")]);
-        assert_eq!(roster.rows(None), [row("a", true, None)]);
+        assert_eq!(roster.rows(&[]), [row("a", true, None)]);
     }
 
     #[test]
@@ -855,7 +1118,7 @@ mod tests {
         }
         roster.started("a");
         assert_eq!(
-            roster.rows(None),
+            roster.rows(&[]),
             [row("a", true, None), row("b", true, Some("m"))]
         );
     }
@@ -1188,6 +1451,6 @@ mod tests {
         let mut roster = Roster::default();
         roster.update(vec![]);
         roster.ended(ready("a"), None);
-        assert_eq!(roster.rows(None), []);
+        assert_eq!(roster.rows(&[]), []);
     }
 }

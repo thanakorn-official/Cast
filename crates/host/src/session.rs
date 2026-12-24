@@ -8,6 +8,7 @@ use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::os::windows::io::AsRawSocket;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -35,6 +36,8 @@ pub const FPS: u32 = 60;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a program that connects may take to say who it is.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
+/// For `adb` to notice that a device is gone, after its connection has closed.
+const UNPLUG_TIMEOUT: Duration = Duration::from_secs(1);
 /// Header, version, token, width and height.
 const HELLO_LEN: usize = 5 + 2 + 16 + 4 + 4;
 const TICK: Duration = Duration::from_secs(1);
@@ -642,6 +645,7 @@ pub struct Session {
     patience: Patience,
     shared: Arc<Shared>,
     unfitted: Arc<Mutex<Option<(u32, u32)>>>,
+    unplugged: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -674,8 +678,10 @@ impl Session {
     ) -> Session {
         let patience = Patience::default();
         let shared = Arc::new(Shared::default());
+        let unplugged = Arc::new(AtomicBool::new(false));
         let thread = thread::spawn({
             let (patience, shared) = (patience.clone(), shared.clone());
+            let unplugged = unplugged.clone();
             move || {
                 let serve = || serve(&adb, &serial, &apk_dir, open_source, &patience, &shared);
                 // Cleaning up is part of `serve`, whatever way it ends.
@@ -687,7 +693,10 @@ impl Session {
                             // What the text for the user leaves out.
                             eprintln!("{serial}: {e:#}");
                         }
-                        Some(explain(&e, &adb, &serial))
+                        let is_unplugged =
+                            !patience.is_stopped() && is_unplugged(&e, &adb, &serial);
+                        unplugged.store(is_unplugged, SeqCst);
+                        Some(explain(&e, is_unplugged))
                     }
                     Err(_) => Some(UNEXPECTED.into()),
                 };
@@ -699,6 +708,7 @@ impl Session {
             patience,
             shared,
             unfitted: Arc::default(),
+            unplugged,
             thread: Some(thread),
         }
     }
@@ -726,6 +736,12 @@ impl Session {
     pub fn unfitted(&self) -> Option<(u32, u32)> {
         let ended = matches!(self.state(), SessionState::Ended(_));
         lock(&self.unfitted).filter(|_| !ended)
+    }
+
+    /// Whether the session has ended because the device is gone, and not because of its user
+    /// or ours.
+    pub fn unplugged(&self) -> bool {
+        self.unplugged.load(SeqCst)
     }
 
     /// Returns when the thread has ended, the additional display is gone and the device is
@@ -806,13 +822,25 @@ fn adb_failed(e: AdbError) -> anyhow::Error {
     }
 }
 
+/// Whether the connection was lost along with the device.
+fn is_unplugged(e: &anyhow::Error, adb: &Adb, serial: &str) -> bool {
+    if e.downcast_ref() != Some(&Lost::Closed) {
+        return false;
+    }
+    let is_it = |d: &crate::adb::Device| d.serial == serial && d.state == DeviceState::Ready;
+    let deadline = Instant::now() + UNPLUG_TIMEOUT;
+    while adb.devices().is_ok_and(|all| all.iter().any(is_it)) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    true
+}
+
 /// The text for the user.
-fn explain(e: &anyhow::Error, adb: &Adb, serial: &str) -> String {
-    let attached = || {
-        let is_it = |d: &crate::adb::Device| d.serial == serial && d.state == DeviceState::Ready;
-        adb.devices().is_ok_and(|all| all.iter().any(is_it))
-    };
-    if e.downcast_ref() == Some(&Lost::Closed) && !attached() {
+fn explain(e: &anyhow::Error, is_unplugged: bool) -> String {
+    if is_unplugged {
         return format!("อุปกรณ์หลุดจากการเชื่อมต่อ ตรวจสาย USB {GO_AGAIN}");
     }
     e.to_string()
@@ -849,6 +877,7 @@ mod tests {
             patience: Patience::default(),
             shared: Arc::default(),
             unfitted: Arc::new(Mutex::new(Some((1528, 720)))),
+            unplugged: Arc::default(),
             thread: None,
         };
         session.shared.set_state(SessionState::Paused);

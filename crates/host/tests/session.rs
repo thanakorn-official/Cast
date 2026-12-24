@@ -1021,6 +1021,42 @@ fn session_streams_and_stops() {
     session.stop();
 }
 
+/// Whether a session counts as unplugged after the device closed the connection. `later` says
+/// whether `adb` still lists the device then: at first, and half a second later.
+fn unplugged_after_closing(test: &str, first: bool, later: bool) -> bool {
+    let adb = FakeAdb::new(test, "rem");
+    let session = adb.start(&Screen::default());
+    let device = adb.device();
+    device.expect_start(SIZE);
+    assert!(!session.unplugged());
+    adb.attached(first);
+    device.stream.shutdown(std::net::Shutdown::Both).unwrap();
+    thread::sleep(ms(500));
+    adb.attached(later);
+    let note = wait_for_end(&session).unwrap();
+    assert_eq!(note.contains("หลุด"), session.unplugged(), "{note}");
+    session.unplugged()
+}
+
+#[test]
+fn a_pulled_cable_is_told_apart_from_a_closed_app() {
+    let unplugged = unplugged_after_closing;
+    assert!(unplugged("pulled", false, false));
+    // `adb` can take a moment to notice.
+    assert!(unplugged("pulled_and_noticed_late", true, false));
+    assert!(!unplugged("app_closed", true, true));
+}
+
+#[test]
+fn a_session_that_was_stopped_is_not_unplugged() {
+    let adb = FakeAdb::new("stopped_not_unplugged", "rem");
+    let mut session = adb.start(&Screen::default());
+    adb.device().expect_start(SIZE);
+    adb.attached(false);
+    session.stop();
+    assert!(!session.unplugged());
+}
+
 #[test]
 fn the_source_is_opened_only_after_the_device_connects() {
     let adb = FakeAdb::new("the_source_is_opened_only_after_the_device", "rem");
