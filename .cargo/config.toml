@@ -1,2 +1,6 @@
 [alias]
 xtask = "run --quiet --package xtask --"
+
+# xtask looks for what it built here.
+[build]
+target-dir = "target"

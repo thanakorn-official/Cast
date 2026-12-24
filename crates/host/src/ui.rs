@@ -800,7 +800,8 @@ fn show_rows(
         // Without an id of its own, a button would take over the press on the one that was in
         // its place before.
         let pressed = ui.push_id(&row.device.serial, |ui| {
-            show_row(ui, &row.device.model, &view)
+            // adb writes the spaces of a name as underscores.
+            show_row(ui, &row.device.model.replace('_', " "), &view)
         });
         if let Some(action) = pressed.inner {
             clicked = Some((row.device.clone(), action));
