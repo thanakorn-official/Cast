@@ -40,7 +40,7 @@ const BLACK_BARS: &str = "มีแถบดำ เพราะยังไม�
 const REGISTERED: &str = "เพิ่มขนาดไว้แล้ว แต่ไดรเวอร์ยังไม่ใช้ รีสตาร์ตคอมหนึ่งครั้ง \
     (เลือก Restart ไม่ใช่ปิดแล้วเปิด) ถ้ายังมีแถบดำ แปลว่าไดรเวอร์ไม่รับขนาดนี้ ใช้ต่อได้ตามปกติ";
 const NO_REMEDY: &str = "มีแถบดำ เพราะไดรเวอร์ไม่มีขนาดที่พอดี ใช้ต่อได้ตามปกติ";
-const OTHER_EXTENDS: &str = "มีแถบดำ จะปรับให้พอดีจอได้เมื่อหยุดจอเสริมของอีกเครื่องก่อน";
+const ONE_EXTENDS: &str = "จอเสริมใช้ได้ทีละเครื่อง เลือก \"แสดงซ้ำ\" หรือหยุดอีกเครื่องก่อน";
 const UNPLUGGED: &str = "สายหลุด เสียบกลับแล้วจะแสดงต่อเอง";
 const FIT: &str = "ปรับให้พอดีจอ";
 const FITTING: &str = "กำลังปรับขนาดจอ ถ้า Windows ถามว่าจะอนุญาตหรือไม่ ให้กด \"ใช่\"";
@@ -322,25 +322,26 @@ impl Roster {
 
 // ---- Several devices ----
 
-/// What matters to the others about a device with a session.
-#[derive(Clone, Copy)]
-struct Busy<'a> {
-    serial: &'a str,
-    mode: ScreenMode,
-    /// The driver of the additional displays restarts now.
-    fitting: bool,
+/// Why a session cannot start now.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WhyNot {
+    /// The device has one.
+    Runs,
+    /// Another device has the additional display. With several of them, Windows was seen to
+    /// stop drawing on all displays.
+    OneExtends,
 }
 
-fn can_start(serial: &str, mode: ScreenMode, busy: &[Busy]) -> bool {
-    let extends = mode == ScreenMode::Extend;
-    busy.iter()
-        .all(|other| other.serial != serial && !(extends && other.fitting))
-}
-
-/// The driver restarts for that, and takes away the displays of the others.
-fn can_fit(serial: &str, busy: &[Busy]) -> bool {
-    busy.iter()
-        .all(|other| other.serial == serial || other.mode != ScreenMode::Extend)
+/// `running` are the devices that have a session, including one that is ending.
+fn why_not(serial: &str, mode: ScreenMode, running: &[(&str, ScreenMode)]) -> Option<WhyNot> {
+    let extends = |mode| mode == ScreenMode::Extend;
+    if running.iter().any(|(other, _)| *other == serial) {
+        Some(WhyNot::Runs)
+    } else if extends(mode) && running.iter().any(|(_, other)| extends(*other)) {
+        Some(WhyNot::OneExtends)
+    } else {
+        None
+    }
 }
 
 /// A device that was unplugged while it showed the screen.
@@ -436,14 +437,6 @@ enum Phase {
 }
 
 impl Active {
-    fn busy(&self) -> Busy<'_> {
-        Busy {
-            serial: &self.device.serial,
-            mode: self.mode,
-            fitting: matches!(self.phase, Phase::Fitting { .. }),
-        }
-    }
-
     fn end(self, ctx: &egui::Context) -> Active {
         let phase = match self.phase {
             Phase::Running { session, .. } => {
@@ -519,9 +512,10 @@ impl App {
         })
     }
 
-    /// Every device with a session.
-    fn busy(&self) -> Vec<Busy<'_>> {
-        self.active.iter().map(Active::busy).collect()
+    fn why_not(&self, serial: &str) -> Option<WhyNot> {
+        let running = self.active.iter().map(|a| (&*a.device.serial, a.mode));
+        let running: Vec<_> = running.collect();
+        why_not(serial, self.settings.mode(serial), &running)
     }
 
     fn active(&self, serial: &str) -> Option<&Active> {
@@ -536,7 +530,7 @@ impl App {
     /// `note` stays below the status.
     fn start(&mut self, device: Device, note: Option<String>) {
         let mode = self.settings.mode(&device.serial);
-        if self.closing || !can_start(&device.serial, mode, &self.busy()) {
+        if self.closing || self.why_not(&device.serial).is_some() {
             return;
         }
         match Adb::locate() {
@@ -573,13 +567,12 @@ impl App {
                     eprintln!("cannot save the settings: {e}");
                 }
             }
-            Action::Fit(size) if can_fit(serial, &self.busy()) => {
+            Action::Fit(size) => {
                 // Without one, the session has just ended.
                 if let Some(active) = self.take_active(serial) {
                     self.active.push(active.fit(size, ctx));
                 }
             }
-            Action::Fit(_) => {}
         }
     }
 
@@ -638,7 +631,7 @@ impl App {
             let serial = resume.device.serial.clone();
             let is_due = resume.is_due(&self.roster.listed, now);
             // The old session may still be cleaning up.
-            if is_due && can_start(&serial, self.settings.mode(&serial), &self.busy()) {
+            if is_due && self.why_not(&serial).is_none() {
                 self.resumed.add(&serial, now);
                 self.start(resume.device, None);
             } else {
@@ -673,7 +666,7 @@ impl App {
         let mode = self.settings.mode(serial);
         let phase = self.active(serial).map(|a| &a.phase);
         if let Some(Phase::Running { session, note }) = phase {
-            let view = running_view(
+            return running_view(
                 &row.device,
                 mode,
                 note.as_deref(),
@@ -681,24 +674,20 @@ impl App {
                 session.stats(),
                 session.unfitted().map(fit::remedy),
             );
-            return if view.fit.is_some() && !can_fit(serial, &self.busy()) {
-                View {
-                    fit: None,
-                    bars: Some(OTHER_EXTENDS.into()),
-                    ..view
-                }
-            } else {
-                view
-            };
         }
         if phase.is_none() && self.waiting.iter().any(|r| r.device.serial == *serial) {
             return waiting_view(row, mode);
         }
+        let why_not = self.why_not(serial);
+        let is_ready = row.attached && row.device.state == DeviceState::Ready;
         let (status, button) = match phase {
             Some(Phase::Fitting { .. }) => (FITTING.into(), "กำลังปรับ…"),
             Some(_) => {
                 let text = row.note.clone();
                 (text.unwrap_or_else(|| "กำลังหยุด…".into()), "กำลังหยุด…")
+            }
+            None if row.note.is_none() && is_ready && why_not.is_some() => {
+                (ONE_EXTENDS.into(), "เริ่ม")
             }
             None => {
                 let ended = row.note.clone().map(|n| SessionState::Ended(Some(n)));
@@ -712,10 +701,7 @@ impl App {
             mode,
             can_choose: phase.is_none(),
             button,
-            enabled: can_start(serial, mode, &self.busy())
-                && !self.closing
-                && row.attached
-                && row.device.state == DeviceState::Ready,
+            enabled: why_not.is_none() && !self.closing && is_ready,
         }
     }
 }
@@ -997,39 +983,20 @@ mod tests {
         assert_eq!(rows, [row("a", false, None), row("b", false, None)]);
     }
 
-    fn busy(serial: &str, mode: ScreenMode, fitting: bool) -> Busy<'_> {
-        Busy {
-            serial,
-            mode,
-            fitting,
-        }
-    }
-
     #[test]
     fn two_devices_can_run_at_once_but_each_only_once() {
-        for first in [Mirror, Extend] {
-            for second in [Mirror, Extend] {
-                let running = [busy("a", first, false)];
-                assert!(can_start("b", second, &running));
-                assert!(!can_start("a", second, &running));
-            }
+        for (first, second) in [(Mirror, Mirror), (Mirror, Extend), (Extend, Mirror)] {
+            assert_eq!(why_not("b", second, &[("a", first)]), None);
+            assert_eq!(why_not("a", second, &[("a", first)]), Some(WhyNot::Runs));
         }
     }
 
-    /// Its restart would take the new display away.
+    /// Windows stopped drawing on every display while there were several virtual ones.
     #[test]
-    fn no_extended_display_starts_while_the_driver_restarts() {
-        let fitting = [busy("a", Extend, true)];
-        assert!(!can_start("b", Extend, &fitting));
-        assert!(can_start("b", Mirror, &fitting));
-    }
-
-    #[test]
-    fn the_display_cannot_be_fitted_while_another_device_extends() {
-        let own = busy("a", Extend, false);
-        assert!(can_fit("a", &[own]));
-        assert!(can_fit("a", &[own, busy("b", Mirror, false)]));
-        assert!(!can_fit("a", &[own, busy("b", Extend, false)]));
+    fn only_one_device_can_extend_the_desktop() {
+        let running = [("a", Mirror), ("b", Extend)];
+        assert_eq!(why_not("c", Extend, &running), Some(WhyNot::OneExtends));
+        assert_eq!(why_not("c", Mirror, &running), None);
     }
 
     const S: Duration = Duration::from_secs(1);
