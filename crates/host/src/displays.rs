@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use anyhow::{Context, bail, ensure};
 use windows::Win32::Devices::Display::*;
-use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, LPARAM, LUID, RECT, WIN32_ERROR};
+use windows::Win32::Foundation::{
+    ERROR_INSUFFICIENT_BUFFER, LPARAM, LUID, POINTL, RECT, WIN32_ERROR,
+};
 use windows::Win32::Graphics::Gdi::*;
 use windows::core::{BOOL, HSTRING};
 
@@ -326,42 +328,86 @@ pub(crate) fn extend() -> windows::core::Result<()> {
 }
 
 /// Takes the display `target` off the desktop, as the settings of Windows can do. The others
-/// stay exactly as they are, and nothing is saved.
+/// keep their modes, and nothing is saved. Does nothing if it is not on, or if no other is.
+pub(crate) fn switch_off(target: Target) -> anyhow::Result<()> {
+    let (mut paths, mut modes) = config(QDC_ONLY_ACTIVE_PATHS)?;
+    let before = paths.len();
+    paths.retain(|path| target_of(path) != target);
+    if paths.is_empty() || paths.len() == before {
+        return Ok(());
+    }
+    make_one_primary(&paths, &mut modes);
+    let apply = |more| {
+        let flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | more;
+        succeeded(unsafe { SetDisplayConfig(Some(&paths), Some(&modes), flags) })
+    };
+    // Windows may have to close a gap that it leaves between the others.
+    apply(SET_DISPLAY_CONFIG_FLAGS(0)).or_else(|_| apply(SDC_ALLOW_CHANGES))?;
+    Ok(())
+}
+
+/// Makes the display `target` the primary one, as the user can do. Nothing is saved.
 #[cfg(test)]
-pub(crate) fn switch_off(target: Target) {
-    let (mut path_count, mut mode_count) = (0, 0);
-    let which = QDC_ONLY_ACTIVE_PATHS;
-    unsafe {
-        GetDisplayConfigBufferSizes(which, &mut path_count, &mut mode_count)
-            .ok()
-            .unwrap();
-        let mut paths = vec![Default::default(); path_count as usize];
-        let mut modes = vec![Default::default(); mode_count as usize];
-        let (path_list, mode_list) = (paths.as_mut_ptr(), modes.as_mut_ptr());
-        QueryDisplayConfig(
-            which,
-            &mut path_count,
-            path_list,
-            &mut mode_count,
-            mode_list,
-            None,
-        )
-        .ok()
-        .unwrap();
-        paths.truncate(path_count as usize);
-        modes.truncate(mode_count as usize);
-        let before = paths.len();
-        paths.retain(|path| target_of(path) != target);
-        assert_eq!(paths.len(), before - 1, "it is not on");
-        for what in [SDC_VALIDATE, SDC_APPLY] {
-            let flags = what | SDC_USE_SUPPLIED_DISPLAY_CONFIG;
-            succeeded(SetDisplayConfig(Some(&paths), Some(&modes), flags)).unwrap();
+pub(crate) fn make_primary(target: Target) {
+    let (paths, mut modes) = config(QDC_ONLY_ACTIVE_PATHS).unwrap();
+    let path = paths.iter().find(|path| target_of(path) == target).unwrap();
+    let to = unsafe {
+        let mode = path.sourceInfo.Anonymous.modeInfoIdx as usize;
+        modes[mode].Anonymous.sourceMode.position
+    };
+    move_origin(&mut modes, to);
+    let flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG;
+    succeeded(unsafe { SetDisplayConfig(Some(&paths), Some(&modes), flags) }).unwrap();
+}
+
+/// Whether the display `target` shows a part of the desktop. Also if nobody can tell.
+pub(crate) fn is_on(target: Target) -> bool {
+    paths(QDC_ONLY_ACTIVE_PATHS).map_or(true, |paths| {
+        paths.iter().any(|path| target_of(path) == target)
+    })
+}
+
+/// Moves the desktop so that the first of `paths` shows its origin, unless one does already.
+/// Windows takes no arrangement without a primary display, which is the one at the origin.
+fn make_one_primary(paths: &[DISPLAYCONFIG_PATH_INFO], modes: &mut [DISPLAYCONFIG_MODE_INFO]) {
+    let origins: Vec<_> = paths
+        .iter()
+        .filter_map(|path| {
+            let mode = modes.get(unsafe { path.sourceInfo.Anonymous.modeInfoIdx } as usize)?;
+            if mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+                return None;
+            }
+            Some(unsafe { mode.Anonymous.sourceMode.position })
+        })
+        .collect();
+    if origins.iter().any(|origin| (origin.x, origin.y) == (0, 0)) {
+        return;
+    }
+    if let Some(first) = origins.first() {
+        move_origin(modes, *first);
+    }
+}
+
+/// Makes `to` the origin of the desktop.
+fn move_origin(modes: &mut [DISPLAYCONFIG_MODE_INFO], to: POINTL) {
+    for mode in modes {
+        if mode.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+            let position = unsafe { &mut mode.Anonymous.sourceMode.position };
+            position.x -= to.x;
+            position.y -= to.y;
         }
     }
 }
 
 /// The possible or active connections between the desktop and the displays.
 fn paths(which: QUERY_DISPLAY_CONFIG_FLAGS) -> anyhow::Result<Vec<DISPLAYCONFIG_PATH_INFO>> {
+    Ok(config(which)?.0)
+}
+
+/// Those connections, and the modes that they refer to.
+fn config(
+    which: QUERY_DISPLAY_CONFIG_FLAGS,
+) -> anyhow::Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
     for _ in 0..ATTEMPTS {
         let (mut path_count, mut mode_count) = (0, 0);
         unsafe { GetDisplayConfigBufferSizes(which, &mut path_count, &mut mode_count) }
@@ -385,7 +431,8 @@ fn paths(which: QUERY_DISPLAY_CONFIG_FLAGS) -> anyhow::Result<Vec<DISPLAYCONFIG_
         }
         result.ok().context(NOT_READABLE)?;
         paths.truncate(path_count as usize);
-        return Ok(paths);
+        modes.truncate(mode_count as usize);
+        return Ok((paths, modes));
     }
     bail!(NOT_READABLE)
 }
@@ -415,6 +462,45 @@ fn text(buffer: &[u16]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Displays side by side on a desktop, each with its mode at the same place in the lists.
+    fn side_by_side(
+        origins: &[(i32, i32)],
+    ) -> (Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>) {
+        let of = |(i, origin): (usize, &(i32, i32))| {
+            let mut path = DISPLAYCONFIG_PATH_INFO::default();
+            path.sourceInfo.Anonymous.modeInfoIdx = i as u32;
+            let mut mode = DISPLAYCONFIG_MODE_INFO {
+                infoType: DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
+                ..Default::default()
+            };
+            mode.Anonymous.sourceMode.position = POINTL {
+                x: origin.0,
+                y: origin.1,
+            };
+            (path, mode)
+        };
+        origins.iter().enumerate().map(of).unzip()
+    }
+
+    #[test]
+    fn another_display_becomes_primary_when_the_primary_is_switched_off() {
+        let positions = |modes: &[DISPLAYCONFIG_MODE_INFO]| -> Vec<_> {
+            let position = |mode: &DISPLAYCONFIG_MODE_INFO| unsafe {
+                let position = mode.Anonymous.sourceMode.position;
+                (position.x, position.y)
+            };
+            modes.iter().map(position).collect()
+        };
+        let all = [(0, 0), (-1920, 100), (1280, 0)];
+        let (paths, mut modes) = side_by_side(&all);
+        make_one_primary(&paths[1..], &mut modes);
+        assert_eq!(positions(&modes)[1..], [(0, 0), (3200, -100)]);
+        // The primary stays the primary.
+        let (paths, mut modes) = side_by_side(&all);
+        make_one_primary(&paths[..2], &mut modes);
+        assert_eq!(positions(&modes), all);
+    }
 
     const fn mode(width: u32, height: u32) -> Mode {
         Mode { width, height }

@@ -48,6 +48,8 @@ const ADD_TIMEOUT: Duration = Duration::from_secs(8);
 const REMOVE_TIMEOUT: Duration = Duration::from_secs(4);
 /// For Windows to follow, or for the driver to notice that the pings have stopped.
 const GONE_TIMEOUT: Duration = Duration::from_secs(5);
+/// For Windows to stop using a display. That took up to 1 s.
+const OFF_TIMEOUT: Duration = Duration::from_secs(2);
 const FIT_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long Windows' lists may disagree about a display that is still connected. While the
 /// mode of ours changed, that was up to 0.76 s. Longer means that it was switched off.
@@ -261,18 +263,25 @@ impl VirtualDisplay {
         if stays { Presence::Off } else { Presence::Gone }
     }
 
-    /// Has the driver remove it without our knowledge, as if it had crashed.
+    /// Has the driver remove it without our knowledge, as if it had crashed. Unlike then,
+    /// Windows stops using it first, because a test must not stop Windows from drawing.
     #[cfg(test)]
     pub(crate) fn take_away(&self) {
+        let target = self.target.unwrap();
+        stop_using(target);
         let index = (self.index as u16).to_be_bytes();
         let deadline = Instant::now() + REQUEST_TIMEOUT;
         self.driver.change(REMOVE, &index, deadline).unwrap();
+        while is_connected(target) {
+            assert!(Instant::now() < deadline, "still connected");
+            thread::sleep(CHECK_INTERVAL);
+        }
     }
 
     /// Switches it off, as the user can do in the settings of Windows.
     #[cfg(test)]
     pub(crate) fn switch_off(&self) {
-        displays::switch_off(self.target.unwrap());
+        displays::switch_off(self.target.unwrap()).unwrap();
     }
 }
 
@@ -370,8 +379,13 @@ impl Removal {
         let is_gone = self.target.is_some_and(|target| {
             displays::connected(MONITOR_ID).is_ok_and(|all| !all.contains(&target))
         });
-        if !is_gone && let Err(e) = self.driver.change(REMOVE, &index, deadline) {
-            eprintln!("the driver did not remove the virtual display: {e}");
+        if !is_gone {
+            if let Some(target) = self.target {
+                stop_using(target);
+            }
+            if let Err(e) = self.driver.change(REMOVE, &index, deadline) {
+                eprintln!("the driver did not remove the virtual display: {e}");
+            }
         }
         // Without pings the driver removes it in any case.
         drop(self.stop_pings);
@@ -389,6 +403,20 @@ impl Removal {
         while (is_connected() || is_attached()) && Instant::now() < deadline {
             thread::sleep(CHECK_INTERVAL);
         }
+    }
+}
+
+/// Takes a display off the desktop before it is removed. When the driver removed one that
+/// Windows was drawing on, Windows sometimes stopped drawing on all displays, until its
+/// graphics were reset: 2 times in 57, and never in 103 after switching it off.
+fn stop_using(target: Target) {
+    if let Err(e) = displays::switch_off(target) {
+        eprintln!("the virtual display is removed while Windows uses it: {e:#}");
+        return;
+    }
+    let deadline = Instant::now() + OFF_TIMEOUT;
+    while displays::is_on(target) && Instant::now() < deadline {
+        thread::sleep(CHECK_INTERVAL);
     }
 }
 
@@ -1088,6 +1116,51 @@ mod tests {
             .into_iter()
             .find(|display| display.primary)
             .unwrap()
+    }
+
+    /// Removing one that Windows still draws on can stop Windows from drawing anything at all.
+    #[test]
+    #[ignore = "needs the Parsec driver"]
+    fn windows_stops_using_it_before_the_driver_removes_it() {
+        let before = attached().unwrap().len();
+        let display = VirtualDisplay::add(&Patience::default()).unwrap();
+        let target = display.target.unwrap();
+        let connected = || displays::connected(MONITOR_ID).unwrap().contains(&target);
+        // The driver does not remove it in the first 3 s.
+        let start = Instant::now();
+        let dropping = thread::spawn(move || drop(display));
+        while attached().unwrap().len() != before {
+            assert!(start.elapsed() < Duration::from_secs(8), "still there");
+            sleep(20);
+        }
+        println!("off after {:?}", start.elapsed());
+        assert!(connected(), "removed while it was in use");
+        dropping.join().unwrap();
+        println!("dropped after {:?}", start.elapsed());
+        while connected() {
+            assert!(start.elapsed() < Duration::from_secs(8), "still connected");
+            sleep(20);
+        }
+        assert_eq!(attached().unwrap().len(), before);
+    }
+
+    #[test]
+    #[ignore = "needs the Parsec driver"]
+    fn one_that_is_the_primary_display_is_switched_off_too() {
+        let real = primary();
+        let display = VirtualDisplay::add(&Patience::default()).unwrap();
+        let target = display.target.unwrap();
+        displays::make_primary(target);
+        assert!(display.display().unwrap().primary);
+        displays::switch_off(target).unwrap();
+        while displays::is_on(target) {
+            sleep(20);
+        }
+        let now = primary();
+        assert_eq!((now.name, now.size), (real.name.clone(), real.size));
+        assert_eq!(now.origin, (0, 0));
+        drop(display);
+        assert_eq!(primary().name, real.name);
     }
 
     #[test]
