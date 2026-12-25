@@ -15,6 +15,7 @@ use castnoah_host::adb::{Adb, AdbError, Device, DeviceState};
 use castnoah_host::asleep::are_asleep;
 use castnoah_host::care::{Care, Chore, DECK_PORT};
 use castnoah_host::displays::has_monitor;
+use castnoah_host::driver;
 use castnoah_host::fit::{self, FitError, Remedy};
 use castnoah_host::platform_tools;
 use castnoah_host::ports::{Door, is_listened_on};
@@ -51,6 +52,7 @@ const LOOK_EVERY: Duration = Duration::from_millis(500);
 /// After this, a device that ends its session and is still listed has been plugged in again
 /// between two scans.
 const UNNOTICED: Duration = Duration::from_secs(5);
+const INSTALL_DRIVER: &str = "ติดตั้งไดรเวอร์";
 const NO_DEVICE: &str = "เสียบสาย USB และเปิด USB debugging บนอุปกรณ์";
 /// Installing the app and adding the display take 3 to 9 s, unless Windows takes long to allow
 /// capturing it.
@@ -308,9 +310,93 @@ fn alone_text(on: bool, pc: Pc, showing: Option<&str>) -> Option<String> {
     let text = if pc.has_driver {
         "เช่น จอเสียหรือถอดสายจอ ต้องเปิดโปรแกรมนี้ไว้ และเสียบสายอุปกรณ์ที่เคยกดอนุญาตแล้ว"
     } else {
-        "ยังใช้ไม่ได้ ต้องติดตั้งไดรเวอร์ Parsec Virtual Display Driver ก่อน ดูวิธีใน README"
+        "ยังใช้ไม่ได้ ต้องติดตั้งไดรเวอร์ Parsec Virtual Display Driver ก่อน"
     };
     Some(text.into())
+}
+
+/// The driver for virtual displays, as far as the user has asked for it.
+#[derive(Default)]
+enum Setup {
+    #[default]
+    Idle,
+    Running {
+        steps: Receiver<driver::Step>,
+        step: driver::Step,
+        thread: JoinHandle<Result<(), String>>,
+    },
+    Failed(String),
+    Installed,
+}
+
+impl Setup {
+    fn start(ctx: &egui::Context) -> Setup {
+        let (sender, steps) = mpsc::channel();
+        let ctx = ctx.clone();
+        let thread = thread::spawn(move || {
+            let result = driver::install(find_window(), &|step| {
+                _ = sender.send(step);
+                ctx.request_repaint();
+            });
+            ctx.request_repaint();
+            result
+        });
+        Setup::Running {
+            steps,
+            step: driver::Step::Downloading(0),
+            thread,
+        }
+    }
+
+    fn watch(&mut self) {
+        let Setup::Running {
+            steps,
+            step,
+            thread,
+        } = self
+        else {
+            return;
+        };
+        if let Some(latest) = steps.try_iter().last() {
+            *step = latest;
+        }
+        if thread.is_finished()
+            && let Setup::Running { thread, .. } = std::mem::take(self)
+        {
+            *self = match thread.join() {
+                Ok(Ok(())) => Setup::Installed,
+                Ok(Err(e)) => Setup::Failed(e),
+                Err(_) => Setup::Idle,
+            };
+        }
+    }
+
+    /// `wanted` is whether something that needs the driver is chosen.
+    fn text(&self, has_driver: bool, wanted: bool) -> Option<String> {
+        Some(match self {
+            Setup::Running {
+                step: driver::Step::Downloading(percent),
+                ..
+            } => format!("กำลังโหลดไดรเวอร์จากเว็บของ Parsec ({percent}%)"),
+            Setup::Running { .. } => {
+                "ตัวติดตั้งของ Parsec เปิดอยู่ กด \"ใช่\" เมื่อ Windows ถาม แล้วทำตามขั้นตอนในหน้าต่างนั้น".into()
+            }
+            Setup::Installed if has_driver => {
+                "ติดตั้งไดรเวอร์แล้ว รีสตาร์ตคอมก่อนใช้ครั้งแรก (เลือก Restart ไม่ใช่ปิดแล้วเปิด)".into()
+            }
+            _ if has_driver => return None,
+            Setup::Failed(e) => e.clone(),
+            _ if wanted => {
+                "จอเสริมและจอหลักต้องใช้ไดรเวอร์จอเสมือนของ Parsec (0.5 MB) โหลดจากเว็บของ Parsec ให้ได้เลย"
+                    .into()
+            }
+            _ => return None,
+        })
+    }
+
+    fn offers(&self, has_driver: bool) -> bool {
+        !has_driver && !matches!(self, Setup::Running { .. })
+    }
 }
 
 /// The devices to show the desktop on by itself, the best one first: `last` showed it last, and
@@ -785,6 +871,7 @@ struct App {
     settings: Settings,
     changes: Receiver<Pc>,
     pc: Pc,
+    setup: Setup,
     alone: Alone,
     /// The serial number of the device that showed something last.
     last: Option<String>,
@@ -815,6 +902,7 @@ impl App {
             settings: Settings::load(&settings_path()),
             changes: watch(ctx.clone()),
             pc: Pc::UNKNOWN,
+            setup: Setup::default(),
             alone: Alone::default(),
             last: None,
             closing: false,
@@ -1139,6 +1227,22 @@ impl App {
         }
     }
 
+    /// Offers the driver to those who have chosen something that needs it.
+    fn show_driver(&mut self, ui: &mut egui::Ui, rows: &[Row]) {
+        let is_virtual = |row: &Row| self.settings.mode(&row.device.serial) != ScreenMode::Mirror;
+        let wanted = self.settings.when_alone() || rows.iter().any(is_virtual);
+        let Some(text) = self.setup.text(self.pc.has_driver, wanted) else {
+            return;
+        };
+        let offers = self.setup.offers(self.pc.has_driver);
+        ui.add(Label::new(text).wrap());
+        ui.add_space(4.0);
+        if offers && ui.add(theme::primary(ui, INSTALL_DRIVER)).clicked() {
+            self.setup = Setup::start(ui.ctx());
+        }
+        ui.add_space(8.0);
+    }
+
     fn show_keep_running(&mut self, ui: &mut egui::Ui) {
         let mut on = self.settings.keep_running();
         if self.tray.is_some()
@@ -1254,6 +1358,7 @@ impl eframe::App for App {
             }
             self.fetching = None;
         }
+        self.setup.watch();
         self.watch_sessions(ctx);
         self.watch_tray(ctx);
         let is_closed = ctx.input(|i| i.viewport().close_requested());
@@ -1315,6 +1420,7 @@ impl eframe::App for App {
                     }
                     clicked = show_rows(ui, &rows, |row| self.view(row));
                     ui.add_space(8.0);
+                    self.show_driver(ui, &rows);
                     self.show_alone(ui);
                     self.show_keep_running(ui);
                 });
@@ -1636,6 +1742,32 @@ mod tests {
         assert!(text(false).contains("Parsec"));
         let showing = alone_text(true, pc(true), Some("Tab_7")).unwrap();
         assert!(showing.contains("แสดงบน Tab 7 ให้เอง"));
+    }
+
+    #[test]
+    fn offers_the_driver_only_to_those_who_need_it() {
+        assert_eq!(Setup::Idle.text(true, true), None);
+        assert_eq!(Setup::Idle.text(false, false), None);
+        assert!(Setup::Idle.text(false, true).unwrap().contains("Parsec"));
+        assert!(Setup::Idle.offers(false) && !Setup::Idle.offers(true));
+        let failed = Setup::Failed("ไม่มีเน็ต".into());
+        assert_eq!(failed.text(false, false).unwrap(), "ไม่มีเน็ต");
+        assert!(failed.offers(false));
+        // Installed by hand since.
+        assert_eq!(failed.text(true, true), None);
+        assert!(
+            Setup::Installed
+                .text(true, false)
+                .unwrap()
+                .contains("Restart")
+        );
+        // The driver has been removed again.
+        assert!(
+            Setup::Installed
+                .text(false, true)
+                .unwrap()
+                .contains("Parsec")
+        );
     }
 
     #[test]

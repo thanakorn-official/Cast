@@ -6,5 +6,5 @@ default-members = ["crates/proto", "crates/host", "xtask"]
 
 [workspace.package]
 edition = "2024"
-version = "0.5.0"
+version = "0.5.1"
 authors = ["Thanakorn Ruenayu (https://github.com/thanakorn-official)"]

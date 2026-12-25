@@ -7,6 +7,7 @@ pub mod asleep;
 pub mod capture;
 pub mod care;
 pub mod displays;
+pub mod driver;
 pub mod encoder;
 pub mod fit;
 pub mod gate;

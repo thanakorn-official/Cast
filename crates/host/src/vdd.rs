@@ -87,9 +87,9 @@ pub enum VddError {
 impl fmt::Display for VddError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            VddError::NotInstalled => {
-                f.write_str("จอเสริมต้องใช้ไดรเวอร์ Parsec Virtual Display Driver ดูวิธีติดตั้งใน README")
-            }
+            VddError::NotInstalled => f.write_str(
+                "จอเสริมต้องใช้ไดรเวอร์ Parsec Virtual Display Driver กด \"ติดตั้งไดรเวอร์\" ในหน้าต่าง Cast",
+            ),
             VddError::NotWorking(reason) => write!(
                 f,
                 "ไดรเวอร์จอเสมือน Parsec ไม่ทำงาน ({reason}) \

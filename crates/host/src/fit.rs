@@ -13,9 +13,9 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Registry::*;
-use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
 use windows::Win32::UI::Shell::*;
-use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+use windows::Win32::UI::WindowsAndMessaging::{SHOW_WINDOW_CMD, SW_HIDE, SW_SHOWNORMAL};
 use windows::core::{HSTRING, Owned, PCWSTR, w};
 
 use crate::vdd::{self, RestartError, Unfitted, VddError};
@@ -437,7 +437,14 @@ pub fn ask_admin(size: Size, owner: Option<HWND>) -> Result<Helper, FitError> {
         FitError::Failed(Fault::new(START, code as u32))
     })?;
     let arguments = format!("--fit-display {}x{}@{}", size.0, size.1, size.2);
-    launch(w!("runas"), &program, &arguments, owner).map(Helper)
+    launch(w!("runas"), &program, &arguments, SW_HIDE, owner).map(Helper)
+}
+
+/// Opens an installer, which asks for administrator rights by itself, and waits until it has closed.
+pub(crate) fn run_setup(setup: &Path, owner: Option<HWND>) -> Result<(), FitError> {
+    let process = launch(w!("open"), setup, "", SW_SHOWNORMAL, owner)?;
+    unsafe { WaitForSingleObject(*process, INFINITE) };
+    Ok(())
 }
 
 fn cannot_run(e: windows::core::Error) -> FitError {
@@ -452,6 +459,7 @@ fn launch(
     verb: PCWSTR,
     program: &Path,
     arguments: &str,
+    show: SHOW_WINDOW_CMD,
     owner: Option<HWND>,
 ) -> Result<Owned<HANDLE>, FitError> {
     let (file, parameters) = (HSTRING::from(program), HSTRING::from(arguments));
@@ -463,7 +471,7 @@ fn launch(
         lpVerb: verb,
         lpFile: PCWSTR(file.as_ptr()),
         lpParameters: PCWSTR(parameters.as_ptr()),
-        nShow: SW_HIDE.0,
+        nShow: show.0,
         ..Default::default()
     };
     let started = unsafe {
@@ -651,7 +659,7 @@ mod tests {
             (FitError::Declined, "ไม่ได้ปรับขนาด ใช้ต่อได้ตามปกติแต่จะมีแถบดำ"),
             (
                 FitError::NotInstalled,
-                "จอเสริมต้องใช้ไดรเวอร์ Parsec Virtual Display Driver ดูวิธีติดตั้งใน README",
+                "จอเสริมต้องใช้ไดรเวอร์ Parsec Virtual Display Driver กด \"ติดตั้งไดรเวอร์\" ในหน้าต่าง Cast",
             ),
             (
                 FitError::InUse,
@@ -829,8 +837,12 @@ mod tests {
     fn returns_the_exit_code_of_a_program() {
         let windows = std::env::var_os("WINDIR").unwrap();
         let cmd = Path::new(&windows).join(r"System32\cmd.exe");
-        let exit =
-            |arguments, timeout| exit_code(&launch(w!("open"), &cmd, arguments, None)?, timeout);
+        let exit = |arguments, timeout| {
+            exit_code(
+                &launch(w!("open"), &cmd, arguments, SW_HIDE, None)?,
+                timeout,
+            )
+        };
         let long = Duration::from_secs(20);
         assert_eq!(exit("/c exit 12", long), Ok(12));
         assert_eq!(exit("/c exit 0", long), Ok(0));
@@ -843,7 +855,7 @@ mod tests {
         let timeout = Fault::new(WAIT, 258);
         assert_eq!(slow, Err(FitError::NotRestarted(timeout)));
 
-        let missing = launch(w!("open"), Path::new(r"C:\no such.exe"), "", None);
+        let missing = launch(w!("open"), Path::new(r"C:\no such.exe"), "", SW_HIDE, None);
         let not_found = Fault::new(START, 2);
         assert_eq!(missing.err(), Some(FitError::Failed(not_found)));
     }

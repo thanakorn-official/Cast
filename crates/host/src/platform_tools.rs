@@ -45,6 +45,22 @@ fn fetch_into(sdk: &Path, work: &Path, progress: &dyn Fn(u8)) -> Result<(), Stri
     let on_disk = |e: io::Error| format!("เขียนไฟล์ไม่ได้: {e}");
     fs::create_dir_all(work).map_err(on_disk)?;
     let zip = work.join(ZIP);
+    download(URL, ZIP, SIZE, work, progress)?;
+    if sha256(&fs::read(&zip).map_err(on_disk)?) != SHA256 {
+        return Err("ไฟล์ที่ได้มาไม่ตรงกับของ Google จึงไม่ใช้".into());
+    }
+    run("tar.exe", &["-xf", ZIP], work, &|| {}).map_err(|e| format!("แตกไฟล์ไม่สำเร็จ: {e}"))?;
+    place(&work.join(FOLDER), &sdk.join(FOLDER)).map_err(on_disk)
+}
+
+/// Gets a file of `size` bytes into `folder`. `progress` is told how many percent have arrived.
+pub(crate) fn download(
+    url: &str,
+    name: &str,
+    size: u64,
+    folder: &Path,
+    progress: &dyn Fn(u8),
+) -> Result<(), String> {
     progress(0);
     let args = [
         // Not what the user has set for their own use of `curl`.
@@ -63,19 +79,15 @@ fn fetch_into(sdk: &Path, work: &Path, progress: &dyn Fn(u8)) -> Result<(), Stri
         "--speed-time",
         "30",
         "--output",
-        ZIP,
-        URL,
+        name,
+        url,
     ];
-    run("curl.exe", &args, work, &|| {
-        let arrived = fs::metadata(&zip).map_or(0, |file| file.len());
-        progress((arrived.min(SIZE) * 100 / SIZE) as u8);
+    let file = folder.join(name);
+    run("curl.exe", &args, folder, &|| {
+        let arrived = fs::metadata(&file).map_or(0, |file| file.len());
+        progress((arrived.min(size) * 100 / size) as u8);
     })
-    .map_err(|e| format!("ดาวน์โหลดไม่สำเร็จ: {e}"))?;
-    if sha256(&fs::read(&zip).map_err(on_disk)?) != SHA256 {
-        return Err("ไฟล์ที่ได้มาไม่ตรงกับของ Google จึงไม่ใช้".into());
-    }
-    run("tar.exe", &["-xf", ZIP], work, &|| {}).map_err(|e| format!("แตกไฟล์ไม่สำเร็จ: {e}"))?;
-    place(&work.join(FOLDER), &sdk.join(FOLDER)).map_err(on_disk)
+    .map_err(|e| format!("ดาวน์โหลดไม่สำเร็จ: {e}"))
 }
 
 /// Moves the files to where they belong. `adb.exe` goes last: it is what others look for, and it does
@@ -132,7 +144,7 @@ fn run(program: &str, args: &[&str], folder: &Path, meanwhile: &dyn Fn()) -> Res
     })
 }
 
-fn sha256(data: &[u8]) -> String {
+pub(crate) fn sha256(data: &[u8]) -> String {
     let mut hash = [0; 32];
     let status = unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, None, data, &mut hash) };
     if status.is_err() {
