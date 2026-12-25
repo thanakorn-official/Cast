@@ -8,7 +8,9 @@
 
 mod alone;
 mod instance;
+mod pcs;
 mod probe;
+mod startup;
 mod theme;
 mod tray;
 mod ui;
@@ -36,6 +38,8 @@ const ALREADY_RUNNING: &str =
 #[derive(Debug, PartialEq)]
 enum Command<'a> {
     Window,
+    /// Only the icon beside the clock, until the user opens the window.
+    Quiet,
     Probe {
         serial: &'a str,
         duration: Duration,
@@ -51,6 +55,7 @@ enum Command<'a> {
 fn parse_args<'a>(args: &[&'a str]) -> Command<'a> {
     let command = match *args {
         [] => Some(Command::Window),
+        [startup::QUIET] => Some(Command::Quiet),
         ["--probe", serial, "--seconds", seconds] => {
             parse_probe(serial, seconds, ScreenMode::Mirror)
         }
@@ -78,8 +83,8 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let command = parse_args(&args);
-    if command == Command::Window {
-        return window();
+    if matches!(command, Command::Window | Command::Quiet) {
+        return window(command == Command::Quiet);
     }
     // To print where the command was typed. Fails when there is no such console, and then
     // there is nothing to print to unless the output is redirected, which works without it.
@@ -106,7 +111,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Command::Window | Command::Usage => {
+        Command::Window | Command::Quiet | Command::Usage => {
             eprintln!("{USAGE}");
             ExitCode::FAILURE
         }
@@ -127,15 +132,18 @@ fn probe(serial: &str, duration: Duration, mode: ScreenMode) -> ExitCode {
     }
 }
 
-fn window() -> ExitCode {
+fn window(quiet: bool) -> ExitCode {
     let Some(_instance) = Instance::claim(INSTANCE) else {
+        if quiet {
+            return ExitCode::SUCCESS;
+        }
         if ui::show_existing() {
             return ExitCode::SUCCESS;
         }
         show_message(ALREADY_RUNNING, MB_ICONINFORMATION);
         return ExitCode::FAILURE;
     };
-    let Err(e) = ui::run() else {
+    let Err(e) = ui::run(quiet) else {
         return ExitCode::SUCCESS;
     };
     show_message(&format!("เปิดหน้าต่างไม่ได้: {e}"), MB_ICONERROR);
@@ -177,6 +185,7 @@ mod tests {
     #[test]
     fn opens_the_window_without_arguments() {
         assert_eq!(parse_args(&[]), Command::Window);
+        assert_eq!(parse_args(&["--quiet"]), Command::Quiet);
         assert_eq!(parse_args(&["--get-adb"]), Command::GetAdb);
         assert_eq!(parse_args(&["--get-adb", "more"]), Command::Usage);
     }

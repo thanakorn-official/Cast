@@ -15,14 +15,14 @@ pub const BUTTON: f32 = 36.0;
 const ROUND: CornerRadius = CornerRadius::same(9);
 
 pub struct Colours {
-    sky: Color32,
-    field: Color32,
+    pub sky: Color32,
+    pub field: Color32,
     hover: Color32,
-    line: Color32,
-    ink: Color32,
+    pub line: Color32,
+    pub ink: Color32,
     pub ink_2: Color32,
-    stone_dark: Color32,
-    accent: Color32,
+    pub stone_dark: Color32,
+    pub accent: Color32,
     accent_ink: Color32,
     danger: Color32,
     danger_soft: Color32,
@@ -126,8 +126,55 @@ fn visuals(mut visuals: Visuals, colours: &Colours) -> Visuals {
     visuals
 }
 
+pub fn strong_family() -> FontFamily {
+    FontFamily::Name(STRONG.into())
+}
+
 pub fn strong(text: &str) -> RichText {
-    RichText::new(text).family(FontFamily::Name(STRONG.into()))
+    RichText::new(text).family(strong_family())
+}
+
+/// One of a few pages, of which one is open.
+pub fn tab(ui: &mut egui::Ui, is_open: bool, text: &str) -> bool {
+    let button = Button::new(text).selected(is_open);
+    ui.add(button).clicked() && !is_open
+}
+
+/// As high as the buttons beside it.
+pub fn field(ui: &mut egui::Ui, edit: egui::TextEdit<'_>) -> egui::Response {
+    let colours = colours(ui);
+    ui.scope(|ui| {
+        ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, colours.stone_dark);
+        ui.visuals_mut().selection.stroke = Stroke::new(2.0, colours.accent);
+        ui.visuals_mut().selection.bg_fill = colours.accent.gamma_multiply(0.35);
+        ui.visuals_mut().extreme_bg_color = colours.field;
+        ui.add(
+            edit.margin(Margin::symmetric(11, 0))
+                .min_size(vec2(0.0, BUTTON))
+                .align(egui::Align2::LEFT_CENTER),
+        )
+    })
+    .inner
+}
+
+/// An X that takes something away. `name` says what.
+pub fn close(ui: &mut egui::Ui, place: egui::Rect, name: &str) -> egui::Response {
+    let id = ui.scope_id().with(("close", name));
+    let response = ui.interact(place, id, Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+    let colours = colours(ui);
+    let painter = ui.painter();
+    if response.hovered() || response.has_focus() {
+        painter.rect_filled(place, ROUND, colours.hover);
+    }
+    let (middle, half) = (place.center(), 5.0);
+    let line = Stroke::new(1.8, colours.ink);
+    painter.line_segment([middle - vec2(half, half), middle + vec2(half, half)], line);
+    painter.line_segment(
+        [middle - vec2(half, -half), middle + vec2(half, -half)],
+        line,
+    );
+    response.on_hover_text(name)
 }
 
 /// The button for the one thing to do next.
