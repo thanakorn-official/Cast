@@ -5,10 +5,6 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use castnoah_share::layout::Layout;
-use castnoah_share::secret::{hex, unhex};
-use castnoah_share::wire::{Id, Message};
-
 use crate::session::ScreenMode;
 
 /// One line for each device: its serial number, a space, and one of the words in `MODES`.
@@ -18,83 +14,12 @@ pub struct Settings {
     modes: BTreeMap<String, ScreenMode>,
     when_alone: bool,
     keep_running: bool,
-    pcs: Pcs,
+    /// What Cast 0.6 kept for using one mouse on several PCs. Multi-Desk reads it when it is opened the first
+    /// time, so it stays as it is.
+    of_pcs: Vec<String>,
 }
 
-/// What belongs to using one mouse and keyboard on several PCs.
-#[derive(Clone, PartialEq, Debug)]
-pub struct Pcs {
-    pub on: bool,
-    /// Whether text that is copied on one PC can be pasted on the others.
-    pub shares_text: bool,
-    /// Which PC this is.
-    pub id: Option<Id>,
-    /// Sealed, so that nobody else can read it.
-    pub key: Option<String>,
-    /// Those that are not found by themselves.
-    pub addresses: Vec<String>,
-    pub layout: Layout,
-}
-
-impl Default for Pcs {
-    fn default() -> Pcs {
-        Pcs {
-            on: false,
-            shares_text: true,
-            id: None,
-            key: None,
-            addresses: Vec::new(),
-            layout: Layout::default(),
-        }
-    }
-}
-
-impl Pcs {
-    fn read(text: &str) -> Pcs {
-        let mut pcs = Pcs::default();
-        for (name, value) in text.lines().filter_map(|line| line.split_once(' ')) {
-            match name {
-                "pcs" => pcs.on = value == "on",
-                "pcs-text" => pcs.shares_text = value != "off",
-                "pcs-id" => pcs.id = unhex(value).and_then(|id| Some(Id(id.try_into().ok()?))),
-                "pcs-key" => pcs.key = Some(value.into()),
-                "pcs-address" => pcs.addresses.push(value.into()),
-                "pcs-layout" => {
-                    let message = unhex(value).and_then(|bytes| Message::decode(&bytes));
-                    if let Some(Message::Layout { rev, by, cells }) = message {
-                        pcs.layout = Layout { rev, by, cells };
-                    }
-                }
-                _ => {}
-            }
-        }
-        pcs
-    }
-
-    fn write(&self) -> String {
-        let mut text = String::new();
-        let mut line = |name: &str, value: &str| text += &format!("{name} {value}\n");
-        if self.on {
-            line("pcs", "on");
-        }
-        if !self.shares_text {
-            line("pcs-text", "off");
-        }
-        if let Some(id) = self.id {
-            line("pcs-id", &hex(&id.0));
-        }
-        if let Some(key) = &self.key {
-            line("pcs-key", key);
-        }
-        for address in &self.addresses {
-            line("pcs-address", address);
-        }
-        if !self.layout.cells.is_empty() {
-            line("pcs-layout", &hex(&self.layout.message().encode()));
-        }
-        text
-    }
-}
+const PCS_ON: &str = "pcs on";
 
 /// There if a device is not to show the desktop by itself when the PC has no monitor.
 const NOT_ALONE: &str = "without-monitor off";
@@ -122,7 +47,7 @@ impl Settings {
             modes: modes.collect(),
             when_alone: !text.lines().any(|line| line == NOT_ALONE),
             keep_running: !text.lines().any(|line| line == NOT_KEPT),
-            pcs: Pcs::read(&text),
+            of_pcs: text.lines().filter(is_of_pcs).map(Into::into).collect(),
         }
     }
 
@@ -148,13 +73,14 @@ impl Settings {
         self.save()
     }
 
-    pub fn pcs(&self) -> &Pcs {
-        &self.pcs
+    /// Whether this PC shared its mouse when that was a part of Cast.
+    pub fn shared_pcs(&self) -> bool {
+        self.of_pcs.iter().any(|line| line == PCS_ON)
     }
 
-    /// Like `set_mode`.
-    pub fn set_pcs(&mut self, pcs: Pcs) -> io::Result<()> {
-        self.pcs = pcs;
+    /// The key stays, in case Multi-Desk is installed later. Like `set_mode`.
+    pub fn forget_shared_pcs(&mut self) -> io::Result<()> {
+        self.of_pcs.retain(|line| line != PCS_ON);
         self.save()
     }
 
@@ -182,7 +108,9 @@ impl Settings {
         if !self.keep_running {
             text += &format!("{NOT_KEPT}\n");
         }
-        text += &self.pcs.write();
+        for line in &self.of_pcs {
+            text += &format!("{line}\n");
+        }
         for (serial, mode) in &self.modes {
             for (word, _) in MODES.iter().filter(|(_, m)| m == mode) {
                 text += &format!("{serial} {word}\n");
@@ -193,6 +121,17 @@ impl Settings {
         }
         fs::write(&self.path, text)
     }
+}
+
+fn is_of_pcs(line: &&str) -> bool {
+    *line == PCS_ON || line.starts_with("pcs-") && line.split(' ').count() == 2 && !is_mode(line)
+}
+
+/// A device may be called that too.
+fn is_mode(line: &str) -> bool {
+    MODES
+        .iter()
+        .any(|(word, _)| line.ends_with(&format!(" {word}")))
 }
 
 #[cfg(test)]
@@ -265,26 +204,22 @@ mod tests {
     }
 
     #[test]
-    fn remembers_the_other_pcs() {
+    fn what_multi_desk_takes_over_stays_as_it_is() {
         let folder = Folder::new("pcs");
         let mut settings = Settings::load(&folder.file());
-        assert_eq!(*settings.pcs(), Pcs::default());
-        let id = Id([0xab; 16]);
-        let mut layout = Layout::default();
-        layout.include(id, &[(id, "โต๊ะทำงาน".into())]);
-        let pcs = Pcs {
-            on: true,
-            shares_text: false,
-            id: Some(id),
-            key: Some("00ff".into()),
-            addresses: vec!["laptop".into(), "10.0.0.2:4000".into()],
-            layout,
-        };
-        settings.set_pcs(pcs.clone()).unwrap();
-        settings.set_mode("a", ScreenMode::Extend).unwrap();
-        let again = Settings::load(&folder.file());
-        assert_eq!(*again.pcs(), pcs);
-        assert!(again.mode("a") == ScreenMode::Extend && !again.knows("pcs"));
+        assert!(!settings.shared_pcs());
+        settings.set_mode("pcs-9", ScreenMode::Extend).unwrap();
+        let device = fs::read_to_string(folder.file()).unwrap();
+        let kept = "pcs on\npcs-id 0a\npcs-key 00ff\npcs-address 10.0.0.2:4000\npcs-layout 01\n";
+        fs::write(folder.file(), format!("{kept}{device}")).unwrap();
+        let mut settings = Settings::load(&folder.file());
+        assert!(settings.shared_pcs() && settings.mode("pcs-9") == ScreenMode::Extend);
+        settings.set_when_alone(false).unwrap();
+        let text = fs::read_to_string(folder.file()).unwrap();
+        assert!(text.contains(kept) && text.matches("pcs-9").count() == 1);
+        settings.forget_shared_pcs().unwrap();
+        let text = fs::read_to_string(folder.file()).unwrap();
+        assert!(!Settings::load(&folder.file()).shared_pcs() && text.contains("pcs-key 00ff\n"));
     }
 
     #[test]

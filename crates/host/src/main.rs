@@ -8,7 +8,6 @@
 
 mod alone;
 mod instance;
-mod pcs;
 mod probe;
 mod startup;
 mod theme;

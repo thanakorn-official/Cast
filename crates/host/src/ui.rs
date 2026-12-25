@@ -29,20 +29,19 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, w};
+use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::alone::{Alone, Step};
-use crate::pcs;
+use crate::startup;
 use crate::theme::{self, Stone};
 use crate::tray::{self, Mood, Tray};
 
 const TITLE: &str = "Cast";
 /// Between the edge of the window and what is in it.
 const MARGIN: i8 = 20;
-const DEVICES: &str = "อุปกรณ์ Android";
-const PCS: &str = "คอมเครื่องอื่น";
 const START: &str = "เริ่ม";
 const STOP: &str = "หยุด";
 /// After this, `adb` is downloaded again if that did not work.
@@ -73,9 +72,12 @@ const WHEN_ALONE: &str = "เมื่อคอมไม่มีจอ หร�
 /// Below the row of a device that is to be the only display.
 const MAIN_MEANS: &str = "ย้ายทุกหน้าต่างมาที่อุปกรณ์นี้ และปิดจออื่นไว้จนกว่าจะหยุดหรือถอดสาย";
 const KEEP_RUNNING: &str = "ปิดหน้าต่างแล้วยังทำงานต่อที่ไอคอนข้างนาฬิกา";
-const WINDOW: egui::Vec2 = vec2(720.0, 400.0);
-/// How high it is at least while the page about other PCs is open.
-const PCS_HEIGHT: f32 = 620.0;
+const STARTUP: &str = "เปิด Cast เองเมื่อเข้า Windows";
+const MOVED: &str = "การใช้เมาส์และคีย์บอร์ดกับคอมเครื่องอื่นย้ายไปอยู่ในโปรแกรม Multi-Desk แล้ว ติดตั้งแล้วเปิดครั้งแรก \
+    Key และผังเดิมจะตามไปเอง";
+const GET_MULTI_DESK: &str = "ไปหน้าดาวน์โหลด Multi-Desk";
+const MULTI_DESK: PCWSTR = w!("https://github.com/thanakorn-official/Multi-Desk/releases/latest");
+const WINDOW: egui::Vec2 = vec2(720.0, 380.0);
 /// The width of the card beside the clock, and its height at most.
 const CARD: egui::Vec2 = vec2(660.0, 460.0);
 /// The click on the icon that takes the focus from the card also arrives as a click.
@@ -867,11 +869,8 @@ struct App {
     shape: Shape,
     /// For how many more frames eframe may show a window that is to begin hidden.
     unseen: u8,
-    /// The page about other PCs is open, not the one about devices.
-    shows_pcs: bool,
-    /// How high the window was before that page was opened.
-    devices_height: f32,
-    pcs: pcs::Page,
+    /// Whether Windows opens Cast.
+    starts_itself: bool,
     hidden_at: Option<Instant>,
     /// How high everything in the window is.
     height: f32,
@@ -904,7 +903,7 @@ impl App {
         let (events, clicks) = mpsc::channel();
         let tray = Tray::start(events, ctx.clone());
         let is_hidden = quiet && tray.is_some();
-        let mut settings = Settings::load(&settings_path());
+        let settings = Settings::load(&settings_path());
         App {
             tray,
             clicks,
@@ -915,9 +914,7 @@ impl App {
                 Shape::Window
             },
             unseen: if quiet { 3 } else { 0 },
-            shows_pcs: false,
-            devices_height: WINDOW.y,
-            pcs: pcs::Page::new(&mut settings, ctx),
+            starts_itself: startup::is_on(),
             hidden_at: None,
             height: WINDOW.y,
             fetching: None,
@@ -1144,7 +1141,6 @@ impl App {
         if matches!(self.shape, Shape::Card { .. }) || self.shape == Shape::Hidden {
             ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
             ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
-            self.shows_pcs = false;
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(WINDOW));
             let place = work_area(RECT::default());
             let scale = ctx.pixels_per_point();
@@ -1161,21 +1157,6 @@ impl App {
         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
         ctx.request_repaint();
-    }
-
-    /// The page about other PCs is higher. Afterwards the window has the size that the user gave it.
-    fn make_room(&mut self, ctx: &egui::Context) {
-        let now = ctx.content_rect().size();
-        if self.shape != Shape::Window || ctx.input(|i| i.viewport().maximized == Some(true)) {
-            return;
-        }
-        let height = if self.shows_pcs {
-            self.devices_height = now.y;
-            now.y.max(PCS_HEIGHT)
-        } else {
-            self.devices_height
-        };
-        ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(now.x, height)));
     }
 
     /// Puts the card above the icon, as high as what is in it.
@@ -1253,8 +1234,7 @@ impl App {
         } else if self.adb_error.is_some() {
             (Mood::Problem, "Cast: มีปัญหา คลิกเพื่อดู".into())
         } else {
-            let pcs = self.pcs.says();
-            pcs.unwrap_or_else(|| (Mood::Quiet, TITLE.into()))
+            (Mood::Quiet, TITLE.into())
         }
     }
 
@@ -1301,8 +1281,42 @@ impl App {
         }
     }
 
+    fn show_startup(&mut self, ui: &mut egui::Ui) {
+        let mut on = self.starts_itself;
+        if self.shape == Shape::Window && theme::check(ui, &mut on, STARTUP) {
+            if let Err(e) = startup::set(on) {
+                eprintln!("cannot change what Windows opens: {e}");
+            }
+            self.starts_itself = startup::is_on();
+        }
+    }
+
+    /// Until Multi-Desk was opened once, or the user puts it away.
+    fn show_moved(&mut self, ui: &mut egui::Ui) {
+        if self.shape != Shape::Window || !self.settings.shared_pcs() || multi_desk_is_set_up() {
+            return;
+        }
+        let shown = ui.horizontal_top(|ui| {
+            ui.set_max_width(ui.available_width() - 40.0);
+            ui.add(Label::new(MOVED).wrap());
+        });
+        let corner = egui::pos2(ui.max_rect().right() - 28.0, shown.response.rect.top());
+        let place = egui::Rect::from_min_size(corner, egui::Vec2::splat(28.0));
+        if theme::close(ui, place, "ปิดข้อความนี้").clicked()
+            && let Err(e) = self.settings.forget_shared_pcs()
+        {
+            eprintln!("cannot save the settings: {e}");
+        }
+        ui.add_space(4.0);
+        if ui.button(GET_MULTI_DESK).clicked() {
+            unsafe { ShellExecuteW(None, w!("open"), MULTI_DESK, None, None, SW_SHOWNORMAL) };
+        }
+        ui.add_space(10.0);
+    }
+
     /// Returns what was pressed, and in the row of which device.
     fn show_devices(&mut self, ui: &mut egui::Ui, rows: &[Row]) -> Option<(Device, Action)> {
+        self.show_moved(ui);
         if let Some(error) = &self.adb_error {
             theme::problem(ui, error);
             ui.add_space(8.0);
@@ -1325,6 +1339,7 @@ impl App {
         self.show_driver(ui, rows);
         self.show_alone(ui);
         self.show_keep_running(ui);
+        self.show_startup(ui);
         clicked
     }
 
@@ -1408,9 +1423,18 @@ impl App {
     }
 }
 
+fn local_folder() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from)
+}
+
 fn settings_path() -> PathBuf {
-    let folder = std::env::var_os("LOCALAPPDATA").map_or_else(std::env::temp_dir, PathBuf::from);
-    folder.join("CastNoah").join("settings.txt")
+    local_folder().join("CastNoah").join("settings.txt")
+}
+
+/// It takes over what is in Cast's settings when it is opened the first time.
+fn multi_desk_is_set_up() -> bool {
+    let folder = local_folder().join("app.noah.multidesk");
+    folder.join("pcs.json").exists()
 }
 
 impl eframe::App for App {
@@ -1445,7 +1469,6 @@ impl eframe::App for App {
         }
         self.setup.watch();
         self.watch_sessions(ctx);
-        self.pcs.logic(&mut self.settings, ctx);
         self.watch_tray(ctx);
         let is_closed = ctx.input(|i| i.viewport().close_requested());
         let goes_on = self.tray.is_some() && self.settings.keep_running() && !self.quitting;
@@ -1487,20 +1510,7 @@ impl eframe::App for App {
             let shown = egui::ScrollArea::vertical()
                 .auto_shrink(false)
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        for (is_pcs, name) in [(false, DEVICES), (true, PCS)] {
-                            if theme::tab(ui, self.shows_pcs == is_pcs, name) {
-                                self.shows_pcs = is_pcs;
-                                self.make_room(ui.ctx());
-                            }
-                        }
-                    });
-                    ui.add_space(10.0);
-                    if self.shows_pcs {
-                        self.pcs.ui(ui, &mut self.settings);
-                    } else {
-                        clicked = self.show_devices(ui, &rows);
-                    }
+                    clicked = self.show_devices(ui, &rows);
                 });
             self.height = shown.content_size.y + 2.0 * f32::from(MARGIN);
         });
