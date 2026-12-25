@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 pub struct FrameGate {
     interval: Duration,
     next_seq: u32,
-    /// Sent and not yet acknowledged, oldest first.
-    in_flight: VecDeque<u32>,
+    /// Sent and not yet acknowledged, oldest first, and when.
+    in_flight: VecDeque<(u32, Instant)>,
     /// An offered image has not been sent yet.
     pending: bool,
     /// Earliest time for the next new image; `None` until the first one.
@@ -54,12 +54,13 @@ impl FrameGate {
     /// The device starts over: it gets the latest image at once, and what was in flight no
     /// longer counts. The numbering goes on, so that a late acknowledgement of an old
     /// frame cannot be mistaken for one of a new frame.
-    pub fn restart(&mut self) {
+    ///
+    /// From now on there are at most `fps` in a second.
+    pub fn restart(&mut self, fps: u32) {
         *self = Self {
-            interval: self.interval,
             next_seq: self.next_seq,
             pending: true,
-            ..Self::new(1)
+            ..Self::new(fps)
         };
     }
 
@@ -91,7 +92,7 @@ impl FrameGate {
         }
         let seq = self.next_seq;
         self.next_seq = seq.wrapping_add(1);
-        self.in_flight.push_back(seq);
+        self.in_flight.push_back((seq, now));
         Some(seq)
     }
 
@@ -100,9 +101,14 @@ impl FrameGate {
         self.keyframe
     }
 
+    /// When the oldest frame was sent that the device has not acknowledged.
+    pub fn waits_since(&self) -> Option<Instant> {
+        self.in_flight.front().map(|(_, at)| *at)
+    }
+
     /// The device received `seq`, and with it everything sent before.
     pub fn ack(&mut self, seq: u32) {
-        if let Some(i) = self.in_flight.iter().position(|&s| s == seq) {
+        if let Some(i) = self.in_flight.iter().position(|(s, _)| *s == seq) {
             self.in_flight.drain(..=i);
         }
     }
@@ -274,7 +280,7 @@ mod tests {
     #[test]
     fn restart_forgets_frames_in_flight_but_keeps_counting() {
         let (mut gate, last) = full_gate(Instant::now());
-        gate.restart();
+        gate.restart(60);
         // At once, although the slot after `last` has not come yet.
         let now = last + ms(1);
         assert_eq!(gate.poll(now), Some(3));

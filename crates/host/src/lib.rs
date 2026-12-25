@@ -1,10 +1,11 @@
-//! Windows side of CastNoah.
+//! Windows side of Cast.
 
 pub mod adb;
 mod alarm;
 pub mod annexb;
 pub mod asleep;
 pub mod capture;
+pub mod care;
 pub mod displays;
 pub mod encoder;
 pub mod fit;
@@ -12,6 +13,7 @@ pub mod gate;
 pub mod layout;
 pub mod patience;
 pub mod platform_tools;
+pub mod ports;
 mod screen;
 pub mod session;
 pub mod settings;

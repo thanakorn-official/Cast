@@ -5,7 +5,8 @@
 
 use std::fmt;
 use std::path::Path;
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
     ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, HANDLE, HWND, WAIT_OBJECT_0,
@@ -17,15 +18,19 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use windows::core::{HSTRING, Owned, PCWSTR, w};
 
-use crate::vdd::{self, RestartError, VddError};
+use crate::vdd::{self, RestartError, Unfitted, VddError};
 
 /// Its keys `0` to `4` hold one size each. Another program may have added some.
 const SIZES_KEY: &str = r"SOFTWARE\Parsec\vdd";
 const NAMES: [PCWSTR; 3] = [w!("width"), w!("height"), w!("hz")];
+/// For a size without a refresh rate.
 const HZ: u32 = 60;
+const RATES: std::ops::RangeInclusive<u32> = 30..=240;
 const SIDE: std::ops::RangeInclusive<u32> = 640..=4096;
 /// More than the other copy can take, unless Windows never answers it.
 const ADMIN_TIMEOUT: Duration = Duration::from_secs(60);
+/// For the window to end its session after the user has allowed the other copy.
+const RELEASE_TIMEOUT: Duration = Duration::from_secs(20);
 
 // Where something can fail, as in `Fault::step`.
 /// The window starts the other copy.
@@ -39,8 +44,11 @@ const RUN: u16 = 8;
 /// The window waits for the other copy.
 const WAIT: u16 = 9;
 
-/// Width, height and refresh rate of each additional size.
-type Slots = [Option<(u32, u32, u32)>; 5];
+/// Width, height and refresh rate.
+pub type Size = (u32, u32, u32);
+
+/// The additional ones.
+type Slots = [Option<Size>; 5];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FitError {
@@ -174,11 +182,11 @@ impl FitError {
     }
 }
 
-/// What can be done about black bars.
+/// What can be done about black bars, or about a display that is slower than the device.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Remedy {
     /// Adding this size.
-    Add((u32, u32)),
+    Add(Size),
     /// All places for additional sizes are taken.
     Full,
     /// Restarting the PC, perhaps: the driver was given this size before.
@@ -187,15 +195,16 @@ pub enum Remedy {
     Nothing,
 }
 
-/// For a device whose window has the size `window`.
-pub fn remedy(window: (u32, u32)) -> Remedy {
-    remedy_in(&read_slots(HKEY_LOCAL_MACHINE, SIZES_KEY), window)
+pub fn remedy(unfitted: Unfitted) -> Remedy {
+    remedy_in(&read_slots(HKEY_LOCAL_MACHINE, SIZES_KEY), unfitted)
 }
 
-fn remedy_in(slots: &windows::core::Result<Slots>, window: (u32, u32)) -> Remedy {
-    let (Ok(slots), Some(size)) = (slots, display_size(window)) else {
+fn remedy_in(slots: &windows::core::Result<Slots>, unfitted: Unfitted) -> Remedy {
+    let Unfitted { window, hz, .. } = unfitted;
+    let (Ok(slots), Some((width, height))) = (slots, display_size(window)) else {
         return Remedy::Nothing;
     };
+    let size = (width, height, hz.clamp(*RATES.start(), *RATES.end()));
     match choose_slots(slots, size) {
         None => Remedy::Full,
         Some(same) if same == *slots => Remedy::Registered,
@@ -211,27 +220,40 @@ fn display_size(window: (u32, u32)) -> Option<(u32, u32)> {
     (allowed(width) && allowed(height)).then_some((width, height))
 }
 
-/// Reads `<width>x<height>`, and accepts only what the driver may be given.
-pub fn parse_size(text: &str) -> Option<(u32, u32)> {
+/// Reads `<width>x<height>` or `<width>x<height>@<refresh rate>`, and accepts only what the
+/// driver may be given.
+pub fn parse_size(text: &str) -> Option<Size> {
     let number = |text: &str| {
         // `parse` would also accept a plus sign.
         let plain = text.bytes().all(|b| b.is_ascii_digit());
         plain.then(|| text.parse().ok())?
     };
+    let (text, hz) = match text.split_once('@') {
+        Some((text, hz)) => (text, number(hz)?),
+        None => (text, HZ),
+    };
     let (width, height) = text.split_once('x')?;
     let size = (number(width)?, number(height)?);
-    display_size(size).filter(|allowed| *allowed == size)
+    let is_allowed = display_size(size) == Some(size) && RATES.contains(&hz);
+    is_allowed.then_some((size.0, size.1, hz))
 }
 
-/// `current` with `wanted` in the first free place, or unchanged if it is there already.
-/// `None` if all places are taken.
-pub fn choose_slots(current: &Slots, wanted: (u32, u32)) -> Option<Slots> {
+/// `current` with `wanted` in the first free place, or unchanged if it is there already, at
+/// least as fast. A slower one of the same size is made faster, because the display would only
+/// ever use the faster one. `None` if all places are taken.
+pub fn choose_slots(current: &Slots, wanted: Size) -> Option<Slots> {
     let mut slots = *current;
-    let is_wanted = |slot: &(u32, u32, u32)| (slot.0, slot.1) == wanted;
-    if !slots.iter().flatten().any(is_wanted) {
-        let free = slots.iter_mut().find(|slot| slot.is_none())?;
-        *free = Some((wanted.0, wanted.1, HZ));
+    let has_size = |slot: &Size| (slot.0, slot.1) == (wanted.0, wanted.1);
+    if slots
+        .iter()
+        .flatten()
+        .any(|s| has_size(s) && s.2 >= wanted.2)
+    {
+        return Some(slots);
     }
+    let slower = slots.iter().position(|s| s.as_ref().is_some_and(has_size));
+    let place = slower.or_else(|| slots.iter().position(Option::is_none))?;
+    slots[place] = Some(wanted);
     Some(slots)
 }
 
@@ -283,13 +305,7 @@ fn read_number(key: HKEY, name: PCWSTR) -> windows::core::Result<u32> {
     Ok(number)
 }
 
-/// Fills a place that has no values.
-fn write_slot(
-    root: HKEY,
-    path: &str,
-    index: usize,
-    size: (u32, u32, u32),
-) -> windows::core::Result<()> {
+fn write_slot(root: HKEY, path: &str, index: usize, size: Size) -> windows::core::Result<()> {
     let path = HSTRING::from(format!(r"{path}\{index}"));
     let mut key = HKEY::default();
     unsafe {
@@ -324,14 +340,28 @@ fn write_slot(
 
 /// Adds `size` and restarts the driver, which takes administrator rights. Can take several
 /// seconds.
-pub fn add_size(size: (u32, u32)) -> Result<(), FitError> {
+pub fn add_size(size: Size) -> Result<(), FitError> {
     add_size_in(
         HKEY_LOCAL_MACHINE,
         SIZES_KEY,
         size,
-        check_driver,
+        wait_for_driver,
         vdd::restart,
     )
+}
+
+/// The window ends its session only after the user has allowed this copy, because the question
+/// may be on the display of that session.
+fn wait_for_driver() -> Result<(), FitError> {
+    let deadline = Instant::now() + RELEASE_TIMEOUT;
+    loop {
+        match check_driver() {
+            Err(FitError::InUse) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(100));
+            }
+            result => return result,
+        }
+    }
 }
 
 /// Whether the driver can be restarted without closing the display of another program.
@@ -358,7 +388,7 @@ fn check_driver() -> Result<(), FitError> {
 fn add_size_in(
     root: HKEY,
     path: &str,
-    size: (u32, u32),
+    size: Size,
     check_driver: impl FnOnce() -> Result<(), FitError>,
     restart: impl FnOnce() -> Result<(), RestartError>,
 ) -> Result<(), FitError> {
@@ -383,36 +413,47 @@ fn add_size_in(
     })
 }
 
-/// Has another copy of this program do `add_size`. Windows asks the user first, in front of
-/// the window `owner`. Returns when that copy has ended.
-pub fn add_size_as_admin(size: (u32, u32), owner: Option<HWND>) -> Result<(), FitError> {
+/// Another copy of this program that does `add_size`.
+pub struct Helper(Owned<HANDLE>);
+
+// SAFETY: any thread may use the handle of a process.
+unsafe impl Send for Helper {}
+
+impl Helper {
+    /// Returns when that copy has ended. It waits until the driver's displays are gone.
+    pub fn wait(self) -> Result<(), FitError> {
+        match exit_code(&self.0, ADMIN_TIMEOUT)? {
+            0 => Ok(()),
+            code => Err(FitError::from_exit_code(code)),
+        }
+    }
+}
+
+/// Windows asks the user first, in front of the window `owner`. Returns when they have
+/// answered.
+pub fn ask_admin(size: Size, owner: Option<HWND>) -> Result<Helper, FitError> {
     let program = std::env::current_exe().map_err(|e| {
         let code = e.raw_os_error().unwrap_or_default();
         FitError::Failed(Fault::new(START, code as u32))
     })?;
-    let arguments = format!("--fit-display {}x{}", size.0, size.1);
-    match run(w!("runas"), &program, &arguments, owner, ADMIN_TIMEOUT)? {
-        0 => Ok(()),
-        code => Err(FitError::from_exit_code(code)),
-    }
+    let arguments = format!("--fit-display {}x{}@{}", size.0, size.1, size.2);
+    launch(w!("runas"), &program, &arguments, owner).map(Helper)
 }
 
-/// Runs `program` and waits for its exit code. When the time is up, only the restart of the
-/// driver can be what takes so long.
-fn run(
+fn cannot_run(e: windows::core::Error) -> FitError {
+    if e.code() == ERROR_CANCELLED.to_hresult() {
+        return FitError::Declined;
+    }
+    eprintln!("cannot run another program: {e}");
+    FitError::Failed(Fault::windows(START, &e))
+}
+
+fn launch(
     verb: PCWSTR,
     program: &Path,
     arguments: &str,
     owner: Option<HWND>,
-    timeout: Duration,
-) -> Result<u32, FitError> {
-    let failed = |e: windows::core::Error| {
-        if e.code() == ERROR_CANCELLED.to_hresult() {
-            return FitError::Declined;
-        }
-        eprintln!("cannot run {}: {e}", program.display());
-        FitError::Failed(Fault::windows(START, &e))
-    };
+) -> Result<Owned<HANDLE>, FitError> {
     let (file, parameters) = (HSTRING::from(program), HSTRING::from(arguments));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
@@ -434,18 +475,22 @@ fn run(
         }
         started
     };
-    started.map_err(failed)?;
+    started.map_err(cannot_run)?;
     if info.hProcess.is_invalid() {
         return Err(FitError::Failed(Fault::new(START, 0)));
     }
     // SAFETY: the handle is new, and nobody else closes it.
-    let process: Owned<HANDLE> = unsafe { Owned::new(info.hProcess) };
-    let waited = unsafe { WaitForSingleObject(*process, timeout.as_millis() as u32) };
+    Ok(unsafe { Owned::new(info.hProcess) })
+}
+
+/// When the time is up, only the restart of the driver can be what takes so long.
+fn exit_code(process: &Owned<HANDLE>, timeout: Duration) -> Result<u32, FitError> {
+    let waited = unsafe { WaitForSingleObject(**process, timeout.as_millis() as u32) };
     if waited != WAIT_OBJECT_0 {
         return Err(FitError::NotRestarted(Fault::new(WAIT, waited.0)));
     }
     let mut code = 0;
-    unsafe { GetExitCodeProcess(*process, &mut code) }.map_err(failed)?;
+    unsafe { GetExitCodeProcess(**process, &mut code) }.map_err(cannot_run)?;
     Ok(code)
 }
 
@@ -456,7 +501,7 @@ mod tests {
 
     use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
 
-    const SIZE: (u32, u32) = (1528, 720);
+    const SIZE: Size = (1528, 720, 60);
     const OTHER: Option<(u32, u32, u32)> = Some((1234, 566, 75));
 
     #[test]
@@ -474,13 +519,25 @@ mod tests {
 
     #[test]
     fn a_size_that_is_there_already_changes_nothing() {
-        // With any refresh rate, because the display takes the one closest to 60.
+        // Or a faster one, which the display can use as well.
         for hz in [60, 144] {
             let there = [None, OTHER, Some((1528, 720, hz)), None, None];
             assert_eq!(choose_slots(&there, SIZE), Some(there));
         }
         let full = [OTHER, OTHER, OTHER, OTHER, Some((1528, 720, 60))];
         assert_eq!(choose_slots(&full, SIZE), Some(full));
+    }
+
+    /// Otherwise a phone with 90 Hz would stay at the 60 that an older version has written.
+    #[test]
+    fn a_size_that_is_too_slow_is_made_faster_in_its_place() {
+        let slow = Some((1528, 720, 60));
+        let fast = Some((1528, 720, 90));
+        for others in [None, OTHER] {
+            let there = [others, slow, others, others, others];
+            let better = [others, fast, others, others, others];
+            assert_eq!(choose_slots(&there, (1528, 720, 90)), Some(better));
+        }
     }
 
     #[test]
@@ -492,8 +549,9 @@ mod tests {
 
     #[test]
     fn accepts_only_two_plain_numbers_in_range() {
-        assert_eq!(parse_size("1528x720"), Some((1528, 720)));
-        assert_eq!(parse_size("4096x640"), Some((4096, 640)));
+        assert_eq!(parse_size("1528x720"), Some((1528, 720, 60)));
+        assert_eq!(parse_size("4096x640"), Some((4096, 640, 60)));
+        assert_eq!(parse_size("2400x1080@90"), Some((2400, 1080, 90)));
         for wrong in [
             "0x0",
             "99999x10",
@@ -516,6 +574,11 @@ mod tests {
             "1527x720",
             "1528x719",
             "720x1528",
+            "1528x720@",
+            "1528x720@0",
+            "1528x720@9000",
+            "1528x720@+90",
+            "@90",
             "๑๕๒๘x๗๒๐",
         ] {
             assert_eq!(parse_size(wrong), None, "{wrong:?}");
@@ -525,16 +588,29 @@ mod tests {
     #[test]
     fn offers_a_size_only_if_that_can_help() {
         let free = Ok([OTHER, None, None, None, None]);
-        assert_eq!(remedy_in(&free, (1528, 720)), Remedy::Add(SIZE));
+        let remedy = |slots: &_, window| {
+            let (hz, bars) = (60, true);
+            remedy_in(slots, Unfitted { window, hz, bars })
+        };
+        let window = (1528, 720);
+        assert_eq!(remedy(&free, window), Remedy::Add(SIZE));
         // The driver's sizes are all wider than high.
-        assert_eq!(remedy_in(&free, (720, 1528)), Remedy::Add(SIZE));
-        assert_eq!(remedy_in(&free, (480, 800)), Remedy::Nothing);
+        assert_eq!(remedy(&free, (720, 1528)), Remedy::Add(SIZE));
+        assert_eq!(remedy(&free, (480, 800)), Remedy::Nothing);
 
         let there = Ok([OTHER, Some((1528, 720, 60)), None, None, None]);
-        assert_eq!(remedy_in(&there, (720, 1528)), Remedy::Registered);
-        assert_eq!(remedy_in(&Ok([OTHER; 5]), SIZE), Remedy::Full);
+        assert_eq!(remedy(&there, (720, 1528)), Remedy::Registered);
+        assert_eq!(remedy(&Ok([OTHER; 5]), window), Remedy::Full);
         let unreadable = Err(ERROR_CANCELLED.into());
-        assert_eq!(remedy_in(&unreadable, SIZE), Remedy::Nothing);
+        assert_eq!(remedy(&unreadable, window), Remedy::Nothing);
+
+        // It is there, but slower than the device.
+        let faster = Unfitted {
+            window,
+            hz: 90,
+            bars: false,
+        };
+        assert_eq!(remedy_in(&there, faster), Remedy::Add((1528, 720, 90)));
     }
 
     #[test]
@@ -753,7 +829,8 @@ mod tests {
     fn returns_the_exit_code_of_a_program() {
         let windows = std::env::var_os("WINDIR").unwrap();
         let cmd = Path::new(&windows).join(r"System32\cmd.exe");
-        let exit = |arguments, timeout| run(w!("open"), &cmd, arguments, None, timeout);
+        let exit =
+            |arguments, timeout| exit_code(&launch(w!("open"), &cmd, arguments, None)?, timeout);
         let long = Duration::from_secs(20);
         assert_eq!(exit("/c exit 12", long), Ok(12));
         assert_eq!(exit("/c exit 0", long), Ok(0));
@@ -766,8 +843,8 @@ mod tests {
         let timeout = Fault::new(WAIT, 258);
         assert_eq!(slow, Err(FitError::NotRestarted(timeout)));
 
-        let missing = run(w!("open"), Path::new(r"C:\no such.exe"), "", None, long);
+        let missing = launch(w!("open"), Path::new(r"C:\no such.exe"), "", None);
         let not_found = Fault::new(START, 2);
-        assert_eq!(missing, Err(FitError::Failed(not_found)));
+        assert_eq!(missing.err(), Some(FitError::Failed(not_found)));
     }
 }

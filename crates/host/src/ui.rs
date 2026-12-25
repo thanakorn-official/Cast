@@ -13,9 +13,11 @@ use std::time::{Duration, Instant};
 
 use castnoah_host::adb::{Adb, AdbError, Device, DeviceState};
 use castnoah_host::asleep::are_asleep;
+use castnoah_host::care::{Care, Chore, DECK_PORT};
 use castnoah_host::displays::has_monitor;
 use castnoah_host::fit::{self, FitError, Remedy};
 use castnoah_host::platform_tools;
+use castnoah_host::ports::{Door, is_listened_on};
 use castnoah_host::session::{ScreenMode, Session, SessionState, apk_dir};
 use castnoah_host::settings::Settings;
 use castnoah_host::stats::StatsSnapshot;
@@ -34,7 +36,7 @@ use crate::alone::{Alone, Step};
 use crate::theme::{self, Stone};
 use crate::tray::{self, Mood, Tray};
 
-const TITLE: &str = "CastNoah";
+const TITLE: &str = "Cast";
 /// Between the edge of the window and what is in it.
 const MARGIN: i8 = 20;
 const START: &str = "เริ่ม";
@@ -54,24 +56,30 @@ const NO_DEVICE: &str = "เสียบสาย USB และเปิด USB 
 /// capturing it.
 const OPENING_EXTENDED: &str = "กำลังเชื่อมต่อและเปิดจอเสริม ปกติไม่เกิน 10 วินาที บางครั้งอาจถึง 1 นาที…";
 const BLACK_BARS: &str = "มีแถบดำ เพราะยังไม่มีขนาดจอที่พอดี";
+const TOO_SLOW: &str = "จอเสมือนยังช้ากว่าจออุปกรณ์ ปรับแล้วภาพจะลื่นเท่าที่อุปกรณ์แสดงได้";
 /// The driver was given the size before.
 const REGISTERED: &str = "เพิ่มขนาดไว้แล้ว แต่ไดรเวอร์ยังไม่ใช้ รีสตาร์ตคอมหนึ่งครั้ง \
     (เลือก Restart ไม่ใช่ปิดแล้วเปิด) ถ้ายังมีแถบดำ แปลว่าไดรเวอร์ไม่รับขนาดนี้ ใช้ต่อได้ตามปกติ";
 const NO_REMEDY: &str = "มีแถบดำ เพราะไดรเวอร์ไม่มีขนาดที่พอดี ใช้ต่อได้ตามปกติ";
-const ONE_EXTENDS: &str = "จอเสริมใช้ได้ทีละเครื่อง เลือก \"แสดงซ้ำ\" หรือหยุดอีกเครื่องก่อน";
+const ONE_EXTENDS: &str = "จอเสริมและจอหลักใช้ได้ทีละเครื่อง เลือก \"แสดงซ้ำ\" หรือหยุดอีกเครื่องก่อน";
+const OFFLINE: &str = "อุปกรณ์ไม่ตอบสนอง กำลังเชื่อมใหม่ให้เอง ถ้านานเกินครึ่งนาทีให้ถอดสายแล้วเสียบใหม่";
 const UNPLUGGED: &str = "สายหลุด เสียบกลับแล้วจะแสดงต่อเอง";
-const WHEN_ALONE: &str = "เมื่อคอมไม่มีจอ ให้แสดงบนอุปกรณ์เอง";
+const WHEN_ALONE: &str = "เมื่อคอมไม่มีจอ หรือเสียบเครื่องที่เลือก \"จอหลัก\" ไว้ ให้แสดงบนอุปกรณ์เอง";
+/// Below the row of a device that is to be the only display.
+const MAIN_MEANS: &str = "ย้ายทุกหน้าต่างมาที่อุปกรณ์นี้ และปิดจออื่นไว้จนกว่าจะหยุดหรือถอดสาย";
 const KEEP_RUNNING: &str = "ปิดหน้าต่างแล้วยังทำงานต่อที่ไอคอนข้างนาฬิกา";
-const WINDOW: egui::Vec2 = vec2(640.0, 330.0);
+const WINDOW: egui::Vec2 = vec2(720.0, 340.0);
 /// The width of the card beside the clock, and its height at most.
-const CARD: egui::Vec2 = vec2(580.0, 460.0);
+const CARD: egui::Vec2 = vec2(660.0, 460.0);
 /// The click on the icon that takes the focus from the card also arrives as a click.
 const SAME_CLICK: Duration = Duration::from_millis(350);
 const FIT: &str = "ปรับให้พอดีจอ";
-const FITTING: &str = "กำลังปรับขนาดจอ ถ้า Windows ถามว่าจะอนุญาตหรือไม่ ให้กด \"ใช่\"";
-const MODES: [(ScreenMode, &str); 2] = [
+const FITTING: &str =
+    "กำลังปรับขนาดจอ ถ้า Windows ถามว่าจะอนุญาตหรือไม่ ให้กด \"ใช่\" ภาพจะหายไปครู่เดียวแล้วกลับมาเอง";
+const MODES: [(ScreenMode, &str); 3] = [
     (ScreenMode::Mirror, "แสดงซ้ำ"),
     (ScreenMode::Extend, "จอเสริม"),
+    (ScreenMode::Main, "จอหลัก"),
 ];
 
 /// Opens the window, and returns when it has closed.
@@ -81,7 +89,7 @@ pub fn run() -> eframe::Result {
             .with_title(TITLE)
             .with_icon(theme::icon().unwrap_or_default())
             .with_inner_size(WINDOW)
-            .with_min_inner_size([560.0, 160.0]),
+            .with_min_inner_size([640.0, 160.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -134,12 +142,12 @@ pub fn status_text(d: &Device, s: Option<&SessionState>) -> String {
     let text = match s {
         Some(SessionState::Connecting) => "กำลังเชื่อมต่อ…",
         Some(SessionState::Streaming) => "กำลังแสดง",
-        Some(SessionState::Paused) => "พักอยู่ เปิด CastNoah จากหน้าแอปล่าสุดบนอุปกรณ์เพื่อแสดงต่อ",
+        Some(SessionState::Paused) => "พักอยู่ เปิด Cast จากหน้าแอปล่าสุดบนอุปกรณ์เพื่อแสดงต่อ",
         Some(SessionState::Ended(Some(message))) => message,
         Some(SessionState::Ended(None)) | None => match d.state {
             DeviceState::Ready => "พร้อม",
             DeviceState::Unauthorized => "กดอนุญาต USB debugging บนหน้าจออุปกรณ์",
-            DeviceState::Offline => "อุปกรณ์ไม่ตอบสนอง ลองถอดสายแล้วเสียบใหม่",
+            DeviceState::Offline => OFFLINE,
         },
     };
     text.into()
@@ -165,7 +173,7 @@ struct View {
     /// About black bars, below the status.
     bars: Option<String>,
     /// The size that the button below that adds. Without one, there is no button.
-    fit: Option<(u32, u32)>,
+    fit: Option<fit::Size>,
     mode: ScreenMode,
     can_choose: bool,
     /// What the main button says, and whether it can be pressed.
@@ -189,32 +197,35 @@ enum Action {
     /// The main button.
     StartOrStop,
     Choose(ScreenMode),
-    Fit((u32, u32)),
+    Fit(fit::Size),
 }
 
 /// The row of a session. `note` says why the display was not fitted before, and `remedy` is
-/// there while the display does not fit.
+/// there while the display does not suit the device: there are black bars, or it is too slow.
 fn running_view(
     device: &Device,
     mode: ScreenMode,
     note: Option<&str>,
     state: &SessionState,
     stats: StatsSnapshot,
-    remedy: Option<Remedy>,
+    remedy: Option<(Remedy, bool)>,
 ) -> View {
     let status = match state {
         SessionState::Streaming => streaming_text(stats),
-        SessionState::Connecting if mode == ScreenMode::Extend => OPENING_EXTENDED.into(),
+        SessionState::Connecting if mode.adds_display() => OPENING_EXTENDED.into(),
         state => status_text(device, Some(state)),
     };
     let remedy = remedy.filter(|_| *state == SessionState::Streaming);
     let bars = match remedy {
-        Some(Remedy::Full) => Some(FitError::Full.to_string()),
-        Some(remedy) => {
+        // Nothing can be done about it, and it hardly shows.
+        Some((Remedy::Full | Remedy::Registered | Remedy::Nothing, false)) => None,
+        Some((Remedy::Full, _)) => Some(FitError::Full.to_string()),
+        Some((remedy, bars)) => {
             let text = match remedy {
                 Remedy::Registered => REGISTERED,
                 Remedy::Nothing => NO_REMEDY,
-                _ => BLACK_BARS,
+                _ if bars => BLACK_BARS,
+                _ => TOO_SLOW,
             };
             Some(note.unwrap_or(text).into())
         }
@@ -226,7 +237,7 @@ fn running_view(
         status,
         bars,
         fit: match remedy {
-            Some(Remedy::Add(size)) => Some(size),
+            Some((Remedy::Add(size), _)) => Some(size),
             _ => None,
         },
         mode,
@@ -304,14 +315,28 @@ fn alone_text(on: bool, pc: Pc, showing: Option<&str>) -> Option<String> {
 
 /// The devices to show the desktop on by itself, the best one first: `last` showed it last, and
 /// for the others the user may have chosen something before.
-fn candidates<'a>(listed: &'a [Device], settings: &Settings, last: Option<&str>) -> Vec<&'a str> {
+///
+/// Beside a monitor, these are only the devices that the user has made the main display.
+fn candidates<'a>(
+    listed: &'a [Device],
+    settings: &Settings,
+    last: Option<&str>,
+    has_monitor: bool,
+) -> Vec<&'a str> {
     let ready = listed.iter().filter(|d| d.state == DeviceState::Ready);
+    let ready = ready.filter(|d| !has_monitor || settings.mode(&d.serial) == ScreenMode::Main);
     let mut ready: Vec<_> = ready.collect();
     ready.sort_by_key(|d| {
         let is_last = last == Some(&*d.serial);
         (!is_last, !settings.knows(&d.serial), &d.model, &d.serial)
     });
     ready.into_iter().map(|d| &*d.serial).collect()
+}
+
+/// A device that the user has made the main display takes the place of whatever is connected:
+/// that may be broken, or a screen that Windows only believes to be there.
+fn counted(monitor: Option<bool>, has_main: bool) -> Option<bool> {
+    monitor.map(|there| there && !has_main)
 }
 
 /// `adb` writes the spaces of a name as underscores.
@@ -422,7 +447,7 @@ enum WhyNot {
 
 /// `running` are the devices that have a session, including one that is ending.
 fn why_not(serial: &str, mode: ScreenMode, running: &[(&str, ScreenMode)]) -> Option<WhyNot> {
-    let extends = |mode| mode == ScreenMode::Extend;
+    let extends = ScreenMode::adds_display;
     if running.iter().any(|(other, _)| *other == serial) {
         Some(WhyNot::Runs)
     } else if extends(mode) && running.iter().any(|(_, other)| extends(*other)) {
@@ -441,9 +466,9 @@ struct How {
 }
 
 impl How {
-    /// There is nothing to mirror then.
+    /// There is nothing to mirror then, and what Windows still draws on nobody can see.
     const ALONE: How = How {
-        mode: ScreenMode::Extend,
+        mode: ScreenMode::Main,
         alone: true,
     };
 }
@@ -511,10 +536,32 @@ fn scan(ctx: egui::Context) -> Receiver<Scan> {
     thread::spawn(move || {
         let mut last = None;
         let mut fetched = None;
+        let mut care = Care::default();
+        // Whether `adb` has answered since Deck was seen to listen, or since the beginning.
+        let mut settled = false;
         loop {
+            let listens = is_listened_on(DECK_PORT);
+            let is_dead = listens == Some(false);
+            let open_door = || is_dead.then(|| Door::open(DECK_PORT)).flatten();
+            // Not all the time, because Deck needs the port when it begins.
+            let mut door = if settled { None } else { open_door() };
             // Looked for each time, so that installing it later is enough.
-            let found = match Adb::locate().and_then(|adb| adb.devices()) {
-                Ok(devices) => Scan::Devices(devices),
+            let listed = Adb::locate().and_then(|adb| Ok((adb.devices()?, adb)));
+            let found = match listed {
+                Ok((devices, adb)) => {
+                    let chores = care.next(&devices, listens, Instant::now());
+                    if !chores.is_empty() && door.is_none() {
+                        door = open_door();
+                    }
+                    for chore in chores {
+                        // Usually there is no such link, which is an error to `adb`.
+                        _ = match chore {
+                            Chore::Unlink(serial) => adb.remove_reverse(&serial, DECK_PORT),
+                            Chore::Reconnect => adb.reconnect_offline(),
+                        };
+                    }
+                    Scan::Devices(devices)
+                }
                 Err(AdbError::NotFound) => {
                     if fetched.is_some_and(|at: Instant| at.elapsed() < FETCH_AGAIN) {
                         thread::sleep(SCAN_EVERY);
@@ -533,6 +580,8 @@ fn scan(ctx: egui::Context) -> Receiver<Scan> {
                 }
                 Err(e) => Scan::Failed(e.to_string()),
             };
+            settled = is_dead && matches!(found, Scan::Devices(_));
+            drop(door);
             if last.as_ref() != Some(&found) || fetched.is_some() {
                 if sender.send(found.clone()).is_err() {
                     break;
@@ -601,12 +650,16 @@ enum Phase {
     },
     /// Being dropped on another thread, which can take as long as a call of `adb`.
     Ending(JoinHandle<()>),
-    /// The same, and then the display is fitted unless `cancel` is set by then.
+    /// Windows asks whether the display may be fitted, and then the same, unless `cancel` is set
+    /// by then.
     Fitting {
-        thread: JoinHandle<Result<(), FitError>>,
+        thread: JoinHandle<Fitted>,
         cancel: Arc<AtomicBool>,
     },
 }
+
+/// What came of fitting, and the session if it goes on.
+type Fitted = (Option<Session>, Result<(), FitError>);
 
 impl Active {
     fn end(self, ctx: &egui::Context) -> Active {
@@ -627,8 +680,9 @@ impl Active {
         Active { phase, ..self }
     }
 
-    /// Ends the session, and has the driver learn `size`.
-    fn fit(self, size: (u32, u32), ctx: &egui::Context) -> Active {
+    /// Has the driver learn `size`. The session ends only once the user has allowed that: the
+    /// question may be on its display, and there may be no other one.
+    fn fit(self, size: fit::Size, ctx: &egui::Context) -> Active {
         let Phase::Running { session, .. } = self.phase else {
             return self;
         };
@@ -636,15 +690,24 @@ impl Active {
         let thread = thread::spawn({
             let (ctx, cancel) = (ctx.clone(), cancel.clone());
             move || {
-                // The driver closes the display when it restarts.
-                drop(session);
-                let result = if cancel.load(SeqCst) {
-                    Err(FitError::Declined)
+                let fitted = if cancel.load(SeqCst) {
+                    (None, Err(FitError::Declined))
                 } else {
-                    fit::add_size_as_admin(size, find_window())
+                    match fit::ask_admin(size, find_window()) {
+                        Ok(helper) => {
+                            // The driver closes the display when it restarts.
+                            drop(session);
+                            (None, helper.wait())
+                        }
+                        Err(e) if cancel.load(SeqCst) => {
+                            drop(session);
+                            (None, Err(e))
+                        }
+                        Err(e) => (Some(session), Err(e)),
+                    }
                 };
                 ctx.request_repaint();
-                result
+                fitted
             }
         });
         Active {
@@ -827,6 +890,11 @@ impl App {
                 if let Err(e) = self.settings.set_mode(serial, mode) {
                     eprintln!("cannot save the settings: {e}");
                 }
+                // The user presses the button when they are ready. By itself this begins only
+                // when the device is plugged in the next time.
+                if self.pc.monitor != Some(false) {
+                    self.alone.decline();
+                }
             }
             Action::Fit(size) => {
                 // Without one, the session has just ended.
@@ -913,18 +981,23 @@ impl App {
         }
         let is_wanted = self.settings.when_alone() && self.pc.has_driver && !self.closing;
         let listed = if is_wanted { &*self.roster.listed } else { &[] };
-        let ready = candidates(listed, &self.settings, self.last.as_deref());
+        let has_monitor = self.pc.monitor != Some(false);
+        let ready = candidates(listed, &self.settings, self.last.as_deref(), has_monitor);
         let is_showing = !self.active.is_empty();
-        let step = self
-            .alone
-            .next(self.pc.monitor, is_showing, &ready, Instant::now());
+        let monitor = counted(self.pc.monitor, has_monitor && !ready.is_empty());
+        let step = self.alone.next(monitor, is_showing, &ready, Instant::now());
         match step {
             Some(Step::Show(serial)) => {
                 // Another device takes the place of one that was unplugged.
                 self.waiting.retain(|resume| !resume.how.alone);
                 let device = self.roster.listed.iter().find(|d| d.serial == serial);
                 if let Some(device) = device.cloned() {
-                    self.start(device, How::ALONE, None);
+                    let how = if has_monitor {
+                        self.chosen(&serial)
+                    } else {
+                        How::ALONE
+                    };
+                    self.start(device, how, None);
                 }
             }
             Some(Step::Stop) => {
@@ -937,7 +1010,7 @@ impl App {
             }
             None => {}
         }
-        if self.pc.monitor == Some(false) {
+        if monitor == Some(false) {
             // Time alone can be a reason to start.
             ctx.request_repaint_after(LOOK_EVERY);
         }
@@ -977,7 +1050,7 @@ impl App {
         let size = vec2(CARD.x, self.height.clamp(120.0, CARD.y));
         let pixels = ((size.x * scale) as i32, (size.y * scale) as i32);
         let (x, y) = card_place(icon, work_area(icon), pixels, (12.0 * scale) as i32);
-        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(vec2(560.0, 120.0)));
+        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(vec2(640.0, 120.0)));
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
         let place = egui::pos2(x as f32 / scale, y as f32 / scale);
         ctx.send_viewport_cmd(ViewportCommand::OuterPosition(place));
@@ -1044,7 +1117,7 @@ impl App {
         if !names.is_empty() {
             (Mood::Showing, format!("กำลังแสดงบน {}", names.join(", ")))
         } else if self.adb_error.is_some() {
-            (Mood::Problem, "CastNoah: มีปัญหา คลิกเพื่อดู".into())
+            (Mood::Problem, "Cast: มีปัญหา คลิกเพื่อดู".into())
         } else {
             (Mood::Quiet, TITLE.into())
         }
@@ -1088,7 +1161,17 @@ impl App {
         else {
             return;
         };
-        let result = thread.join().unwrap_or(Err(FitError::PANICKED));
+        let (session, result) = thread.join().unwrap_or((None, Err(FitError::PANICKED)));
+        if let (Some(session), false) = (session, self.closing) {
+            // Nothing has happened, so the picture was never gone.
+            let note = result.err().map(|e| e.to_string());
+            self.active.push(Active {
+                device,
+                how,
+                phase: Phase::Running { session, note },
+            });
+            return;
+        }
         match after_fit(result, self.closing) {
             AfterFit::Start(note) => self.start(device, how, note),
             AfterFit::Say(text) => {
@@ -1111,7 +1194,7 @@ impl App {
                 note.as_deref(),
                 &session.state(),
                 session.stats(),
-                session.unfitted().map(fit::remedy),
+                session.unfitted().map(|u| (fit::remedy(u), u.bars)),
             );
         }
         let waiting = self.waiting.iter().find(|r| r.device.serial == *serial);
@@ -1134,9 +1217,10 @@ impl App {
                 (status_text(&row.device, ended.as_ref()), START)
             }
         };
+        let explains = mode == ScreenMode::Main && phase.is_none() && is_ready;
         View {
             status,
-            bars: None,
+            bars: explains.then(|| MAIN_MEANS.into()),
             fit: None,
             mode,
             can_choose: phase.is_none(),
@@ -1273,10 +1357,13 @@ fn show_rows(
     clicked
 }
 
-/// Name, status, mode and button. The last two keep their place however long the texts are.
+/// Name, status, mode and button. Texts that are too long for the space between go below, over the whole
+/// width: Thai has no spaces between words, and a narrow column would break them anywhere.
 fn show_row(ui: &mut egui::Ui, name: &str, view: &View) -> Option<Action> {
     const BUTTON: egui::Vec2 = vec2(104.0, theme::BUTTON);
     let mut action = None;
+    let mut below = false;
+    let mut indent = 0.0;
     ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
         // Puts the first line of text level with the middle of the button.
         let top = (BUTTON.y - ui.text_style_height(&TextStyle::Body)).max(0.0) / 2.0;
@@ -1297,17 +1384,37 @@ fn show_row(ui: &mut egui::Ui, name: &str, view: &View) -> Option<Action> {
             action = Some(Action::Choose(mode));
         }
         ui.with_layout(Layout::left_to_right(Align::TOP), |ui| {
+            let left = ui.cursor().left();
             theme::stone(ui, view.stone());
             ui.add_space(2.0);
+            indent = ui.cursor().left() - left;
             // Narrower in a narrow window, which leaves room for the status.
             let name_width = (ui.available_width() * 0.35).min(140.0);
             show_column(ui, name_width, |ui| {
                 ui.add_space(top);
                 ui.add(Label::new(theme::strong(name)).wrap());
             });
+            let width = ui.available_width();
+            let font = TextStyle::Body.resolve(ui.style());
+            let status =
+                ui.painter()
+                    .layout_no_wrap(view.status.clone(), font, egui::Color32::PLACEHOLDER);
+            below = status.size().x > width;
+            if !below {
+                show_column(ui, width, |ui| {
+                    ui.add_space(top);
+                    ui.add(Label::new(&view.status).wrap());
+                });
+            }
+        });
+    });
+    if below || view.bars.is_some() || view.fit.is_some() {
+        ui.horizontal_top(|ui| {
+            ui.add_space(indent);
             show_column(ui, ui.available_width(), |ui| {
-                ui.add_space(top);
-                ui.add(Label::new(&view.status).wrap());
+                if below {
+                    ui.add(Label::new(&view.status).wrap());
+                }
                 if let Some(bars) = &view.bars {
                     let hint = egui::RichText::new(bars).color(theme::colours(ui).ink_2);
                     ui.add(Label::new(hint).wrap());
@@ -1319,7 +1426,7 @@ fn show_row(ui: &mut egui::Ui, name: &str, view: &View) -> Option<Action> {
                 }
             });
         });
-    });
+    }
     action
 }
 
@@ -1405,10 +1512,7 @@ mod tests {
             text(DeviceState::Unauthorized),
             "กดอนุญาต USB debugging บนหน้าจออุปกรณ์"
         );
-        assert_eq!(
-            text(DeviceState::Offline),
-            "อุปกรณ์ไม่ตอบสนอง ลองถอดสายแล้วเสียบใหม่"
-        );
+        assert_eq!(text(DeviceState::Offline), OFFLINE);
         assert_eq!(text(DeviceState::Ready), "พร้อม");
     }
 
@@ -1419,7 +1523,7 @@ mod tests {
         assert_eq!(text(SessionState::Streaming), "กำลังแสดง");
         assert_eq!(
             text(SessionState::Paused),
-            "พักอยู่ เปิด CastNoah จากหน้าแอปล่าสุดบนอุปกรณ์เพื่อแสดงต่อ"
+            "พักอยู่ เปิด Cast จากหน้าแอปล่าสุดบนอุปกรณ์เพื่อแสดงต่อ"
         );
         assert_eq!(text(SessionState::Ended(Some("สายหลุด".into()))), "สายหลุด");
         assert_eq!(text(SessionState::Ended(None)), "พร้อม");
@@ -1431,7 +1535,7 @@ mod tests {
             &device("a", DeviceState::Offline),
             Some(&SessionState::Ended(None)),
         );
-        assert_eq!(text, "อุปกรณ์ไม่ตอบสนอง ลองถอดสายแล้วเสียบใหม่");
+        assert_eq!(text, OFFLINE);
     }
 
     #[test]
@@ -1498,9 +1602,26 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         let locked = device("d", DeviceState::Unauthorized);
         let listed = [ready("b"), ready("a"), locked, ready("c")];
-        assert_eq!(candidates(&listed, &settings, None), ["c", "a", "b"]);
-        assert_eq!(candidates(&listed, &settings, Some("b")), ["b", "c", "a"]);
-        assert_eq!(candidates(&listed, &settings, Some("d")), ["c", "a", "b"]);
+        let found = |last| candidates(&listed, &settings, last, false);
+        assert_eq!(found(None), ["c", "a", "b"]);
+        assert_eq!(found(Some("b")), ["b", "c", "a"]);
+        assert_eq!(found(Some("d")), ["c", "a", "b"]);
+    }
+
+    /// Windows can go on using a TV that was unplugged, or a panel that is broken.
+    #[test]
+    fn beside_a_monitor_only_a_main_display_begins_by_itself() {
+        let file = std::env::temp_dir().join(format!("castnoah-main-{}.txt", std::process::id()));
+        std::fs::write(&file, "a extend\nb main\nc main\n").unwrap();
+        let settings = Settings::load(&file);
+        std::fs::remove_file(&file).unwrap();
+        let listed = [ready("a"), ready("b"), device("c", DeviceState::Offline)];
+        assert_eq!(candidates(&listed, &settings, Some("a"), true), ["b"]);
+        assert_eq!(counted(Some(true), true), Some(false));
+        assert_eq!(counted(Some(true), false), Some(true));
+        assert_eq!(counted(Some(false), false), Some(false));
+        // Nobody looks at anything while the monitors sleep.
+        assert_eq!(counted(None, true), None);
     }
 
     #[test]
@@ -1617,14 +1738,14 @@ mod tests {
         state: SessionState,
         note: Option<&str>,
         remedy: Option<Remedy>,
-    ) -> (Option<String>, Option<(u32, u32)>) {
+    ) -> (Option<String>, Option<fit::Size>) {
         let view = running_view(
             &ready("a"),
             ScreenMode::Extend,
             note,
             &state,
             FIGURES,
-            remedy,
+            remedy.map(|remedy| (remedy, true)),
         );
         assert_eq!((view.button, view.enabled), ("หยุด", true));
         assert_eq!((view.mode, view.can_choose), (ScreenMode::Extend, false));
@@ -1647,12 +1768,12 @@ mod tests {
     #[test]
     fn offers_to_fit_the_display_while_there_are_black_bars() {
         let streaming = || SessionState::Streaming;
-        let add = Remedy::Add((1528, 720));
+        let add = Remedy::Add((1528, 720, 60));
         assert_eq!(bars(streaming(), None, None), (None, None));
         let text = "มีแถบดำ เพราะยังไม่มีขนาดจอที่พอดี";
         assert_eq!(
             bars(streaming(), None, Some(add)),
-            (Some(text.into()), Some((1528, 720)))
+            (Some(text.into()), Some((1528, 720, 60)))
         );
         // Asking for administrator rights again would change nothing.
         let registered = "เพิ่มขนาดไว้แล้ว แต่ไดรเวอร์ยังไม่ใช้ รีสตาร์ตคอมหนึ่งครั้ง (เลือก Restart ไม่ใช่ปิดแล้วเปิด) ถ้ายังมีแถบดำ แปลว่าไดรเวอร์ไม่รับขนาดนี้ ใช้ต่อได้ตามปกติ";
@@ -1679,17 +1800,30 @@ mod tests {
     }
 
     #[test]
+    fn offers_to_speed_up_a_display_that_fits() {
+        let view = |remedy| {
+            let (mode, state) = (ScreenMode::Main, SessionState::Streaming);
+            let remedy = Some((remedy, false));
+            let view = running_view(&ready("a"), mode, None, &state, FIGURES, remedy);
+            (view.bars, view.fit)
+        };
+        let size = (2400, 1080, 90);
+        assert_eq!(view(Remedy::Add(size)), (Some(TOO_SLOW.into()), Some(size)));
+        assert_eq!(view(Remedy::Registered), (None, None));
+    }
+
+    #[test]
     fn says_why_the_display_was_not_fitted() {
         let note = FitError::Declined.to_string();
         let said = Some(note.clone());
-        let add = Remedy::Add((1528, 720));
+        let add = Remedy::Add((1528, 720, 60));
         assert_eq!(
             bars(SessionState::Connecting, Some(&note), None),
             (said.clone(), None)
         );
         assert_eq!(
             bars(SessionState::Streaming, Some(&note), Some(add)),
-            (said, Some((1528, 720)))
+            (said, Some((1528, 720, 60)))
         );
         // The device was turned, and now there are no black bars.
         assert_eq!(
@@ -1845,13 +1979,13 @@ mod tests {
         let unfitted = || View {
             status: LONG.into(),
             bars: Some(LONG.into()),
-            fit: Some((1528, 720)),
+            fit: Some((1528, 720, 60)),
             can_choose: false,
             button: "หยุด",
             ..self::idle()
         };
         // The narrowest window and the first one, without their margins.
-        for width in [560.0, 640.0].map(|w| w - 2.0 * f32::from(MARGIN)) {
+        for width in [640.0, 720.0].map(|w| w - 2.0 * f32::from(MARGIN)) {
             for (view, expected) in [
                 (
                     idle as fn() -> View,
@@ -1859,13 +1993,14 @@ mod tests {
                         // It is chosen already.
                         ("แสดงซ้ำ", None),
                         ("จอเสริม", Some(Action::Choose(ScreenMode::Extend))),
+                        ("จอหลัก", Some(Action::Choose(ScreenMode::Main))),
                         ("เริ่ม", Some(Action::StartOrStop)),
                     ],
                 ),
                 (
                     unfitted,
                     vec![
-                        ("ปรับให้พอดีจอ", Some(Action::Fit((1528, 720)))),
+                        ("ปรับให้พอดีจอ", Some(Action::Fit((1528, 720, 60)))),
                         ("หยุด", Some(Action::StartOrStop)),
                     ],
                 ),

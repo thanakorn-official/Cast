@@ -21,9 +21,10 @@ const NOT_ALONE: &str = "without-monitor off";
 /// There if closing the window ends the program.
 const NOT_KEPT: &str = "keep-running off";
 
-const MODES: [(&str, ScreenMode); 2] = [
+const MODES: [(&str, ScreenMode); 3] = [
     ("mirror", ScreenMode::Mirror),
     ("extend", ScreenMode::Extend),
+    ("main", ScreenMode::Main),
 ];
 
 impl Settings {

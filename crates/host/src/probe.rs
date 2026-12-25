@@ -139,7 +139,7 @@ impl Place {
             .retain(|name| displays.iter().any(|display| display.name == *name));
         displays.into_iter().find(|display| match self.mode {
             ScreenMode::Mirror => display.primary,
-            ScreenMode::Extend => !self.others.contains(&display.name),
+            ScreenMode::Extend | ScreenMode::Main => !self.others.contains(&display.name),
         })
     }
 }
@@ -206,7 +206,7 @@ fn animate(
         let window = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             w!("STATIC"),
-            w!("CastNoah"),
+            w!("Cast"),
             WS_POPUP,
             0,
             0,

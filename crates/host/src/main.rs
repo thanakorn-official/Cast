@@ -1,6 +1,6 @@
 //! Without arguments, opens the control window.
 //! `castnoah --probe <serial> --seconds <n> [--extend]` streams to one device and measures.
-//! `castnoah --fit-display <width>x<height>` is what the window runs as administrator.
+//! `castnoah --fit-display <width>x<height>@<hz>` is what the window runs as administrator.
 //! `castnoah --get-adb` is what the installer runs: it downloads `adb` if this PC has none.
 
 // No console window appears when the program is opened from Explorer.
@@ -25,13 +25,13 @@ use windows::Win32::System::Threading::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, w};
 
-const USAGE: &str = "วิธีใช้: castnoah\n\
+const USAGE: &str = "Cast © 2026 Thanakorn Ruenayu (github.com/thanakorn-official)\n\nวิธีใช้: castnoah\n\
     castnoah --probe <หมายเลขอุปกรณ์จาก adb devices> --seconds <จำนวนวินาที> [--extend]";
 
 /// `Local`: every user who is signed in can have one.
 const INSTANCE: &str = r"Local\dev.castnoah.instance";
 const ALREADY_RUNNING: &str =
-    "CastNoah เปิดอยู่แล้ว หรือกำลังวัดผลด้วย --probe อยู่ ใช้ได้ทีละหนึ่ง ปิดตัวเดิมหรือรอให้จบก่อน แล้วลองอีกครั้ง";
+    "Cast เปิดอยู่แล้ว หรือกำลังวัดผลด้วย --probe อยู่ ใช้ได้ทีละหนึ่ง ปิดตัวเดิมหรือรอให้จบก่อน แล้วลองอีกครั้ง";
 
 #[derive(Debug, PartialEq)]
 enum Command<'a> {
@@ -42,7 +42,7 @@ enum Command<'a> {
         mode: ScreenMode,
     },
     /// Adds this size to the virtual display.
-    FitDisplay((u32, u32)),
+    FitDisplay(fit::Size),
     GetAdb,
     /// The arguments are wrong.
     Usage,
@@ -144,7 +144,7 @@ fn window() -> ExitCode {
 
 /// For when there is no console to print to.
 fn show_message(text: &str, icon: MESSAGEBOX_STYLE) {
-    unsafe { MessageBoxW(None, &HSTRING::from(text), w!("CastNoah"), icon) };
+    unsafe { MessageBoxW(None, &HSTRING::from(text), w!("Cast"), icon) };
 }
 
 /// Windows slows down a program whose windows are all hidden or minimized, and gives it only
@@ -210,7 +210,9 @@ mod tests {
     #[test]
     fn fits_a_display_only_to_an_allowed_size() {
         let fit = parse_args(&["--fit-display", "1528x720"]);
-        assert_eq!(fit, Command::FitDisplay((1528, 720)));
+        assert_eq!(fit, Command::FitDisplay((1528, 720, 60)));
+        let fit = parse_args(&["--fit-display", "2400x1080@90"]);
+        assert_eq!(fit, Command::FitDisplay((2400, 1080, 90)));
         for wrong in [
             &["--fit-display"][..],
             &["--fit-display", "0x0"],

@@ -10,10 +10,12 @@ use crate::capture::Capture;
 use crate::displays::Display;
 use crate::encoder::{EncodedFrame, Encoder};
 use crate::patience::{Interrupted, Patience};
-use crate::session::{FPS, FrameSource};
-use crate::vdd::{self, GONE, Presence, VirtualDisplay};
+use crate::session::FrameSource;
+use crate::vdd::{self, GONE, Presence, Unfitted, VirtualDisplay};
 
+/// For up to `USUAL_FPS`, and in proportion for more, so that each picture stays as sharp.
 const BITRATE: u32 = 8_000_000;
+const USUAL_FPS: u32 = 60;
 /// A new capture begins with an image, even if the screen is still.
 const FIRST_IMAGE_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -32,7 +34,10 @@ const NOT_CAPTURED: &str = "จับภาพจอเสริมไม่ไ�
 const KEEPS_GOING_AWAY: &str = "จอเสริมหายไปหลายครั้งติดกัน ไดรเวอร์จอเสมือน Parsec อาจมีปัญหา รีสตาร์ตคอม (เลือก Restart ไม่ใช่ปิดแล้วเปิด) แล้วลองอีกครั้ง หรือใช้แบบแสดงซ้ำจอหลักแทน";
 
 type Wake = Box<dyn Fn() + Send + Sync>;
-type OnFit = Box<dyn Fn(Option<(u32, u32)>) + Send>;
+type OnFit = Box<dyn Fn(Option<Unfitted>) + Send>;
+
+/// The size of the encoded picture, and how many there are in a second at most.
+type Picture = ((u32, u32), u32);
 
 /// One display, captured and encoded.
 pub struct Screen {
@@ -42,7 +47,8 @@ pub struct Screen {
     /// image that arrives between the two calls is then still new afterwards.
     seen: Option<Instant>,
     sent: Option<Instant>,
-    encoder: Option<((u32, u32), Encoder)>,
+    /// With the size and the rate that it was made for.
+    encoder: Option<(Picture, Encoder)>,
     keyframe_wanted: bool,
     /// What the user reads when it cannot be captured.
     capture_failed: &'static str,
@@ -96,7 +102,7 @@ impl Screen {
 
     fn try_encode(&mut self) -> anyhow::Result<Vec<EncodedFrame>> {
         let image = self.capture.latest().context("no image yet")?;
-        let (size, encoder) = self.encoder.as_mut().context("no size yet")?;
+        let (picture, encoder) = self.encoder.as_mut().context("no size yet")?;
         let wanted = std::mem::take(&mut self.keyframe_wanted);
         let result = encoder.encode(&image, wanted);
         let made_keyframe = |frames: &Vec<EncodedFrame>| frames.first().is_some_and(|f| f.keyframe);
@@ -104,19 +110,23 @@ impl Screen {
             return result;
         }
         // This one does not make keyframes on request. A new one starts with a keyframe.
-        *encoder = new_encoder(&self.capture, *size)?;
+        *encoder = new_encoder(&self.capture, *picture)?;
         encoder.encode(&image, false)
     }
 }
 
 impl FrameSource for Screen {
-    fn configure(&mut self, out: (u32, u32)) -> anyhow::Result<()> {
+    fn configure(&mut self, out: (u32, u32), fps: u32) -> anyhow::Result<()> {
+        let picture = (out, fps);
         // Making an encoder takes long, and AMD's driver leaks a little every time.
-        self.keyframe_wanted = self.encoder.as_ref().is_some_and(|(size, _)| *size == out);
+        self.keyframe_wanted = self
+            .encoder
+            .as_ref()
+            .is_some_and(|(made_for, _)| *made_for == picture);
         if !self.keyframe_wanted {
             self.encoder = None;
-            let encoder = new_encoder(&self.capture, out).context(ENCODING_FAILED)?;
-            self.encoder = Some((out, encoder));
+            let encoder = new_encoder(&self.capture, picture).context(ENCODING_FAILED)?;
+            self.encoder = Some((picture, encoder));
         }
         Ok(())
     }
@@ -160,8 +170,19 @@ fn waker(wake: &Arc<OnceLock<Wake>>) -> impl Fn() + Send + use<> {
     }
 }
 
-fn new_encoder(capture: &Capture, out: (u32, u32)) -> anyhow::Result<Encoder> {
-    Encoder::new(capture.device(), capture.size(), out, FPS, BITRATE)
+fn new_encoder(capture: &Capture, (out, fps): Picture) -> anyhow::Result<Encoder> {
+    let new = |fps: u32| {
+        let bitrate = BITRATE / USUAL_FPS * fps.max(USUAL_FPS);
+        Encoder::new(capture.device(), capture.size(), out, fps, bitrate)
+    };
+    new(fps).or_else(|e| {
+        if fps <= USUAL_FPS {
+            return Err(e);
+        }
+        // It only uses the number to spread the bits, and still takes as many pictures.
+        eprintln!("no encoder for {fps} pictures a second: {e:#}");
+        new(USUAL_FPS)
+    })
 }
 
 /// Until when to try to capture the primary display. If no display was removed before, that is
@@ -205,6 +226,8 @@ struct Stage {
     shown: Option<Shown>,
     /// `None` only while it is replaced, or if that failed.
     display: Option<VirtualDisplay>,
+    /// It is to be the only display.
+    sole: bool,
     wake: Arc<OnceLock<Wake>>,
     on_fit: OnFit,
     patience: Patience,
@@ -212,7 +235,7 @@ struct Stage {
 
 /// What a `Stage` captures.
 struct Shown {
-    window: (u32, u32),
+    window: Picture,
     /// As it was when the capture began.
     display: Display,
     screen: Screen,
@@ -220,15 +243,17 @@ struct Shown {
 
 impl ExtendedDisplay {
     /// Adds the display, which can take seconds. `on_fit` is told after every change whether
-    /// the display fits the picture: the picture's size if it does not, otherwise `None`.
+    /// the display suits the device. If it is to be the `sole` one, the others are off meanwhile.
     pub fn new(
-        on_fit: impl Fn(Option<(u32, u32)>) + Send + 'static,
+        sole: bool,
+        on_fit: impl Fn(Option<Unfitted>) + Send + 'static,
         patience: &Patience,
     ) -> anyhow::Result<ExtendedDisplay> {
         Ok(ExtendedDisplay {
             stage: Stage {
                 shown: None,
-                display: Some(VirtualDisplay::add(patience)?),
+                display: Some(VirtualDisplay::add_as(sole, patience)?),
+                sole,
                 wake: Arc::default(),
                 on_fit: Box::new(on_fit),
                 patience: patience.clone(),
@@ -259,7 +284,7 @@ impl Stage {
 /// What can be done with an additional display. In the tests there is none.
 trait Showing {
     /// Fits the display to `window` and captures it, which may take until `deadline`.
-    fn show(&mut self, window: (u32, u32), deadline: Instant) -> anyhow::Result<()>;
+    fn show(&mut self, window: Picture, deadline: Instant) -> anyhow::Result<()>;
     fn presence(&self) -> Presence;
     /// Makes the next `show` begin a new capture.
     fn end_capture(&mut self);
@@ -268,11 +293,12 @@ trait Showing {
 }
 
 impl Showing for Stage {
-    fn show(&mut self, window: (u32, u32), deadline: Instant) -> anyhow::Result<()> {
+    fn show(&mut self, window: Picture, deadline: Instant) -> anyhow::Result<()> {
         let display = self.virtual_display()?;
-        let fits = display.fit(window)?;
+        display.stay_sole();
+        let unfitted = display.fit(window.0, window.1)?;
         let display = display.display()?;
-        (self.on_fit)((!fits).then_some(window));
+        (self.on_fit)(unfitted);
         // Whatever has changed, the old capture may never get another image.
         if self.shown.as_ref().is_none_or(|s| s.display != display) {
             self.shown = None;
@@ -285,7 +311,7 @@ impl Showing for Stage {
         }
         let shown = self.shown.as_mut().context(NOT_CAPTURED)?;
         shown.window = window;
-        shown.screen.configure(window)
+        shown.screen.configure(window.0, window.1)
     }
 
     fn presence(&self) -> Presence {
@@ -301,7 +327,7 @@ impl Showing for Stage {
         self.patience.check()?;
         self.shown = None;
         self.display = None;
-        self.display = Some(add_again(deadline, &self.patience)?);
+        self.display = Some(add_again(self.sole, deadline, &self.patience)?);
         Ok(())
     }
 }
@@ -340,9 +366,9 @@ fn next_step(
 }
 
 impl FrameSource for ExtendedDisplay {
-    fn configure(&mut self, out: (u32, u32)) -> anyhow::Result<()> {
+    fn configure(&mut self, out: (u32, u32), fps: u32) -> anyhow::Result<()> {
         let deadline = Instant::now() + CAPTURE_TIMEOUT;
-        self.recoveries.show(&mut self.stage, out, deadline)
+        self.recoveries.show(&mut self.stage, (out, fps), deadline)
     }
 
     fn on_new_frame(&mut self, wake: Wake) {
@@ -359,6 +385,9 @@ impl FrameSource for ExtendedDisplay {
     }
 
     fn check(&mut self) -> anyhow::Result<()> {
+        if let Some(display) = &self.stage.display {
+            display.stay_sole();
+        }
         let Some(shown) = &mut self.stage.shown else {
             return Ok(());
         };
@@ -377,10 +406,10 @@ impl FrameSource for ExtendedDisplay {
 }
 
 /// Adds a display even if the driver has just crashed.
-fn add_again(deadline: Instant, patience: &Patience) -> anyhow::Result<VirtualDisplay> {
+fn add_again(sole: bool, deadline: Instant, patience: &Patience) -> anyhow::Result<VirtualDisplay> {
     let deadline = deadline.min(Instant::now() + RESTART_TIMEOUT);
     loop {
-        match VirtualDisplay::add(patience) {
+        match VirtualDisplay::add_as(sole, patience) {
             Err(_) if Instant::now() < deadline => patience.sleep(RETRY_INTERVAL)?,
             result => return result,
         }
@@ -410,7 +439,7 @@ impl Recoveries {
     fn show(
         &mut self,
         stage: &mut impl Showing,
-        window: (u32, u32),
+        window: Picture,
         deadline: Instant,
     ) -> anyhow::Result<()> {
         while let Err(e) = stage.show(window, deadline) {
@@ -424,7 +453,7 @@ impl Recoveries {
     fn show_again(
         &mut self,
         stage: &mut impl Showing,
-        window: (u32, u32),
+        window: Picture,
         monitor: isize,
         error: anyhow::Error,
         deadline: Instant,
@@ -490,7 +519,7 @@ mod tests {
         assert!(display.new_frame().is_some());
         // Twice the same size, so that the encoder is used again.
         for out in [(1280, 720), (1280, 720), (720, 1280)] {
-            display.configure(out).unwrap();
+            display.configure(out, 60).unwrap();
             for (asked, expected) in [(false, true), (false, false), (true, true), (false, false)] {
                 display.new_frame();
                 let frames = display.encode(asked).unwrap();
@@ -504,7 +533,7 @@ mod tests {
     #[ignore = "needs a desktop session"]
     fn an_encoder_that_fails_to_make_a_keyframe_is_replaced() {
         let mut display = Screen::primary(&Patience::default()).unwrap();
-        display.configure((1280, 720)).unwrap();
+        display.configure((1280, 720), 60).unwrap();
         display.encode(false).unwrap();
         let break_encoder = |display: &Screen| {
             let (_, encoder) = display.encoder.as_ref().unwrap();
@@ -618,6 +647,7 @@ mod tests {
             size: LANDSCAPE,
             origin: (0, 0),
             primary: false,
+            hz: 60,
         })
     }
 
@@ -660,7 +690,7 @@ mod tests {
     }
 
     impl Showing for FakeStage {
-        fn show(&mut self, _: (u32, u32), deadline: Instant) -> anyhow::Result<()> {
+        fn show(&mut self, _: super::Picture, deadline: Instant) -> anyhow::Result<()> {
             self.steps.push("show");
             self.deadlines.push(deadline);
             thread::sleep(self.takes);
@@ -698,20 +728,24 @@ mod tests {
         let mut stage = FakeStage::new(vec![gone(), gone(), (Ok(()), None)]);
         let deadline = soon();
         let mut recoveries = Recoveries::default();
-        recoveries.show(&mut stage, LANDSCAPE, deadline).unwrap();
+        recoveries
+            .show(&mut stage, (LANDSCAPE, 60), deadline)
+            .unwrap();
         assert_eq!(stage.steps, ["show", "replace", "show", "replace", "show"]);
         assert_eq!(stage.deadlines, [deadline; 5]);
 
         // That was twice already.
         stage.results = [gone()].into();
-        let error = recoveries.show(&mut stage, LANDSCAPE, soon()).unwrap_err();
+        let error = recoveries
+            .show(&mut stage, (LANDSCAPE, 60), soon())
+            .unwrap_err();
         assert_eq!(error.to_string(), KEEPS_GOING_AWAY);
 
         // No other display is added when the time is up.
         let mut stage = FakeStage::new(vec![gone()]);
         stage.takes = 60 * MS;
         let deadline = Instant::now() + 30 * MS;
-        let result = Recoveries::default().show(&mut stage, LANDSCAPE, deadline);
+        let result = Recoveries::default().show(&mut stage, (LANDSCAPE, 60), deadline);
         assert_eq!(result.unwrap_err().to_string(), NOT_CAPTURED);
         assert_eq!(stage.steps, ["show"]);
     }
@@ -721,7 +755,7 @@ mod tests {
         let interrupted = || anyhow::Error::from(Interrupted);
         let mut recoveries = Recoveries::default();
         let mut stage = FakeStage::new(vec![(Err(interrupted()), None)]);
-        let result = recoveries.show(&mut stage, LANDSCAPE, soon());
+        let result = recoveries.show(&mut stage, (LANDSCAPE, 60), soon());
         assert!(result.unwrap_err().is::<Interrupted>());
         assert_eq!(stage.steps, ["show"]);
 
@@ -729,7 +763,7 @@ mod tests {
         let mut stage = FakeStage::new(vec![(Err(interrupted()), None)]);
         stage.presence = RefCell::new(Some(at(2)));
         let ended = failure().unwrap_err();
-        let result = recoveries.show_again(&mut stage, LANDSCAPE, 1, ended, soon());
+        let result = recoveries.show_again(&mut stage, (LANDSCAPE, 60), 1, ended, soon());
         assert!(result.unwrap_err().is::<Interrupted>());
         assert_eq!(stage.steps, ["show"]);
     }
@@ -742,7 +776,7 @@ mod tests {
         let mut stage = FakeStage::new(vec![(Ok(()), None)]);
         stage.presence = RefCell::new(Some(presence));
         let ended = failure().unwrap_err();
-        let result = recoveries.show_again(&mut stage, LANDSCAPE, 1, ended, soon());
+        let result = recoveries.show_again(&mut stage, (LANDSCAPE, 60), 1, ended, soon());
         (stage.steps, result.err().map(|e| e.to_string()))
     }
 
@@ -888,7 +922,7 @@ mod tests {
         println!("primary display captured after {:?}", start.elapsed());
     }
 
-    type Fits = Arc<Mutex<Vec<Option<(u32, u32)>>>>;
+    type Fits = Arc<Mutex<Vec<Option<Unfitted>>>>;
 
     /// An additional display, and what it says about its fit.
     fn extended() -> (ExtendedDisplay, Fits) {
@@ -898,7 +932,10 @@ mod tests {
             move |window| fits.lock().unwrap().push(window)
         };
         let patience = Patience::default();
-        (ExtendedDisplay::new(on_fit, &patience).unwrap(), fits)
+        (
+            ExtendedDisplay::new(false, on_fit, &patience).unwrap(),
+            fits,
+        )
     }
 
     /// Direct3D notices every change to the displays, even one to the same mode.
@@ -924,7 +961,7 @@ mod tests {
         let mut changes = Vec::new();
         for (w, h) in [LANDSCAPE, PORTRAIT, PORTRAIT, LANDSCAPE] {
             let start = Instant::now();
-            changes.push(changes_displays(|| source.configure((w, h)).unwrap()));
+            changes.push(changes_displays(|| source.configure((w, h), 60).unwrap()));
             assert!(source.new_frame().is_some());
             let frames = source.encode(false).unwrap();
             println!("{w}x{h}: first frame after {:?}", start.elapsed());
@@ -957,7 +994,7 @@ mod tests {
     fn extended_display_shows_a_window_on_it() {
         let before = arrangement();
         let (mut source, _) = extended();
-        source.configure(LANDSCAPE).unwrap();
+        source.configure(LANDSCAPE, 60).unwrap();
         let display = source.stage.virtual_display().unwrap().display().unwrap();
         let everything = area(0, 0, LANDSCAPE.0, LANDSCAPE.1);
         let backdrop = Patch::new(&display, everything, &GREEN);
@@ -995,7 +1032,7 @@ mod tests {
     fn a_healthy_display_is_kept_when_its_capture_fails() {
         let before = arrangement();
         let (mut source, _) = extended();
-        source.configure(LANDSCAPE).unwrap();
+        source.configure(LANDSCAPE, 60).unwrap();
         let with_it = arrangement();
         let break_capture = |source: &mut ExtendedDisplay| {
             let screen = &mut source.stage.shown.as_mut().unwrap().screen;
@@ -1025,12 +1062,12 @@ mod tests {
         // Noticed by the check that comes every second, or while the device is turned.
         for turned in [false, true] {
             let (mut source, _) = extended();
-            source.configure(LANDSCAPE).unwrap();
+            source.configure(LANDSCAPE, 60).unwrap();
             source.stage.virtual_display().unwrap().switch_off();
             assert_eq!(arrangement(), before);
             let start = Instant::now();
             let result = if turned {
-                source.configure(PORTRAIT)
+                source.configure(PORTRAIT, 60)
             } else {
                 source.check()
             };
@@ -1049,8 +1086,8 @@ mod tests {
         // While a display is added again, and while Windows does not allow capturing it.
         for delay in [500, 3500] {
             let patience = Patience::default();
-            let mut source = ExtendedDisplay::new(|_| {}, &patience).unwrap();
-            source.configure(LANDSCAPE).unwrap();
+            let mut source = ExtendedDisplay::new(false, |_| {}, &patience).unwrap();
+            source.configure(LANDSCAPE, 60).unwrap();
             source.stage.virtual_display().unwrap().take_away();
             let result = thread::scope(|scope| {
                 let checking = scope.spawn(|| {
@@ -1087,7 +1124,7 @@ mod tests {
     fn a_display_that_goes_away_is_added_again() {
         let before = arrangement();
         let (mut source, _) = extended();
-        source.configure(LANDSCAPE).unwrap();
+        source.configure(LANDSCAPE, 60).unwrap();
         source.encode(false).unwrap();
         let wait_for_loss = |source: &ExtendedDisplay| {
             source.stage.virtual_display().unwrap().take_away();
@@ -1117,7 +1154,7 @@ mod tests {
 
         // Noticed while the device is turned.
         wait_for_loss(&source);
-        source.configure(PORTRAIT).unwrap();
+        source.configure(PORTRAIT, 60).unwrap();
         assert_eq!(
             source
                 .stage

@@ -13,5 +13,5 @@ android-activity = { version = "0.6.2", features = ["native-activity"] }
 anyhow = "1"
 castnoah-proto = { path = "../proto" }
 jni = "0.22"
-# API level 28 for asynchronous codec callbacks; the app needs level 30.
-ndk = { version = "0.9.0", default-features = false, features = ["media", "api-level-28"] }
+# API level 30, which the app needs, for the refresh rate of the window.
+ndk = { version = "0.9.0", default-features = false, features = ["media", "nativewindow", "api-level-30"] }

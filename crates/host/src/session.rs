@@ -30,26 +30,38 @@ use crate::patience::Patience;
 use crate::screen::{ExtendedDisplay, Screen};
 use crate::stats::{DeviceClock, Sample, Stats, StatsSnapshot};
 use crate::touch::{self, Aim, Command, Target};
+use crate::vdd::Unfitted;
 
+/// How many pictures a second a device gets that shows this many or does not say.
 pub const FPS: u32 = 60;
+/// Fewer than the slowest screens show would not look like motion, and more than this nobody sees.
+const FPS_RANGE: std::ops::RangeInclusive<u32> = 30..=144;
+/// What a decoder has to manage at most: H.264 up to level 5.2, in blocks of 16x16 pixels.
+const BLOCKS_PER_SECOND: u32 = 2_073_600;
 /// The first launch after an install took 6.9 s on one phone.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a program that connects may take to say who it is.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(2);
 /// For `adb` to notice that a device is gone, after its connection has closed.
 const UNPLUG_TIMEOUT: Duration = Duration::from_secs(1);
-/// Header, version, token, width and height.
-const HELLO_LEN: usize = 5 + 2 + 16 + 4 + 4;
+/// Header, version, token, width, height and refresh rate.
+const HELLO_LEN: usize = 5 + 2 + 16 + 4 + 4 + 4;
 const TICK: Duration = Duration::from_secs(1);
 /// A device that says nothing for this long, or takes nothing, is lost.
 const SILENCE: Duration = Duration::from_secs(3);
+/// A device that answers but has shown nothing of what it got for this long needs a new decoder.
+const STUCK: Duration = Duration::from_secs(4);
+/// How often it gets one in a row.
+const REVIVALS: u32 = 3;
+/// A still picture is sent this often. A decoder may hold on to the last ones, but not to all.
+const UNSHOWN: usize = 5;
 
 /// Far more frames than a device can hold. Only one that never shows any gets here.
 const MAX_SENT: usize = 256;
 
 const GO_AGAIN: &str = "แล้วกด \"เริ่ม\" อีกครั้ง";
 /// For errors that the user can do nothing else about.
-const UNEXPECTED: &str = "CastNoah ทำงานผิดพลาด ปิดแล้วเปิดโปรแกรมใหม่ แล้วกด \"เริ่ม\" อีกครั้ง";
+const UNEXPECTED: &str = "Cast ทำงานผิดพลาด ปิดแล้วเปิดโปรแกรมใหม่ แล้วกด \"เริ่ม\" อีกครั้ง";
 
 /// What the device shows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -59,13 +71,32 @@ pub enum ScreenMode {
     Mirror,
     /// A display of its own, beside the others.
     Extend,
+    /// The only display of the PC. The others are off meanwhile, such as one that is broken, or
+    /// one that was unplugged and that Windows still draws on.
+    Main,
+}
+
+impl ScreenMode {
+    /// Whether it takes a display of our own.
+    pub fn adds_display(self) -> bool {
+        self != ScreenMode::Mirror
+    }
+}
+
+/// How many pictures a second to send to a device that shows `hz`.
+fn frame_rate(picture: (u32, u32), hz: u32) -> u32 {
+    let blocks = picture.0.div_ceil(16) * picture.1.div_ceil(16);
+    let hz = if hz == 0 { FPS } else { hz };
+    let most = BLOCKS_PER_SECOND / blocks.max(1);
+    hz.min(most).clamp(*FPS_RANGE.start(), *FPS_RANGE.end())
 }
 
 /// Where the frames come from. Errors are shown to the user, so they are in Thai.
 /// `configure` and `check` may take several seconds.
 pub trait FrameSource: Send {
-    /// Sets the size of the encoded picture. The next frame is a keyframe.
-    fn configure(&mut self, out: (u32, u32)) -> anyhow::Result<()>;
+    /// Sets the size of the encoded picture, and how many a second there will be at most. The
+    /// next frame is a keyframe.
+    fn configure(&mut self, out: (u32, u32), fps: u32) -> anyhow::Result<()>;
     /// `wake` is to be called, from any thread, whenever there is a new image. Called once,
     /// before anything else.
     fn on_new_frame(&mut self, wake: Box<dyn Fn() + Send + Sync>);
@@ -111,7 +142,7 @@ impl fmt::Display for Lost {
             Lost::Silent => write!(f, "อุปกรณ์ไม่ตอบเกิน 3 วินาที ตรวจสาย USB {GO_AGAIN}"),
             Lost::Garbled => write!(
                 f,
-                "แอปบนอุปกรณ์ส่งข้อมูลที่อ่านไม่ได้ ถอนการติดตั้ง CastNoah บนอุปกรณ์ {GO_AGAIN}"
+                "แอปบนอุปกรณ์ส่งข้อมูลที่อ่านไม่ได้ ถอนการติดตั้ง Cast บนอุปกรณ์ {GO_AGAIN}"
             ),
         }
     }
@@ -179,13 +210,23 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 // ---- Connecting ----
 
-/// Waits for the app that knows `token`, and returns its connection and its window's size.
+/// An app that has connected.
+#[derive(Debug)]
+pub struct Caller {
+    pub stream: TcpStream,
+    /// The width and height of its window.
+    pub size: (u32, u32),
+    /// How often its screen can show another picture in a second.
+    pub hz: u32,
+}
+
+/// Waits for the app that knows `token`, and returns its connection and what it has said.
 /// Nobody else gets a single byte, and nobody can keep the app waiting.
 pub fn accept_device(
     listener: &TcpListener,
     token: &[u8; 16],
     timeout: Duration,
-) -> anyhow::Result<(TcpStream, (u32, u32))> {
+) -> anyhow::Result<Caller> {
     accept_unless(&Patience::default(), listener, token, timeout)?.context("not stopped")
 }
 
@@ -195,15 +236,15 @@ fn accept_unless(
     listener: &TcpListener,
     token: &[u8; 16],
     timeout: Duration,
-) -> anyhow::Result<Option<(TcpStream, (u32, u32))>> {
+) -> anyhow::Result<Option<Caller>> {
     const POLL: Duration = Duration::from_millis(10);
     listener.set_nonblocking(true).context(UNEXPECTED)?;
     let deadline = Instant::now() + timeout;
-    let mut callers: Vec<Caller> = Vec::new();
+    let mut callers: Vec<Stranger> = Vec::new();
     while !patience.is_stopped() {
         match listener.accept() {
             Ok((stream, _)) => {
-                callers.extend(Caller::new(stream));
+                callers.extend(Stranger::new(stream));
                 // There may be more of them.
                 continue;
             }
@@ -215,9 +256,10 @@ fn accept_unless(
         let mut waiting = Vec::new();
         for mut caller in callers {
             match caller.listen(token) {
-                Greeting::Right(size) => {
-                    caller.stream.set_nonblocking(false).context(UNEXPECTED)?;
-                    return Ok(Some((caller.stream, size)));
+                Greeting::Right { size, hz } => {
+                    let stream = caller.stream;
+                    stream.set_nonblocking(false).context(UNEXPECTED)?;
+                    return Ok(Some(Caller { stream, size, hz }));
                 }
                 Greeting::Unfinished => waiting.push(caller),
                 Greeting::Wrong => {}
@@ -235,7 +277,7 @@ fn accept_unless(
 }
 
 /// Somebody who connected and has not yet said who it is.
-struct Caller {
+struct Stranger {
     stream: TcpStream,
     since: Instant,
     /// Never more than the greeting, because what follows is for the session.
@@ -246,14 +288,17 @@ struct Caller {
 enum Greeting {
     Unfinished,
     Wrong,
-    /// The window's width and height.
-    Right((u32, u32)),
+    /// The window's width and height, and the refresh rate.
+    Right {
+        size: (u32, u32),
+        hz: u32,
+    },
 }
 
-impl Caller {
-    fn new(stream: TcpStream) -> io::Result<Caller> {
+impl Stranger {
+    fn new(stream: TcpStream) -> io::Result<Stranger> {
         stream.set_nonblocking(true)?;
-        Ok(Caller {
+        Ok(Stranger {
             stream,
             since: Instant::now(),
             greeting: [0; HELLO_LEN],
@@ -283,7 +328,11 @@ impl Caller {
                 token: theirs,
                 width,
                 height,
-            }) if same(&theirs, token) => Greeting::Right((width, height)),
+                hz,
+            }) if same(&theirs, token) => Greeting::Right {
+                size: (width, height),
+                hz,
+            },
             _ => Greeting::Wrong,
         }
     }
@@ -305,8 +354,8 @@ fn random_token() -> anyhow::Result<[u8; 16]> {
 
 // ---- Streaming ----
 
-/// Sends frames from what `open_source` returns to a device whose window has `size`, until
-/// something fails or `patience` is told to stop. If `size` is no real size, it first waits for
+/// Sends frames from what `open_source` returns to a device whose window has `size` and whose
+/// screen shows `hz` pictures a second, until something fails or `patience` is told to stop. If `size` is no real size, it first waits for
 /// one that is. After a stop, call `Shared::interrupt` so that it is seen at once.
 ///
 /// `patience` also learns when the device is lost. It is for whatever the source waits for,
@@ -314,6 +363,7 @@ fn random_token() -> anyhow::Result<[u8; 16]> {
 pub fn run_stream(
     stream: TcpStream,
     size: (u32, u32),
+    hz: u32,
     open_source: impl FnOnce(&Patience) -> anyhow::Result<Box<dyn FrameSource>>,
     patience: &Patience,
     shared: &Shared,
@@ -351,6 +401,8 @@ pub fn run_stream(
             shared,
             alarm: &alarm,
             aim: &aim,
+            hz,
+            window: None,
             picture: None,
             gate: FrameGate::new(FPS),
             start: now,
@@ -361,6 +413,8 @@ pub fn run_stream(
             size_due: (!is_real_size(size)).then(|| now + CONNECT_TIMEOUT),
             paused: false,
             started: now,
+            unshown_since: None,
+            revivals: 0,
             sent: VecDeque::new(),
             buffer: Vec::new(),
         }
@@ -429,6 +483,9 @@ struct Streamer<'a> {
     shared: &'a Shared,
     alarm: &'a Alarm,
     aim: &'a Aim,
+    hz: u32,
+    /// The size of the device's window, once it is known.
+    window: Option<(u32, u32)>,
     /// The size in the last `Start`.
     picture: Option<(u32, u32)>,
     gate: FrameGate,
@@ -446,6 +503,10 @@ struct Streamer<'a> {
     paused: bool,
     /// When the last `Start` was sent.
     started: Instant,
+    /// Since when there have been `UNSHOWN` frames that the device could have shown.
+    unshown_since: Option<Instant>,
+    /// How many decoders in a row it got because it showed nothing.
+    revivals: u32,
     /// Frames since then that may still be shown, oldest first, and when their images were
     /// captured. `None` for repeats, and for an image that is older than the `Start`: how
     /// long that one took says nothing about the connection.
@@ -484,6 +545,7 @@ impl Streamer<'_> {
                     self.first_ping.get_or_insert(host_us);
                     self.send(&Message::Ping { host_us })?;
                 }
+                self.revive(now);
             }
             if let Some(size) = self.new_size.take() {
                 self.restart(size)?;
@@ -497,6 +559,21 @@ impl Streamer<'_> {
                 wake = self.gate.next_deadline().map_or(wake, |due| wake.min(due));
             }
             self.alarm.wait_until(wake).context(UNEXPECTED)?;
+        }
+    }
+
+    /// Has the device start over if it has not shown anything for a while, although it got
+    /// something and still answers. Otherwise it would stay black until the user pulls the cable.
+    fn revive(&mut self, now: Instant) {
+        let waits = [self.gate.waits_since(), self.unshown_since];
+        let is_stuck = waits.into_iter().flatten().any(|at| now >= at + STUCK);
+        if is_stuck && !self.paused && self.new_size.is_none() && self.revivals < REVIVALS {
+            self.revivals += 1;
+            eprintln!(
+                "the device shows nothing: starting it over ({})",
+                self.revivals
+            );
+            self.new_size = self.window;
         }
     }
 
@@ -540,12 +617,21 @@ impl Streamer<'_> {
         };
         // Pictures are shown in order, so the ones before it were skipped.
         let captured = self.sent.drain(..=index).next_back().and_then(|(_, c)| c);
+        self.revivals = 0;
+        self.unshown_since = self.unshown_since.map(|_| at);
+        self.count_unshown();
         let shown = self.clock.to_host(device_us as i64);
         let latency = captured.zip(shown).map(|(captured, shown)| {
             let micros = shown - self.micros(captured);
             Duration::from_micros(micros.max(0) as u64)
         });
         lock(&self.shared.stats).rendered(Sample { at, latency });
+    }
+
+    fn count_unshown(&mut self) {
+        let many = self.sent.len() >= UNSHOWN;
+        let since = self.unshown_since.unwrap_or_else(Instant::now);
+        self.unshown_since = many.then_some(since);
     }
 
     /// Calls the source, which can take seconds when it has to change a display. The device
@@ -570,16 +656,15 @@ impl Streamer<'_> {
     /// The device has a new decoder, or needs one.
     fn restart(&mut self, size: (u32, u32)) -> anyhow::Result<()> {
         let (width, height) = encode_size(size);
+        let fps = frame_rate((width, height), self.hz);
+        self.window = Some(size);
         // Also before the first `Start`.
         self.aim.set(None);
-        self.ask_source(|source| source.configure((width, height)))?;
-        self.gate.restart();
+        self.ask_source(|source| source.configure((width, height), fps))?;
+        self.gate.restart(fps);
         self.sent.clear();
-        self.send(&Message::Start {
-            width,
-            height,
-            fps: FPS,
-        })?;
+        self.unshown_since = None;
+        self.send(&Message::Start { width, height, fps })?;
         self.picture = Some((width, height));
         self.take_aim();
         self.started = Instant::now();
@@ -601,6 +686,7 @@ impl Streamer<'_> {
         }
         let captured = captured.filter(|at| *at >= self.started);
         self.sent.push_back((seq, captured));
+        self.count_unshown();
         for EncodedFrame { keyframe, data } in self.source.encode(self.gate.wants_keyframe())? {
             self.send(&Message::Frame {
                 seq,
@@ -644,7 +730,7 @@ pub fn apk_dir() -> PathBuf {
 pub struct Session {
     patience: Patience,
     shared: Arc<Shared>,
-    unfitted: Arc<Mutex<Option<(u32, u32)>>>,
+    unfitted: Arc<Mutex<Option<Unfitted>>>,
     unplugged: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -656,12 +742,15 @@ impl Session {
         let unfitted = Arc::<Mutex<_>>::default();
         let on_fit = {
             let unfitted = unfitted.clone();
-            move |window| *lock(&unfitted) = window
+            move |found| *lock(&unfitted) = found
         };
         let mut session = Session::start_with(adb, serial, apk_dir, move |patience| {
             Ok(match mode {
                 ScreenMode::Mirror => Box::new(Screen::primary(patience)?),
-                ScreenMode::Extend => Box::new(ExtendedDisplay::new(on_fit, patience)?),
+                ScreenMode::Extend | ScreenMode::Main => {
+                    let sole = mode == ScreenMode::Main;
+                    Box::new(ExtendedDisplay::new(sole, on_fit, patience)?)
+                }
             })
         });
         session.unfitted = unfitted;
@@ -695,8 +784,8 @@ impl Session {
                             // What the text for the user leaves out.
                             eprintln!("{serial}: {e:#}");
                         }
-                        let is_unplugged =
-                            !patience.is_stopped() && is_unplugged(&e, &adb, &serial);
+                        let is_unplugged = !patience.is_stopped()
+                            && (is_unplugged(&e, &adb, &serial) || reconnected(&e, &adb, &serial));
                         unplugged.store(is_unplugged, SeqCst);
                         let is_closed = e.downcast_ref() == Some(&Lost::Closed);
                         closed.store(is_closed && !is_unplugged, SeqCst);
@@ -736,15 +825,15 @@ impl Session {
         self.shared.history()
     }
 
-    /// The size of the device's window while the additional display has no mode that fits it,
-    /// so that the picture has black bars. `None` once the session has ended.
-    pub fn unfitted(&self) -> Option<(u32, u32)> {
+    /// What is wrong while the additional display has no mode that suits the device. `None` once
+    /// the session has ended.
+    pub fn unfitted(&self) -> Option<Unfitted> {
         let ended = matches!(self.state(), SessionState::Ended(_));
         lock(&self.unfitted).filter(|_| !ended)
     }
 
-    /// Whether the session has ended because the device is gone, and not because of its user
-    /// or ours.
+    /// Whether the session has ended because the device is gone or did not answer any more, and
+    /// not because of its user or ours. It can go on when the device is back.
     pub fn unplugged(&self) -> bool {
         self.unplugged.load(SeqCst)
     }
@@ -801,10 +890,11 @@ fn serve(
     }
     let token = random_token()?;
     adb.launch(serial, port, &token).map_err(adb_failed)?;
-    let Some((stream, size)) = accept_unless(patience, &listener, &token, CONNECT_TIMEOUT)? else {
+    let Some(caller) = accept_unless(patience, &listener, &token, CONNECT_TIMEOUT)? else {
         return Ok(());
     };
-    run_stream(stream, size, open_source, patience, shared)
+    let Caller { stream, size, hz } = caller;
+    run_stream(stream, size, hz, open_source, patience, shared)
 }
 
 /// Installs the app unless the device has this version of it.
@@ -849,6 +939,21 @@ fn is_unplugged(e: &anyhow::Error, adb: &Adb, serial: &str) -> bool {
     true
 }
 
+/// If the device did not answer any more, has `adb` connect to it anew, which does what pulling
+/// the cable would do. Returns whether that is under way.
+fn reconnected(e: &anyhow::Error, adb: &Adb, serial: &str) -> bool {
+    if e.downcast_ref() != Some(&Lost::Silent) {
+        return false;
+    }
+    match adb.reconnect(serial) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("{serial}: {e}");
+            false
+        }
+    }
+}
+
 /// The text for the user.
 fn explain(e: &anyhow::Error, is_unplugged: bool) -> String {
     if is_unplugged {
@@ -882,18 +987,38 @@ impl Drop for Cleanup<'_> {
 mod tests {
     use super::*;
 
+    const BARS: Unfitted = Unfitted {
+        window: (1528, 720),
+        hz: 60,
+        bars: true,
+    };
+
+    #[test]
+    fn a_device_gets_as_many_pictures_as_it_can_show() {
+        let phone = (2400, 1080);
+        assert_eq!(frame_rate(phone, 60), 60);
+        assert_eq!(frame_rate(phone, 90), 90);
+        assert_eq!(frame_rate(phone, 120), 120);
+        // It does not know.
+        assert_eq!(frame_rate(phone, 0), 60);
+        assert_eq!(frame_rate((1280, 720), 240), 144);
+        // More than any decoder has to manage.
+        assert_eq!(frame_rate((2560, 1600), 144), 129);
+        assert_eq!(frame_rate((8000, 8000), 60), 30);
+    }
+
     #[test]
     fn nothing_is_unfitted_after_the_end() {
         let session = Session {
             patience: Patience::default(),
             shared: Arc::default(),
-            unfitted: Arc::new(Mutex::new(Some((1528, 720)))),
+            unfitted: Arc::new(Mutex::new(Some(BARS))),
             unplugged: Arc::default(),
             closed: Arc::default(),
             thread: None,
         };
         session.shared.set_state(SessionState::Paused);
-        assert_eq!(session.unfitted(), Some((1528, 720)));
+        assert_eq!(session.unfitted(), Some(BARS));
         session.shared.set_state(SessionState::Ended(None));
         assert_eq!(session.unfitted(), None);
     }

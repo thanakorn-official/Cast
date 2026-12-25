@@ -10,7 +10,7 @@ pub mod viewer;
 use std::io::{self, Read, Write};
 
 /// Protocol version carried by [`Message::Hello`].
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 /// Largest payload either side may send.
 pub const MAX_PAYLOAD: usize = 8 * 1024 * 1024;
 /// Most fingers in one [`Message::Touch`].
@@ -34,6 +34,8 @@ pub enum Message {
         token: [u8; 16],
         width: u32,
         height: u32,
+        /// How often the device can show another picture in a second.
+        hz: u32,
     },
     /// Android -> PC. Also sent when coming back from `Pause`.
     Resize {
@@ -124,11 +126,13 @@ pub fn write_message(w: &mut impl Write, m: &Message) -> io::Result<()> {
             token,
             width,
             height,
+            hz,
         } => {
             head.extend_from_slice(&version.to_le_bytes());
             head.extend_from_slice(token);
             head.extend_from_slice(&width.to_le_bytes());
             head.extend_from_slice(&height.to_le_bytes());
+            head.extend_from_slice(&hz.to_le_bytes());
             HELLO
         }
         Message::Resize { width, height } => {
@@ -219,6 +223,7 @@ pub fn read_message(r: &mut impl Read) -> io::Result<Message> {
             token: p.take()?,
             width: p.u32()?,
             height: p.u32()?,
+            hz: p.u32()?,
         },
         RESIZE => Message::Resize {
             width: p.u32()?,
@@ -336,6 +341,7 @@ mod tests {
                 token: std::array::from_fn(|i| i as u8),
                 width: 2400,
                 height: 1080,
+                hz: 90,
             },
             Message::Resize {
                 width: 1080,

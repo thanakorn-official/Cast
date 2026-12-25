@@ -67,7 +67,7 @@ fn installer() -> anyhow::Result<()> {
         made.split('+').next() == Some(version),
         "dist holds version {made}, not {version}; run `cargo xtask dist` first"
     );
-    let output = dist.join(format!("CastNoah_{version}_x64-setup.exe"));
+    let output = dist.join(format!("Cast_{version}_x64-setup.exe"));
     let define = |name: &str, value: &Path| format!("/D{name}={}", value.display());
     run(Command::new(makensis()?)
         .args(["/V2", "/WX", "/INPUTCHARSET", "UTF8"])

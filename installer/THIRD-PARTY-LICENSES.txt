@@ -1,4 +1,4 @@
-CastNoah contains the following open source software. Where a choice of licences includes
+Cast contains the following open source software. Where a choice of licences includes
 Apache-2.0 or MIT, that choice is used; packages that come without a licence text of their own
 are used under Apache-2.0, whose text is below.
 

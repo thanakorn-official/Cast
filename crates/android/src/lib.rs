@@ -1,4 +1,4 @@
-//! Android side of CastNoah: shows what the PC sends, on the whole screen.
+//! Android side of Cast: shows what the PC sends, on the whole screen.
 //!
 //! Everything happens on the thread of `android_main`. The network reader and the
 //! decoder's callbacks only pass on what they get and wake it. So nothing is locked, and
@@ -16,13 +16,19 @@ use android_activity::{AndroidApp, InputStatus, MainEvent, PollEvent, WindowMana
 use anyhow::{Context, bail};
 use castnoah_proto::viewer::{Viewer, Window};
 use castnoah_proto::{Message, VERSION, parse_token};
-use jni::objects::{JObject, JString, JValue};
+use jni::objects::{JObject, JObjectArray, JString, JValue};
 use jni::sys::jint;
-use jni::{JavaVM, jni_sig, jni_str};
-use ndk::native_window::NativeWindow;
+use jni::{Env, JavaVM, jni_sig, jni_str};
+use ndk::native_window::{FrameRateCompatibility, NativeWindow};
 
 use decoder::Decoder;
 use net::Connection;
+
+/// A PC that says nothing for this long will not come back. It can be busy with its displays
+/// for 45 s. Without an end, the device would show a black or frozen picture for ever.
+const SILENCE: Duration = Duration::from_secs(60);
+/// For a device that does not say how often it can show another picture.
+const USUAL_HZ: u32 = 60;
 
 #[unsafe(no_mangle)]
 fn android_main(app: AndroidApp) {
@@ -98,6 +104,9 @@ struct Receiver<'a> {
     /// Opened when the first window appears.
     connection: Option<Connection>,
     viewer: Viewer,
+    hz: u32,
+    /// When the PC said something last.
+    heard: Instant,
 }
 
 impl<'a> Receiver<'a> {
@@ -109,6 +118,8 @@ impl<'a> Receiver<'a> {
             decoder: None,
             connection: None,
             viewer: Viewer::default(),
+            hz: fastest(app),
+            heard: Instant::now(),
         }
     }
 
@@ -120,6 +131,9 @@ impl<'a> Receiver<'a> {
             let timeout = self
                 .viewer
                 .next_check()
+                .into_iter()
+                .chain(self.gives_up())
+                .min()
                 .map(|at| at.saturating_duration_since(Instant::now()) + Duration::from_millis(1));
             let mut close = false;
             self.app.poll_events(timeout, |event| {
@@ -133,9 +147,18 @@ impl<'a> Receiver<'a> {
             // A wake-up can be hidden behind another event, so look every time.
             self.viewer.window(self.window_state(), Instant::now());
             self.handle_messages()?;
+            if self.gives_up().is_some_and(|at| Instant::now() >= at) {
+                bail!("the PC has been silent for too long");
+            }
             self.advance_decoder()?;
             self.send_messages()?;
         }
+    }
+
+    /// When to close because the PC says nothing. It is not to say anything while there is no
+    /// window.
+    fn gives_up(&self) -> Option<Instant> {
+        (self.connection.is_some() && self.window.is_some()).then(|| self.heard + SILENCE)
     }
 
     /// Android waits for this to return, so it must be quick. Returns whether to close.
@@ -143,6 +166,7 @@ impl<'a> Receiver<'a> {
         match event {
             MainEvent::InitWindow { .. } => {
                 self.window = self.app.native_window();
+                self.heard = Instant::now();
                 hide_system_bars(self.app);
             }
             // The bars can have come back while something else had the focus.
@@ -191,6 +215,7 @@ impl<'a> Receiver<'a> {
         while let Some(connection) = &mut self.connection
             && let Some(message) = connection.receive().context("connection lost")?
         {
+            self.heard = Instant::now();
             match message {
                 Message::Start { width, height, fps } => {
                     // The window takes only one decoder at a time.
@@ -198,6 +223,9 @@ impl<'a> Receiver<'a> {
                     if self.viewer.start()
                         && let Some(window) = &self.window
                     {
+                        // Some devices show video more slowly than they can unless asked. It is
+                        // only a wish.
+                        _ = window.set_frame_rate(fps as f32, FrameRateCompatibility::Default);
                         let waker = self.app.create_waker();
                         match Decoder::new(window, (width, height), fps, waker) {
                             Ok(decoder) => self.decoder = Some(decoder),
@@ -249,6 +277,7 @@ impl<'a> Receiver<'a> {
                         token: self.target.token,
                         width,
                         height,
+                        hz: self.hz,
                     })?;
                     self.connection = Some(connection);
                 }
@@ -279,6 +308,127 @@ fn touched(viewer: &mut Viewer, motion: &MotionEvent) -> InputStatus {
         .map(|pointer| (pointer.pointer_id(), pointer.x(), pointer.y()));
     viewer.touched(fingers, false);
     InputStatus::Handled
+}
+
+/// How often the display can show another picture in a second, at the size it has now. Asks
+/// Android to use that while this app is in front.
+fn fastest(app: &AndroidApp) -> u32 {
+    match fastest_mode(app) {
+        Ok((id, hz)) => {
+            let on_main_thread = app.clone();
+            app.run_on_java_main_thread(Box::new(move || {
+                if let Err(e) = try_prefer_mode(&on_main_thread, id) {
+                    eprintln!("the refresh rate stays: {e}");
+                }
+            }));
+            println!("the display can show {hz} pictures a second");
+            hz.round() as u32
+        }
+        Err(e) => {
+            eprintln!("the refresh rate is unknown: {e}");
+            USUAL_HZ
+        }
+    }
+}
+
+/// The id and the refresh rate of the fastest mode with the size of the current one.
+fn fastest_mode(app: &AndroidApp) -> jni::errors::Result<(jint, f32)> {
+    let activity = app.activity_as_ptr().cast();
+    JavaVM::singleton()?.attach_current_thread(|env| {
+        // SAFETY: `app` keeps its global reference to the activity alive.
+        let activity = unsafe { env.as_cast_raw::<JObject>(&activity)? };
+        let display = env
+            .call_method(
+                &activity,
+                jni_str!("getDisplay"),
+                jni_sig!(() -> android.view.Display),
+                &[],
+            )?
+            .l()?;
+        let current = env
+            .call_method(
+                &display,
+                jni_str!("getMode"),
+                jni_sig!(() -> android.view.Display::Mode),
+                &[],
+            )?
+            .l()?;
+        let modes = env
+            .call_method(
+                &display,
+                jni_str!("getSupportedModes"),
+                jni_sig!(() -> [android.view.Display::Mode]),
+                &[],
+            )?
+            .l()?;
+        let modes = env.cast_local::<JObjectArray>(modes)?;
+        let (mut id, mut hz, size) = read_mode(env, &current)?;
+        for i in 0..modes.len(env)? {
+            let mode = modes.get_element(env, i)?;
+            let (its_id, its_hz, its_size) = read_mode(env, &mode)?;
+            if its_size == size && its_hz > hz {
+                (id, hz) = (its_id, its_hz);
+            }
+        }
+        Ok((id, hz))
+    })
+}
+
+/// The id, the refresh rate, and the width and height of a mode.
+fn read_mode(env: &mut Env, mode: &JObject) -> jni::errors::Result<(jint, f32, (jint, jint))> {
+    let mut number = |name| env.call_method(mode, name, jni_sig!(() -> jint), &[])?.i();
+    let id = number(jni_str!("getModeId"))?;
+    let size = (
+        number(jni_str!("getPhysicalWidth"))?,
+        number(jni_str!("getPhysicalHeight"))?,
+    );
+    let hz = env
+        .call_method(
+            mode,
+            jni_str!("getRefreshRate"),
+            jni_sig!(() -> jfloat),
+            &[],
+        )?
+        .f()?;
+    Ok((id, hz, size))
+}
+
+/// Only for the Java main thread, like `try_hide_system_bars`.
+fn try_prefer_mode(app: &AndroidApp, id: jint) -> jni::errors::Result<()> {
+    let activity = app.activity_as_ptr().cast();
+    JavaVM::singleton()?.attach_current_thread(|env| {
+        // SAFETY: `app` keeps its global reference to the activity alive.
+        let activity = unsafe { env.as_cast_raw::<JObject>(&activity)? };
+        let window = env
+            .call_method(
+                &activity,
+                jni_str!("getWindow"),
+                jni_sig!(() -> android.view.Window),
+                &[],
+            )?
+            .l()?;
+        let wishes = env
+            .call_method(
+                &window,
+                jni_str!("getAttributes"),
+                jni_sig!(() -> android.view.WindowManager::LayoutParams),
+                &[],
+            )?
+            .l()?;
+        env.set_field(
+            &wishes,
+            jni_str!("preferredDisplayModeId"),
+            jni_sig!(jint),
+            JValue::Int(id),
+        )?;
+        env.call_method(
+            &window,
+            jni_str!("setAttributes"),
+            jni_sig!((wishes: android.view.WindowManager::LayoutParams)),
+            &[JValue::Object(&wishes)],
+        )?;
+        Ok(())
+    })
 }
 
 /// Hides the status bar and the navigation bar, soon after this returns. A swipe from the

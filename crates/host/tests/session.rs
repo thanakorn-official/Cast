@@ -17,7 +17,7 @@ use castnoah_host::displays::{Display, attached};
 use castnoah_host::encoder::EncodedFrame;
 use castnoah_host::patience::Patience;
 use castnoah_host::session::{
-    FrameSource, Lost, ScreenMode, Session, SessionState, Shared, accept_device, run_stream,
+    Caller, FrameSource, Lost, ScreenMode, Session, SessionState, Shared, accept_device, run_stream,
 };
 use castnoah_proto::{Finger, Message, VERSION, parse_token, read_message, write_message};
 
@@ -118,7 +118,7 @@ struct FakeSource {
 }
 
 impl FrameSource for FakeSource {
-    fn configure(&mut self, out: (u32, u32)) -> anyhow::Result<()> {
+    fn configure(&mut self, out: (u32, u32), _: u32) -> anyhow::Result<()> {
         assert!(!self.screen.0.panics.load(SeqCst), "told to panic");
         be_slow(&self.screen.0.slow_configure);
         let endless = &self.screen.0.endless_configure;
@@ -252,6 +252,16 @@ impl Device {
         assert_eq!(self.next(), Message::Start { width, height, fps });
     }
 
+    fn wait_long_for_start(&self) -> (u32, u32) {
+        let start = Instant::now();
+        while start.elapsed() < 10 * SECOND {
+            if let Ok(Message::Start { width, height, .. }) = self.messages.recv_timeout(ms(100)) {
+                return (width, height);
+            }
+        }
+        panic!("no start")
+    }
+
     /// Skips frames until `Start`, acknowledging nothing.
     fn wait_for_start(&self) -> (u32, u32) {
         loop {
@@ -297,7 +307,7 @@ impl Stream {
             let (patience, shared, screen) = (patience.clone(), shared.clone(), screen.clone());
             move || {
                 let open = |patience: &Patience| Ok(screen.source(patience));
-                run_stream(pc, size, open, &patience, &shared)
+                run_stream(pc, size, 60, open, &patience, &shared)
             }
         });
         Stream {
@@ -359,12 +369,18 @@ fn streaming() -> (Stream, Device) {
 // ---- accept_device ----
 
 fn hello(token: [u8; 16]) -> Vec<u8> {
+    hello_at(token, 60)
+}
+
+/// From a device that shows `hz` pictures a second.
+fn hello_at(token: [u8; 16], hz: u32) -> Vec<u8> {
     let mut bytes = Vec::new();
     let message = Message::Hello {
         version: VERSION,
         token,
         width: SIZE.0,
         height: SIZE.1,
+        hz,
     };
     write_message(&mut bytes, &message).unwrap();
     bytes
@@ -372,7 +388,7 @@ fn hello(token: [u8; 16]) -> Vec<u8> {
 
 struct Accepting {
     port: u16,
-    thread: JoinHandle<anyhow::Result<(TcpStream, (u32, u32))>>,
+    thread: JoinHandle<anyhow::Result<Caller>>,
 }
 
 impl Accepting {
@@ -417,13 +433,14 @@ fn wrong_token_gets_nothing_and_real_device_still_connects() {
     assert_eq!(read_to_close(other).0, 0);
 
     let mut real = accepting.connect();
-    real.write_all(&hello(TOKEN)).unwrap();
+    real.write_all(&hello_at(TOKEN, 90)).unwrap();
     // What follows the greeting must still be there for the session.
     let mut bytes = Vec::new();
     write_message(&mut bytes, &Message::Pause).unwrap();
     real.write_all(&bytes).unwrap();
-    let (mut stream, size) = accepting.thread.join().unwrap().unwrap();
-    assert_eq!(size, SIZE);
+    let caller = accepting.thread.join().unwrap().unwrap();
+    assert_eq!((caller.size, caller.hz), (SIZE, 90));
+    let mut stream = caller.stream;
     assert_eq!(read_message(&mut stream).unwrap(), Message::Pause);
 }
 
@@ -542,6 +559,53 @@ fn silence_before_the_first_size_counts() {
     let (result, _) = stream.end(4 * SECOND);
     let error = result.unwrap_err();
     assert_eq!(error.downcast_ref(), Some(&Lost::Silent), "{error:#}");
+}
+
+/// It is connected and answers, but its screen is black.
+#[test]
+fn a_device_that_shows_nothing_starts_over_a_few_times() {
+    let (stream, device) = streaming();
+    let start = Instant::now();
+    // It takes no frames at all, so there is room for no more than a few.
+    for revival in 1..=3 {
+        assert_eq!(device.wait_long_for_start(), SIZE);
+        let due = 4 * SECOND * revival;
+        let took = start.elapsed();
+        assert!(
+            (due..due + 2 * SECOND * revival).contains(&took),
+            "{took:?}"
+        );
+        assert!(device.next_frame().1);
+    }
+    // A device that never shows anything is not started over for ever.
+    let end = Instant::now() + 6 * SECOND;
+    while Instant::now() < end {
+        let message = device.messages.recv_timeout(ms(100));
+        assert!(!matches!(message, Ok(Message::Start { .. })));
+    }
+    stream.stop();
+    stream.end(SECOND).0.unwrap();
+}
+
+#[test]
+fn a_device_that_shows_a_still_picture_does_not_start_over() {
+    let (stream, mut device) = streaming();
+    let end = Instant::now() + 7 * SECOND;
+    while Instant::now() < end {
+        match device.messages.recv_timeout(ms(100)) {
+            Ok(Message::Frame { seq, .. }) => {
+                device.ack(seq);
+                // The decoder keeps the last two.
+                if seq >= 2 {
+                    device.rendered(seq - 2);
+                }
+            }
+            Ok(other) => panic!("{other:?}"),
+            Err(_) => {}
+        }
+    }
+    stream.stop();
+    stream.end(SECOND).0.unwrap();
 }
 
 /// The app asks for this when its decoder failed.
@@ -970,10 +1034,14 @@ impl FakeAdb {
 
     /// Plays the app that has been opened.
     fn device(&self) -> Device {
+        self.device_at(60)
+    }
+
+    fn device_at(&self, hz: u32) -> Device {
         let (port, token) = self.launch();
         let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
         stream.set_nodelay(true).unwrap();
-        stream.write_all(&hello(token)).unwrap();
+        stream.write_all(&hello_at(token, hz)).unwrap();
         Device::new(stream)
     }
 
@@ -1045,6 +1113,43 @@ fn a_pulled_cable_is_told_apart_from_a_closed_app() {
     // `adb` can take a moment to notice.
     assert!(unplugged("pulled_and_noticed_late", true, false));
     assert!(!unplugged("app_closed", true, true));
+}
+
+/// The user had to pull the cable to get the picture back.
+#[test]
+fn a_device_that_does_not_answer_any_more_is_connected_anew() {
+    let adb = FakeAdb::new("silent_is_reconnected", "rem");
+    let session = adb.start(&Screen::default());
+    let device = adb.device();
+    device.expect_start(SIZE);
+    device.answers_pings.store(false, SeqCst);
+    wait_for_end(&session).unwrap();
+    assert!(session.unplugged());
+    assert!(!session.closed_on_device());
+    let log = adb.log();
+    assert_eq!(log.last().unwrap(), "-s SERIAL reconnect", "{log:#?}");
+}
+
+/// A phone with 90 Hz was held at 60.
+#[test]
+fn a_device_gets_as_many_pictures_as_its_screen_shows() {
+    let adb = FakeAdb::new("as_many_pictures", "rem");
+    let screen = Screen::default();
+    let mut session = adb.start(&screen);
+    let mut device = adb.device_at(90);
+    let (width, height) = SIZE;
+    let fps = 90;
+    assert_eq!(device.next(), Message::Start { width, height, fps });
+    screen.animate();
+    let (start, mut frames) = (Instant::now(), 0);
+    while start.elapsed() < 2 * SECOND {
+        let (seq, _) = device.next_frame();
+        device.ack(seq);
+        device.rendered(seq);
+        frames += 1;
+    }
+    assert!((165..=185).contains(&frames), "{frames} in 2 s");
+    session.stop();
 }
 
 #[test]
@@ -1333,7 +1438,8 @@ fn an_extended_display_lives_as_long_as_the_session() {
     // No display has this size.
     device.resize((1234, 566));
     show_until(&mut device, (1234, 566));
-    assert_eq!(session.unfitted(), Some((1234, 566)));
+    let unfitted = session.unfitted().unwrap();
+    assert_eq!((unfitted.window, unfitted.bars), ((1234, 566), true));
     let fitted = added();
     assert_eq!(fitted.len(), 1);
 

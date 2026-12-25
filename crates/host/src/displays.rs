@@ -15,8 +15,6 @@ use windows::core::{BOOL, HSTRING};
 use crate::layout::letterbox;
 use crate::vdd;
 
-/// What a stream shows. More would only cost time.
-const REFRESH_RATE: u32 = 60;
 /// While Windows rearranges the displays, its lists do not agree with each other.
 const ATTEMPTS: u32 = 20;
 const ATTEMPT_INTERVAL: Duration = Duration::from_millis(50);
@@ -75,6 +73,8 @@ pub struct Display {
     pub size: (u32, u32),
     pub origin: (i32, i32),
     pub primary: bool,
+    /// How often it is refreshed in a second.
+    pub hz: u32,
 }
 
 /// The displays that make up the desktop now.
@@ -114,6 +114,7 @@ fn try_attached() -> Option<Vec<Display>> {
             size: (mode.dmPelsWidth, mode.dmPelsHeight),
             origin: (position.x, position.y),
             primary: has(DISPLAY_DEVICE_PRIMARY_DEVICE),
+            hz: mode.dmDisplayFrequency,
         });
     }
     (!displays.is_empty()).then_some(displays)
@@ -166,9 +167,29 @@ pub(crate) fn modes(name: &str) -> Vec<Mode> {
     modes
 }
 
-/// Gives the display `name` a mode that it offers, until the displays change again. The
-/// primary display is refused, unless it is the only one there is.
-pub(crate) fn set_mode(name: &str, mode: Mode, turn: Turn, is_only: bool) -> anyhow::Result<()> {
+/// The refresh rate closest to `wanted` that does not slow it down, or else the highest. A
+/// rate like 59.94 can be listed as 59 or as 60.
+fn best_rate(rates: impl IntoIterator<Item = u32>, wanted: u32) -> Option<u32> {
+    let badness = |rate: &u32| (rate + 1 < wanted, rate.abs_diff(wanted));
+    rates.into_iter().min_by_key(badness)
+}
+
+/// The refresh rate that the display `name` can have in `mode` for `wanted` pictures a second.
+pub(crate) fn rate(name: &str, mode: Mode, wanted: u32) -> Option<u32> {
+    let offers = offers(name).into_iter();
+    let rates = offers.filter_map(|(m, s)| (m == mode).then_some(s.dmDisplayFrequency));
+    best_rate(rates, wanted)
+}
+
+/// Gives the display `name` a mode and a refresh rate that it offers, until the displays
+/// change again. The primary display is refused, unless it is the only one there is.
+pub(crate) fn set_mode(
+    name: &str,
+    mode: Mode,
+    turn: Turn,
+    hz: u32,
+    is_only: bool,
+) -> anyhow::Result<()> {
     let displays = attached()?;
     let display = displays.iter().find(|display| display.name == name);
     let display = display.context("the display is gone")?;
@@ -179,7 +200,7 @@ pub(crate) fn set_mode(name: &str, mode: Mode, turn: Turn, is_only: bool) -> any
     let (_, mut settings) = offers(name)
         .into_iter()
         .filter(|(offered, _)| *offered == mode)
-        .min_by_key(|(_, settings)| settings.dmDisplayFrequency.abs_diff(REFRESH_RATE))
+        .min_by_key(|(_, settings)| settings.dmDisplayFrequency.abs_diff(hz))
         .context("the display does not offer this mode")?;
     (settings.dmPelsWidth, settings.dmPelsHeight) = mode.turned(turn);
     settings.Anonymous1.Anonymous2.dmDisplayOrientation = match turn {
@@ -360,14 +381,73 @@ pub(crate) fn switch_off(target: Target) -> anyhow::Result<()> {
     if paths.is_empty() || paths.len() == before {
         return Ok(());
     }
-    make_one_primary(&paths, &mut modes);
+    arrange(&paths, &mut modes)
+}
+
+/// Makes `paths` all that the desktop is shown on. Nothing is saved, so Windows goes back to
+/// what it knows when a display comes or goes.
+fn arrange(
+    paths: &[DISPLAYCONFIG_PATH_INFO],
+    modes: &mut [DISPLAYCONFIG_MODE_INFO],
+) -> anyhow::Result<()> {
+    make_one_primary(paths, modes);
     let apply = |more| {
         let flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | more;
-        succeeded(unsafe { SetDisplayConfig(Some(&paths), Some(&modes), flags) })
+        succeeded(unsafe { SetDisplayConfig(Some(paths), Some(modes), flags) })
     };
     // Windows may have to close a gap that it leaves between the others.
     apply(SET_DISPLAY_CONFIG_FLAGS(0)).or_else(|_| apply(SDC_ALLOW_CHANGES))?;
     Ok(())
+}
+
+/// Makes the display `target`, which must be on, all that the desktop is shown on. Whatever
+/// Windows still draws elsewhere, perhaps on a screen that nobody can see any more, moves here.
+/// Does nothing if that is so already. Returns whether it did something.
+pub(crate) fn make_sole(target: Target) -> anyhow::Result<bool> {
+    let (paths, mut modes) = config(QDC_ONLY_ACTIVE_PATHS)?;
+    let Some(own) = only_path(&paths, target)? else {
+        return Ok(false);
+    };
+    arrange(&[own], &mut modes)?;
+    Ok(true)
+}
+
+/// The path of `target`, or `None` if there is no other.
+fn only_path(
+    paths: &[DISPLAYCONFIG_PATH_INFO],
+    target: Target,
+) -> anyhow::Result<Option<DISPLAYCONFIG_PATH_INFO>> {
+    let own = paths.iter().find(|path| target_of(path) == target);
+    let own = own.context("the display is not on")?;
+    Ok((paths.len() > 1).then_some(*own))
+}
+
+/// The displays that were on at one time, and how.
+pub(crate) struct Arrangement {
+    paths: Vec<DISPLAYCONFIG_PATH_INFO>,
+    modes: Vec<DISPLAYCONFIG_MODE_INFO>,
+}
+
+impl Arrangement {
+    pub(crate) fn now() -> anyhow::Result<Arrangement> {
+        let (paths, modes) = config(QDC_ONLY_ACTIVE_PATHS)?;
+        Ok(Arrangement { paths, modes })
+    }
+
+    /// Switches those on again that are still connected, as they were, and the others off.
+    /// Returns false, having done nothing, if there are none.
+    pub(crate) fn restore(mut self) -> anyhow::Result<bool> {
+        self.keep(&available(&paths(QDC_ALL_PATHS)?));
+        if self.paths.is_empty() {
+            return Ok(false);
+        }
+        arrange(&self.paths, &mut self.modes)?;
+        Ok(true)
+    }
+
+    fn keep(&mut self, connected: &[Target]) {
+        self.paths.retain(|p| connected.contains(&target_of(p)));
+    }
 }
 
 /// Makes the display `target` the primary one, as the user can do. Nothing is saved.
@@ -528,6 +608,46 @@ mod tests {
         let (paths, mut modes) = side_by_side(&all);
         make_one_primary(&paths[..2], &mut modes);
         assert_eq!(positions(&modes), all);
+    }
+
+    #[test]
+    fn a_screen_that_is_gone_is_not_switched_on_again() {
+        let mut before = Arrangement {
+            paths: vec![path(0, REAL, true), path(1, SECOND, true)],
+            modes: vec![],
+        };
+        let targets = |a: &Arrangement| a.paths.iter().map(target_of).collect::<Vec<_>>();
+        let [first, second] = targets(&before)[..] else {
+            panic!()
+        };
+        before.keep(&[first, second]);
+        assert_eq!(targets(&before), [first, second]);
+        before.keep(&[second]);
+        assert_eq!(targets(&before), [second]);
+        before.keep(&[]);
+        assert!(before.paths.is_empty());
+    }
+
+    #[test]
+    fn a_display_becomes_the_only_one_unless_it_is_off_or_alone() {
+        let paths = [path(0, REAL, true), path(1, VIRTUAL, true)];
+        let (real, own) = (target_of(&paths[0]), target_of(&paths[1]));
+        let found = only_path(&paths, own).unwrap();
+        assert_eq!(found.map(|p| target_of(&p)), Some(own));
+        assert!(only_path(&paths[1..], own).unwrap().is_none());
+        assert!(only_path(&paths[1..], real).is_err());
+    }
+
+    #[test]
+    fn takes_the_rate_that_does_not_slow_the_device_down() {
+        let usual = [24, 30, 60, 144, 240];
+        assert_eq!(best_rate(usual, 60), Some(60));
+        assert_eq!(best_rate(usual, 90), Some(144));
+        assert_eq!(best_rate([60, 90, 144], 90), Some(90));
+        // As Windows may list 59.94, and 89.98 of a phone.
+        assert_eq!(best_rate([59, 144], 60), Some(59));
+        assert_eq!(best_rate([24, 60], 90), Some(60));
+        assert_eq!(best_rate([], 90), None);
     }
 
     const fn mode(width: u32, height: u32) -> Mode {

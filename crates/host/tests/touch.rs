@@ -28,7 +28,7 @@ const DISPLAY: (u32, u32) = (1280, 800);
 struct Source(isize);
 
 impl FrameSource for Source {
-    fn configure(&mut self, _: (u32, u32)) -> anyhow::Result<()> {
+    fn configure(&mut self, _: (u32, u32), _: u32) -> anyhow::Result<()> {
         Ok(())
     }
     fn on_new_frame(&mut self, _: Box<dyn Fn() + Send + Sync>) {}
@@ -180,7 +180,7 @@ fn touches_reach_a_window_on_the_extended_display() {
     unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let _pointer = Pointer::keep();
     let virtual_display = VirtualDisplay::add(&Patience::default()).unwrap();
-    assert!(virtual_display.fit(DISPLAY).unwrap());
+    assert_eq!(virtual_display.fit(DISPLAY, 60).unwrap(), None);
     thread::sleep(Duration::from_millis(500));
     let display = virtual_display.display().unwrap();
     let cover = Cover::new(&display);
@@ -200,7 +200,7 @@ fn touches_reach_a_window_on_the_extended_display() {
         let (patience, shared) = (patience.clone(), shared.clone());
         let open =
             move |_: &Patience| Ok(Box::new(Source(display.monitor)) as Box<dyn FrameSource>);
-        move || run_stream(pc, PICTURE, open, &patience, &shared)
+        move || run_stream(pc, PICTURE, 60, open, &patience, &shared)
     });
     // Answers nothing, so the stream lasts 3 s from the last message.
     loop {

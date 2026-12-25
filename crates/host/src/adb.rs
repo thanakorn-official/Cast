@@ -45,7 +45,7 @@ impl fmt::Display for AdbError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             AdbError::NotFound => {
-                f.write_str("ไม่พบโปรแกรม adb: เปิด CastNoah ตอนที่ต่อเน็ต แล้วโปรแกรมจะโหลดให้เอง")
+                f.write_str("ไม่พบโปรแกรม adb: เปิด Cast ตอนที่ต่อเน็ต แล้วโปรแกรมจะโหลดให้เอง")
             }
             AdbError::InstallBlocked => f.write_str(
                 "อุปกรณ์ไม่ยอมให้ติดตั้งแอป: กดอนุญาตบนหน้าจออุปกรณ์ แล้วลองอีกครั้ง \
@@ -53,7 +53,7 @@ impl fmt::Display for AdbError {
             ),
             AdbError::NotOnUsb(serial) => write!(
                 f,
-                "ไม่พบอุปกรณ์ {serial} ที่สาย USB: CastNoah ส่งภาพผ่านสาย USB เท่านั้น \
+                "ไม่พบอุปกรณ์ {serial} ที่สาย USB: Cast ส่งภาพผ่านสาย USB เท่านั้น \
                  ใช้กับอุปกรณ์ที่ต่อ adb ผ่านเครือข่ายหรืออีมูเลเตอร์ไม่ได้ เสียบสาย USB แล้วลองอีกครั้ง"
             ),
             AdbError::Failed(message) => f.write_str(message),
@@ -139,6 +139,18 @@ impl Adb {
     pub fn remove_reverse(&self, serial: &str, port: u16) -> Result<(), AdbError> {
         let tcp = format!("tcp:{port}");
         checked(self.on(serial, &["reverse", "--remove", &tcp])?)?;
+        Ok(())
+    }
+
+    /// Has `adb` connect to the device anew, as if its cable had been pulled.
+    pub fn reconnect(&self, serial: &str) -> Result<(), AdbError> {
+        checked(self.on(serial, &["reconnect"])?)?;
+        Ok(())
+    }
+
+    /// The same for all devices that do not answer or have not been allowed yet.
+    pub fn reconnect_offline(&self) -> Result<(), AdbError> {
+        checked(run(&self.path, &["reconnect", "offline"], TIMEOUT)?)?;
         Ok(())
     }
 

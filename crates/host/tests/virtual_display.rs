@@ -99,14 +99,14 @@ fn fits_both_directions() {
     let display = VirtualDisplay::add(&Patience::default()).unwrap();
     for size in [(1280, 800), (800, 1280), (1280, 800)] {
         let start = Instant::now();
-        assert!(display.fit(size).unwrap(), "{size:?}");
+        assert_eq!(display.fit(size, 60).unwrap(), None, "{size:?}");
         println!("{size:?} after {:?}", start.elapsed());
         let now = without_handle(display.display().unwrap());
         assert_eq!(now.size, size);
         assert_eq!(added_to(&before), [now]);
     }
     // No display has this size.
-    assert!(!display.fit((1234, 566)).unwrap());
+    assert!(display.fit((1234, 566), 60).unwrap().unwrap().bars);
     drop(display);
     assert_eq!(arrangement(), before);
 }

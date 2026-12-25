@@ -22,7 +22,7 @@ use windows::Win32::System::Threading::*;
 use windows::core::{GUID, HSTRING};
 
 use crate::capture;
-use crate::displays::{self, Display, Mode, Target, Turn, attached, best_mode};
+use crate::displays::{self, Arrangement, Display, Mode, Target, Turn, attached, best_mode};
 use crate::patience::Patience;
 
 const INTERFACE: GUID = GUID::from_u128(0x00b41627_04c4_429e_a26e_0265cf50c8fa);
@@ -51,6 +51,9 @@ const GONE_TIMEOUT: Duration = Duration::from_secs(5);
 /// For Windows to stop using a display. That took up to 1 s.
 const OFF_TIMEOUT: Duration = Duration::from_secs(2);
 const FIT_TIMEOUT: Duration = Duration::from_secs(3);
+/// For Windows to show the desktop on nothing else.
+const SOLE_TIMEOUT: Duration = Duration::from_secs(4);
+const SOLE_INTERVAL: Duration = Duration::from_millis(300);
 /// How long Windows' lists may disagree about a display that is still connected. While the
 /// mode of ours changed, that was up to 0.76 s. Longer means that it was switched off.
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -72,6 +75,7 @@ const NOT_EXTENDED: &str =
     "Windows ไม่ยอมขยายหน้าจอไปที่จอเสริม ถ้าล็อกหน้าจออยู่ให้ปลดล็อก แล้วกด \"เริ่ม\" อีกครั้ง";
 const NOT_ALL_ON: &str =
     "จอจริงบางจอปิดอยู่หรือแสดงภาพซ้ำกัน กด Win+P แล้วเลือก \"ขยาย\" จากนั้นกด \"เริ่ม\" อีกครั้ง";
+const NOT_SOLE: &str = "Windows ไม่ยอมให้อุปกรณ์เป็นจอเดียวของคอม กด \"เริ่ม\" อีกครั้ง หรือใช้แบบจอเสริมแทน";
 const NOT_FITTED: &str = "ตั้งขนาดจอเสริมไม่ได้ กด \"เริ่ม\" อีกครั้ง";
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -111,6 +115,8 @@ pub struct VirtualDisplay {
     others: Vec<Target>,
     /// `None` until Windows has noticed it.
     target: Option<Target>,
+    /// The displays from before, if this is to be the only one. They come back at the end.
+    before: Option<Arrangement>,
     ping: Ping,
     /// For every wait except those for the driver's answers, which are needed to remove the
     /// display.
@@ -128,21 +134,76 @@ pub(crate) enum Presence {
     Gone,
 }
 
+/// How well a display suits a window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Unfitted {
+    pub window: (u32, u32),
+    /// How often the device can show another picture in a second.
+    pub hz: u32,
+    /// There are black bars. Otherwise the display is only slower than the device.
+    pub bars: bool,
+}
+
 impl VirtualDisplay {
     /// Adds a display and waits until it is part of the desktop.
     pub fn add(patience: &Patience) -> anyhow::Result<VirtualDisplay> {
+        Self::add_as(false, patience)
+    }
+
+    /// Like `add`. If it is to be the `sole` one, the others are off until this is dropped, or
+    /// until Windows notices that this program is gone.
+    pub fn add_as(sole: bool, patience: &Patience) -> anyhow::Result<VirtualDisplay> {
         patience.check()?;
         let deadline = Instant::now() + ADD_TIMEOUT;
+        let before = sole.then(Arrangement::now).transpose()?;
         // From here on, dropping `display` cleans up after a failure.
-        let mut display = Self::connect(deadline, patience)?;
+        let mut display = Self::connect(deadline, sole, patience)?;
+        display.before = before;
         display.join_desktop(deadline)?;
+        if sole {
+            display.become_sole()?;
+        }
         Ok(display)
     }
 
+    fn become_sole(&self) -> anyhow::Result<()> {
+        let deadline = Instant::now() + SOLE_TIMEOUT;
+        let target = self.target.context(GONE)?;
+        loop {
+            match displays::make_sole(target) {
+                Ok(false) => return Ok(()),
+                Err(e) if Instant::now() >= deadline => return Err(e.context(NOT_SOLE)),
+                // Looks again, whether or not Windows did it.
+                _ => {}
+            }
+            ensure!(Instant::now() < deadline, NOT_SOLE);
+            self.patience.sleep(SOLE_INTERVAL)?;
+        }
+    }
+
+    /// Windows can bring back a screen that is switched off, for example when its cable makes
+    /// it look new. If this is to be the only display, it is after this.
+    pub(crate) fn stay_sole(&self) {
+        if self.before.is_none() {
+            return;
+        }
+        if let Some(Err(e)) = self.target.map(displays::make_sole) {
+            eprintln!("another display stays on: {e:#}");
+        }
+    }
+
     /// Has the driver add a display, which Windows may not have noticed yet.
-    fn connect(deadline: Instant, patience: &Patience) -> anyhow::Result<VirtualDisplay> {
+    fn connect(
+        deadline: Instant,
+        sole: bool,
+        patience: &Patience,
+    ) -> anyhow::Result<VirtualDisplay> {
         let driver = Arc::new(Driver::open(&INTERFACE, HARDWARE_ID)?);
-        ensure!(displays::all_extended_except(MONITOR_ID)?, NOT_ALL_ON);
+        // The only display does not depend on how the others are arranged.
+        ensure!(
+            sole || displays::all_extended_except(MONITOR_ID)?,
+            NOT_ALL_ON
+        );
         wait_for_unused_displays(patience)?;
         // Capturing and encoding work with any choice, only slower.
         if let Err(e) = choose_primary_gpu(&driver) {
@@ -180,6 +241,7 @@ impl VirtualDisplay {
             driver,
             others,
             target: None,
+            before: None,
             ping,
             patience,
         })
@@ -201,7 +263,7 @@ impl VirtualDisplay {
                     return Ok(());
                 }
                 if Instant::now() >= next_extend {
-                    refusal = extend().err();
+                    refusal = extend(self.before.is_some()).err();
                     next_extend = Instant::now() + EXTEND_INTERVAL;
                     continue;
                 }
@@ -219,22 +281,37 @@ impl VirtualDisplay {
     }
 
     /// Gives it the mode that fills `window` best, unless it is the primary display beside a
-    /// monitor.
-    /// Returns whether the driver has a mode that is an exact fit.
-    pub fn fit(&self, window: (u32, u32)) -> anyhow::Result<bool> {
+    /// monitor, and a refresh rate for `hz` pictures a second.
+    /// Returns what is still wrong if the driver has no mode that suits both.
+    pub fn fit(&self, window: (u32, u32), hz: u32) -> anyhow::Result<Option<Unfitted>> {
         let display = self.display()?;
         let modes = displays::modes(&display.name);
-        let is_only = displays::has_monitor() == Some(false);
-        let fit = plan_fit(&display, &modes, window, is_only).context(NOT_FITTED)?;
-        if let Some((mode, turn)) = fit.change {
-            displays::set_mode(&display.name, mode, turn, is_only).context(NOT_FITTED)?;
+        let is_only = self.before.is_some() || displays::has_monitor() == Some(false);
+        let rate = |mode| displays::rate(&display.name, mode, hz);
+        let fit = plan_fit(&display, &modes, rate, window, is_only).context(NOT_FITTED)?;
+        if let Some((mode, turn, rate)) = fit.change {
+            displays::set_mode(&display.name, mode, turn, rate, is_only).context(NOT_FITTED)?;
             let deadline = Instant::now() + FIT_TIMEOUT;
-            while self.display()?.size != mode.turned(turn) {
-                ensure!(Instant::now() < deadline, NOT_FITTED);
+            loop {
+                let now = self.display()?;
+                let is_right = now.size == mode.turned(turn);
+                if is_right && now.hz.abs_diff(rate) <= 1 {
+                    break;
+                }
+                // The picture is right even if its rate is not.
+                ensure!(is_right || Instant::now() < deadline, NOT_FITTED);
+                if Instant::now() >= deadline {
+                    break;
+                }
                 self.patience.sleep(CHECK_INTERVAL)?;
             }
         }
-        Ok(fit.is_exact)
+        let is_slow = fit.hz + 1 < hz;
+        Ok((!fit.is_exact || is_slow).then_some(Unfitted {
+            window,
+            hz,
+            bars: !fit.is_exact,
+        }))
     }
 
     /// The display as it is now. Fails if it is not there any more, or will not stay.
@@ -294,6 +371,7 @@ impl Drop for VirtualDisplay {
             index: self.index,
             target: self.target,
             stop_pings: self.ping.stop.take(),
+            before: self.before.take(),
         };
         let deadline = Instant::now() + REMOVE_TIMEOUT;
         let thread = thread::spawn(move || removal.run());
@@ -319,28 +397,41 @@ fn is_connected(target: Target) -> bool {
 /// What to do so that a display fills a window.
 #[derive(PartialEq, Eq, Debug)]
 struct Fit {
-    /// The mode to set, if it has another one.
-    change: Option<(Mode, Turn)>,
+    /// The mode and the refresh rate to set, if it has others.
+    change: Option<(Mode, Turn, u32)>,
     /// Whether one of its modes leaves no black bars.
     is_exact: bool,
+    /// The refresh rate that it has then.
+    hz: u32,
 }
 
 /// `None` if there is nothing to choose from. The primary display stays as it is: the user
 /// must be able to work on it, and to make another one the primary again. Without a monitor
 /// there is no other one, and the device is where the user works.
-fn plan_fit(display: &Display, modes: &[Mode], window: (u32, u32), is_only: bool) -> Option<Fit> {
+/// `rate` says which refresh rate suits the device in a mode.
+fn plan_fit(
+    display: &Display,
+    modes: &[Mode],
+    rate: impl Fn(Mode) -> Option<u32>,
+    window: (u32, u32),
+    is_only: bool,
+) -> Option<Fit> {
     let best = best_mode(modes, window);
     if display.primary && !is_only {
         return Some(Fit {
             change: None,
             is_exact: best.is_none_or(|(mode, turn)| mode.turned(turn) == window),
+            hz: display.hz,
         });
     }
     let (mode, turn) = best?;
     let size = mode.turned(turn);
+    let hz = rate(mode).unwrap_or(display.hz);
+    let is_right = display.size == size && display.hz.abs_diff(hz) <= 1;
     Some(Fit {
-        change: (display.size != size).then_some((mode, turn)),
+        change: (!is_right).then_some((mode, turn, hz)),
         is_exact: size == window,
+        hz,
     })
 }
 
@@ -369,6 +460,7 @@ struct Removal {
     index: u32,
     target: Option<Target>,
     stop_pings: Option<Sender<()>>,
+    before: Option<Arrangement>,
 }
 
 impl Removal {
@@ -377,6 +469,10 @@ impl Removal {
         let name = self.target.and_then(|target| target.name().ok()?);
         // Big-endian, unlike the answer to `ADD`.
         let index = (self.index as u16).to_be_bytes();
+        // First of all, because Windows takes no display off the desktop if it is the last one.
+        if let Some(Err(e)) = self.before.map(Arrangement::restore) {
+            eprintln!("Windows has to bring back the displays by itself: {e:#}");
+        }
         let deadline = Instant::now() + REQUEST_TIMEOUT;
         // If it went away by itself, another program's display can have its number by now.
         let is_gone = self.target.is_some_and(|target| {
@@ -453,9 +549,12 @@ fn has_number(target: &Target, index: u32) -> bool {
     target.id.checked_sub(FIRST_TARGET) == Some(index)
 }
 
-/// Never changes a real display.
-fn extend() -> anyhow::Result<()> {
-    ensure!(displays::all_extended_except(MONITOR_ID)?, NOT_ALL_ON);
+/// Never changes a real display, unless the additional one is to be the `sole` one.
+fn extend(sole: bool) -> anyhow::Result<()> {
+    ensure!(
+        sole || displays::all_extended_except(MONITOR_ID)?,
+        NOT_ALL_ON
+    );
     displays::extend().context(NOT_EXTENDED)
 }
 
@@ -939,32 +1038,49 @@ mod tests {
             size,
             origin: (0, 0),
             primary,
+            hz: 60,
         }
     }
 
     #[test]
     fn a_display_gets_the_best_mode_unless_it_has_it() {
-        let plan = |size, window| plan_fit(&of_size(size, false), &MODES, window, false).unwrap();
-        let fit = |change, is_exact| Fit { change, is_exact };
-        let turned = Some((MODES[0], Turn::Portrait));
+        let plan = |size, window| {
+            plan_fit(&of_size(size, false), &MODES, |_| Some(60), window, false).unwrap()
+        };
+        let hz = 60;
+        let fit = |change, is_exact| Fit {
+            change,
+            is_exact,
+            hz,
+        };
+        let turned = Some((MODES[0], Turn::Portrait, hz));
         assert_eq!(plan((1920, 1080), (800, 1280)), fit(turned, true));
         assert_eq!(plan((800, 1280), (800, 1280)), fit(None, true));
-        let close = Some((MODES[1], Turn::Landscape));
+        let close = Some((MODES[1], Turn::Landscape, hz));
         assert_eq!(plan((1280, 800), (1528, 720)), fit(close, false));
         assert_eq!(plan((1920, 1080), (1528, 720)), fit(None, false));
         assert_eq!(
-            plan_fit(&of_size((1280, 800), false), &[], (1, 1), false),
+            plan_fit(&of_size((1280, 800), false), &[], |_| None, (1, 1), false),
             None
         );
     }
 
     #[test]
     fn the_primary_display_is_not_changed_beside_a_monitor() {
-        let plan =
-            |modes, window| plan_fit(&of_size((1920, 1080), true), modes, window, false).unwrap();
+        let plan = |modes, window| {
+            plan_fit(
+                &of_size((1920, 1080), true),
+                modes,
+                |_| Some(144),
+                window,
+                false,
+            )
+            .unwrap()
+        };
         let fit = |is_exact| Fit {
             change: None,
             is_exact,
+            hz: 60,
         };
         // It has black bars now, but adding this size would change nothing.
         assert_eq!(plan(&MODES, (1280, 800)), fit(true));
@@ -976,11 +1092,44 @@ mod tests {
 
     #[test]
     fn the_only_display_fits_the_device_although_it_is_the_primary() {
-        let plan = |window| plan_fit(&of_size((1920, 1080), true), &MODES, window, true);
-        let fit = |change, is_exact| Some(Fit { change, is_exact });
-        let turned = Some((MODES[0], Turn::Portrait));
+        let plan = |window| {
+            plan_fit(
+                &of_size((1920, 1080), true),
+                &MODES,
+                |_| Some(60),
+                window,
+                true,
+            )
+        };
+        let fit = |change, is_exact| {
+            Some(Fit {
+                change,
+                is_exact,
+                hz: 60,
+            })
+        };
+        let turned = Some((MODES[0], Turn::Portrait, 60));
         assert_eq!(plan((800, 1280)), fit(turned, true));
         assert_eq!(plan((1920, 1080)), fit(None, true));
+    }
+
+    /// A phone with 90 Hz was held at 60, whatever the driver offers.
+    #[test]
+    fn a_display_with_the_right_size_still_gets_the_rate_of_the_device() {
+        let plan = |rate| {
+            let display = of_size((1920, 1080), false);
+            plan_fit(&display, &MODES, |_| rate, (1920, 1080), false).unwrap()
+        };
+        let faster = plan(Some(90));
+        assert_eq!(faster.change, Some((plan_mode(), Turn::Landscape, 90)));
+        assert_eq!(faster.hz, 90);
+        // Windows lists 59.94 as either.
+        assert_eq!(plan(Some(59)).change, None);
+        assert_eq!((plan(None).change, plan(None).hz), (None, 60));
+    }
+
+    fn plan_mode() -> Mode {
+        best_mode(&MODES, (1920, 1080)).unwrap().0
     }
 
     #[test]
@@ -1239,7 +1388,7 @@ mod tests {
         display.display().unwrap();
         display.ping = failing_ping();
         assert!(display.display().is_err());
-        assert!(display.fit((1280, 800)).is_err());
+        assert!(display.fit((1280, 800), 60).is_err());
         // It is still connected, but not for long.
         assert_eq!(display.presence(), Presence::Gone);
     }
@@ -1249,7 +1398,7 @@ mod tests {
     fn leaves_no_display_when_adding_fails_halfway() {
         let before = displays::connected(MONITOR_ID).unwrap();
         let deadline = Instant::now() + ADD_TIMEOUT;
-        let mut display = VirtualDisplay::connect(deadline, &Patience::default()).unwrap();
+        let mut display = VirtualDisplay::connect(deadline, false, &Patience::default()).unwrap();
         // Its number now seems to belong to a display from before, which is an error.
         while display.others == before {
             display.others = displays::connected(MONITOR_ID).unwrap();

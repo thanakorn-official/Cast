@@ -9,8 +9,12 @@
         android:allowBackup="false"
         android:extractNativeLibs="true"
         android:hasCode="false"
-        android:label="CastNoah"
+        android:label="Cast"
         android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+
+        <meta-data
+            android:name="author"
+            android:value="Thanakorn Ruenayu (github.com/thanakorn-official)" />
 
         <!-- Not in the app drawer: it only works when the PC opens it. The permission keeps
              other apps from opening it; `adb` has it. Once closed it is no longer among the

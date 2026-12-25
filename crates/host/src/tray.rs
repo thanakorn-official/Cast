@@ -21,6 +21,11 @@ const CHANGED: u32 = WM_APP + 3;
 const ID: u32 = 1;
 const MENU_OPEN: usize = 1;
 const MENU_QUIT: usize = 2;
+const CREDIT: &str = concat!(
+    "Cast ",
+    env!("CARGO_PKG_VERSION"),
+    " © 2026 Thanakorn Ruenayu"
+);
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Event {
@@ -70,7 +75,7 @@ impl Tray {
                 picture: crate::theme::icon(),
                 restarted,
                 mood: Mood::Quiet,
-                text: "CastNoah".into(),
+                text: "Cast".into(),
                 icon: None,
             };
             STATE.set(Some(state));
@@ -306,6 +311,8 @@ fn show_menu(window: HWND) {
         let Ok(menu) = CreatePopupMenu() else { return };
         _ = AppendMenuW(menu, MF_STRING, MENU_OPEN, &HSTRING::from("เปิดหน้าต่าง"));
         _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, &HSTRING::from("ออก"));
+        _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+        _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(CREDIT));
         let mut mouse = POINT::default();
         _ = GetCursorPos(&mut mouse);
         // Otherwise a click elsewhere does not close the menu.

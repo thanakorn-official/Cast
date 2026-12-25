@@ -5,12 +5,16 @@ Unicode true
 !include FileFunc.nsh
 !include LogicLib.nsh
 
-!define PRODUCT "CastNoah"
-!define UNINSTALL "Software\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCT}"
+!define PRODUCT "Cast"
+; What the program was called before 0.5.0. Its folder and its place in the registry keep that name, so that
+; an update replaces what is there and NOAH finds it.
+!define KEPT "CastNoah"
+!define AUTHOR "Thanakorn Ruenayu"
+!define UNINSTALL "Software\Microsoft\Windows\CurrentVersion\Uninstall\${KEPT}"
 
 Name "${PRODUCT}"
 OutFile "${OUT}"
-InstallDir "$LOCALAPPDATA\Programs\${PRODUCT}"
+InstallDir "$LOCALAPPDATA\Programs\${KEPT}"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 VIProductVersion "${VERSION}.0"
@@ -18,7 +22,8 @@ VIAddVersionKey "ProductName" "${PRODUCT}"
 VIAddVersionKey "FileDescription" "${PRODUCT} installer"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
-VIAddVersionKey "LegalCopyright" ""
+VIAddVersionKey "LegalCopyright" "© 2026 ${AUTHOR} (github.com/thanakorn-official)"
+VIAddVersionKey "CompanyName" "${AUTHOR}"
 
 !define MUI_ICON "..\crates\host\assets\icon.ico"
 !define MUI_UNICON "..\crates\host\assets\icon.ico"
@@ -30,13 +35,13 @@ VIAddVersionKey "LegalCopyright" ""
 !insertmacro MUI_LANGUAGE "Thai"
 !insertmacro MUI_LANGUAGE "English"
 
-LangString OPEN ${LANG_THAI} "ปิด CastNoah ก่อน แล้วลองใหม่"
-LangString OPEN ${LANG_ENGLISH} "Close CastNoah first, then try again."
+LangString OPEN ${LANG_THAI} "ปิด Cast ก่อน แล้วลองใหม่"
+LangString OPEN ${LANG_ENGLISH} "Close Cast first, then try again."
 
 LangString ADB ${LANG_THAI} "กำลังโหลด Android SDK Platform-Tools จาก Google ถ้าคอมยังไม่มี"
 LangString ADB ${LANG_ENGLISH} "Downloading Android SDK Platform-Tools from Google, unless this PC has them"
-LangString LATER ${LANG_THAI} "ยังโหลดไม่ได้ CastNoah จะโหลดเองเมื่อเปิด"
-LangString LATER ${LANG_ENGLISH} "Not downloaded. CastNoah will do it when it is opened."
+LangString LATER ${LANG_THAI} "ยังโหลดไม่ได้ Cast จะโหลดเองเมื่อเปิด"
+LangString LATER ${LANG_ENGLISH} "Not downloaded. Cast will do it when it is opened."
 
 ; Never ends the program by force: a virtual display that vanishes at once can freeze every screen. The
 ; window is asked to close, as its own button does, and given time to take its displays down.
@@ -92,11 +97,12 @@ Section
   ; The shortcut and the program start in the last folder set here. Not in $INSTDIR: the adb server outlives
   ; the program and would hold on to the folder it was started in, so uninstalling could not remove it.
   SetOutPath "$PROFILE"
+  Delete "$SMPROGRAMS\${KEPT}.lnk"
   CreateShortcut "$SMPROGRAMS\${PRODUCT}.lnk" "$INSTDIR\castnoah.exe"
   WriteRegStr HKCU "${UNINSTALL}" "DisplayName" "${PRODUCT}"
   WriteRegStr HKCU "${UNINSTALL}" "DisplayIcon" "$INSTDIR\castnoah.exe"
   WriteRegStr HKCU "${UNINSTALL}" "DisplayVersion" "${VERSION}"
-  WriteRegStr HKCU "${UNINSTALL}" "Publisher" "NOAH"
+  WriteRegStr HKCU "${UNINSTALL}" "Publisher" "${AUTHOR}"
   WriteRegStr HKCU "${UNINSTALL}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${UNINSTALL}" "UninstallString" '"$INSTDIR\uninstall.exe"'
   WriteRegDWORD HKCU "${UNINSTALL}" "NoModify" 1
