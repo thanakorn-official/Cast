@@ -3,6 +3,7 @@
 pub mod adb;
 mod alarm;
 pub mod annexb;
+pub mod asleep;
 pub mod capture;
 pub mod displays;
 pub mod encoder;

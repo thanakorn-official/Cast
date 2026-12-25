@@ -27,7 +27,7 @@ use crate::patience::Patience;
 
 const INTERFACE: GUID = GUID::from_u128(0x00b41627_04c4_429e_a26e_0265cf50c8fa);
 const HARDWARE_ID: &str = r"Root\Parsec\VDA";
-const MONITOR_ID: &str = "PSCCDD0";
+pub(crate) const MONITOR_ID: &str = "PSCCDD0";
 
 /// The `Target::id` of the driver's display number 0. The others follow in order.
 const FIRST_TARGET: u32 = 256;
@@ -218,14 +218,16 @@ impl VirtualDisplay {
         }
     }
 
-    /// Gives it the mode that fills `window` best, unless it is the primary display now.
+    /// Gives it the mode that fills `window` best, unless it is the primary display beside a
+    /// monitor.
     /// Returns whether the driver has a mode that is an exact fit.
     pub fn fit(&self, window: (u32, u32)) -> anyhow::Result<bool> {
         let display = self.display()?;
         let modes = displays::modes(&display.name);
-        let fit = plan_fit(&display, &modes, window).context(NOT_FITTED)?;
+        let is_only = displays::has_monitor() == Some(false);
+        let fit = plan_fit(&display, &modes, window, is_only).context(NOT_FITTED)?;
         if let Some((mode, turn)) = fit.change {
-            displays::set_mode(&display.name, mode, turn).context(NOT_FITTED)?;
+            displays::set_mode(&display.name, mode, turn, is_only).context(NOT_FITTED)?;
             let deadline = Instant::now() + FIT_TIMEOUT;
             while self.display()?.size != mode.turned(turn) {
                 ensure!(Instant::now() < deadline, NOT_FITTED);
@@ -324,10 +326,11 @@ struct Fit {
 }
 
 /// `None` if there is nothing to choose from. The primary display stays as it is: the user
-/// must be able to work on it, and to make another one the primary again.
-fn plan_fit(display: &Display, modes: &[Mode], window: (u32, u32)) -> Option<Fit> {
+/// must be able to work on it, and to make another one the primary again. Without a monitor
+/// there is no other one, and the device is where the user works.
+fn plan_fit(display: &Display, modes: &[Mode], window: (u32, u32), is_only: bool) -> Option<Fit> {
     let best = best_mode(modes, window);
-    if display.primary {
+    if display.primary && !is_only {
         return Some(Fit {
             change: None,
             is_exact: best.is_none_or(|(mode, turn)| mode.turned(turn) == window),
@@ -633,7 +636,7 @@ fn interface_path(interface: &GUID) -> Option<String> {
     (result == CR_SUCCESS).then(|| strings(&list))?.pop()
 }
 
-pub(crate) fn is_installed() -> bool {
+pub fn is_installed() -> bool {
     installed_device(HARDWARE_ID).is_some()
 }
 
@@ -941,7 +944,7 @@ mod tests {
 
     #[test]
     fn a_display_gets_the_best_mode_unless_it_has_it() {
-        let plan = |size, window| plan_fit(&of_size(size, false), &MODES, window).unwrap();
+        let plan = |size, window| plan_fit(&of_size(size, false), &MODES, window, false).unwrap();
         let fit = |change, is_exact| Fit { change, is_exact };
         let turned = Some((MODES[0], Turn::Portrait));
         assert_eq!(plan((1920, 1080), (800, 1280)), fit(turned, true));
@@ -949,12 +952,16 @@ mod tests {
         let close = Some((MODES[1], Turn::Landscape));
         assert_eq!(plan((1280, 800), (1528, 720)), fit(close, false));
         assert_eq!(plan((1920, 1080), (1528, 720)), fit(None, false));
-        assert_eq!(plan_fit(&of_size((1280, 800), false), &[], (1, 1)), None);
+        assert_eq!(
+            plan_fit(&of_size((1280, 800), false), &[], (1, 1), false),
+            None
+        );
     }
 
     #[test]
-    fn the_primary_display_is_never_changed() {
-        let plan = |modes, window| plan_fit(&of_size((1920, 1080), true), modes, window).unwrap();
+    fn the_primary_display_is_not_changed_beside_a_monitor() {
+        let plan =
+            |modes, window| plan_fit(&of_size((1920, 1080), true), modes, window, false).unwrap();
         let fit = |is_exact| Fit {
             change: None,
             is_exact,
@@ -965,6 +972,15 @@ mod tests {
         assert_eq!(plan(&MODES, (1528, 720)), fit(false));
         // Then nobody can tell, which is no reason to end.
         assert_eq!(plan(&[], (1528, 720)), fit(true));
+    }
+
+    #[test]
+    fn the_only_display_fits_the_device_although_it_is_the_primary() {
+        let plan = |window| plan_fit(&of_size((1920, 1080), true), &MODES, window, true);
+        let fit = |change, is_exact| Some(Fit { change, is_exact });
+        let turned = Some((MODES[0], Turn::Portrait));
+        assert_eq!(plan((800, 1280)), fit(turned, true));
+        assert_eq!(plan((1920, 1080)), fit(None, true));
     }
 
     #[test]

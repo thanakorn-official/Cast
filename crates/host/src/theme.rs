@@ -139,6 +139,29 @@ pub fn primary(ui: &egui::Ui, text: &str) -> Button<'static> {
         .stroke(Stroke::new(1.0, colours.accent))
 }
 
+/// A setting that is on or off, whose box can be told from the background. Returns whether it
+/// was changed.
+pub fn check(ui: &mut egui::Ui, on: &mut bool, text: &str) -> bool {
+    let colours = colours(ui);
+    let changed = ui.scope(|ui| {
+        ui.spacing_mut().icon_width = 20.0;
+        ui.spacing_mut().icon_width_inner = 12.0;
+        let widgets = &mut ui.visuals_mut().widgets;
+        for widget in [
+            &mut widgets.inactive,
+            &mut widgets.hovered,
+            &mut widgets.active,
+        ] {
+            widget.bg_stroke = Stroke::new(1.5, colours.stone_dark);
+            widget.fg_stroke = Stroke::new(2.0, colours.ink);
+            widget.corner_radius = CornerRadius::same(5);
+        }
+        ui.checkbox(on, RichText::new(text).color(colours.ink))
+            .changed()
+    });
+    changed.inner
+}
+
 /// What went wrong and what to do about it.
 pub fn problem(ui: &mut egui::Ui, text: &str) {
     let colours = colours(ui);

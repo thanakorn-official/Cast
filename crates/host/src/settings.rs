@@ -8,10 +8,15 @@ use std::path::{Path, PathBuf};
 use crate::session::ScreenMode;
 
 /// One line for each device: its serial number, a space, and one of the words in `MODES`.
+/// Older versions leave out the line `NOT_ALONE`, like any other that they cannot read.
 pub struct Settings {
     path: PathBuf,
     modes: BTreeMap<String, ScreenMode>,
+    when_alone: bool,
 }
+
+/// There if a device is not to show the desktop by itself when the PC has no monitor.
+const NOT_ALONE: &str = "without-monitor off";
 
 const MODES: [(&str, ScreenMode); 2] = [
     ("mirror", ScreenMode::Mirror),
@@ -31,7 +36,24 @@ impl Settings {
         Settings {
             path: path.into(),
             modes: modes.collect(),
+            when_alone: !text.lines().any(|line| line == NOT_ALONE),
         }
+    }
+
+    /// Whether a device is to show the desktop by itself when the PC has no monitor.
+    pub fn when_alone(&self) -> bool {
+        self.when_alone
+    }
+
+    /// Like `set_mode`.
+    pub fn set_when_alone(&mut self, on: bool) -> io::Result<()> {
+        self.when_alone = on;
+        self.save()
+    }
+
+    /// Whether the user has chosen a mode for the device.
+    pub fn knows(&self, serial: &str) -> bool {
+        self.modes.contains_key(serial)
     }
 
     /// `Mirror` for a device that nothing is known about.
@@ -42,7 +64,14 @@ impl Settings {
     /// If this fails, the choice still counts until the program ends.
     pub fn set_mode(&mut self, serial: &str, mode: ScreenMode) -> io::Result<()> {
         self.modes.insert(serial.into(), mode);
+        self.save()
+    }
+
+    fn save(&self) -> io::Result<()> {
         let mut text = String::new();
+        if !self.when_alone {
+            text += &format!("{NOT_ALONE}\n");
+        }
         for (serial, mode) in &self.modes {
             for (word, _) in MODES.iter().filter(|(_, m)| m == mode) {
                 text += &format!("{serial} {word}\n");
@@ -95,6 +124,23 @@ mod tests {
         assert_eq!(again.mode("a"), ScreenMode::Extend);
         assert_eq!(again.mode("b"), ScreenMode::Mirror);
         assert_eq!(again.mode("c"), ScreenMode::Mirror);
+    }
+
+    #[test]
+    fn remembers_that_no_device_is_to_show_by_itself() {
+        let folder = Folder::new("alone");
+        let mut settings = Settings::load(&folder.file());
+        assert!(settings.when_alone());
+        settings.set_mode("a", ScreenMode::Extend).unwrap();
+        settings.set_when_alone(false).unwrap();
+        settings.set_mode("b", ScreenMode::Mirror).unwrap();
+
+        let mut again = Settings::load(&folder.file());
+        assert!(!again.when_alone());
+        assert_eq!(again.mode("a"), ScreenMode::Extend);
+        assert!(again.knows("b") && !again.knows("without-monitor"));
+        again.set_when_alone(true).unwrap();
+        assert!(Settings::load(&folder.file()).when_alone());
     }
 
     #[test]

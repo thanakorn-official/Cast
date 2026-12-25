@@ -5,6 +5,7 @@
 // No console window appears when the program is opened from Explorer.
 #![windows_subsystem = "windows"]
 
+mod alone;
 mod instance;
 mod probe;
 mod theme;

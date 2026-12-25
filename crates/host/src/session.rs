@@ -646,6 +646,7 @@ pub struct Session {
     shared: Arc<Shared>,
     unfitted: Arc<Mutex<Option<(u32, u32)>>>,
     unplugged: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -679,9 +680,10 @@ impl Session {
         let patience = Patience::default();
         let shared = Arc::new(Shared::default());
         let unplugged = Arc::new(AtomicBool::new(false));
+        let closed = Arc::new(AtomicBool::new(false));
         let thread = thread::spawn({
             let (patience, shared) = (patience.clone(), shared.clone());
-            let unplugged = unplugged.clone();
+            let (unplugged, closed) = (unplugged.clone(), closed.clone());
             move || {
                 let serve = || serve(&adb, &serial, &apk_dir, open_source, &patience, &shared);
                 // Cleaning up is part of `serve`, whatever way it ends.
@@ -696,6 +698,8 @@ impl Session {
                         let is_unplugged =
                             !patience.is_stopped() && is_unplugged(&e, &adb, &serial);
                         unplugged.store(is_unplugged, SeqCst);
+                        let is_closed = e.downcast_ref() == Some(&Lost::Closed);
+                        closed.store(is_closed && !is_unplugged, SeqCst);
                         Some(explain(&e, is_unplugged))
                     }
                     Err(_) => Some(UNEXPECTED.into()),
@@ -709,6 +713,7 @@ impl Session {
             shared,
             unfitted: Arc::default(),
             unplugged,
+            closed,
             thread: Some(thread),
         }
     }
@@ -742,6 +747,12 @@ impl Session {
     /// or ours.
     pub fn unplugged(&self) -> bool {
         self.unplugged.load(SeqCst)
+    }
+
+    /// Whether the session has ended because the app on the device was closed, most likely by
+    /// its user.
+    pub fn closed_on_device(&self) -> bool {
+        self.closed.load(SeqCst)
     }
 
     /// Returns when the thread has ended, the additional display is gone and the device is
@@ -878,6 +889,7 @@ mod tests {
             shared: Arc::default(),
             unfitted: Arc::new(Mutex::new(Some((1528, 720)))),
             unplugged: Arc::default(),
+            closed: Arc::default(),
             thread: None,
         };
         session.shared.set_state(SessionState::Paused);

@@ -6,4 +6,4 @@ default-members = ["crates/proto", "crates/host", "xtask"]
 
 [workspace.package]
 edition = "2024"
-version = "0.2.1"
+version = "0.3.0"

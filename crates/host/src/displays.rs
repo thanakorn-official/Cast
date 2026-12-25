@@ -9,9 +9,11 @@ use windows::Win32::Foundation::{
     ERROR_INSUFFICIENT_BUFFER, LPARAM, LUID, POINTL, RECT, WIN32_ERROR,
 };
 use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
 use windows::core::{BOOL, HSTRING};
 
 use crate::layout::letterbox;
+use crate::vdd;
 
 /// What a stream shows. More would only cost time.
 const REFRESH_RATE: u32 = 60;
@@ -165,12 +167,15 @@ pub(crate) fn modes(name: &str) -> Vec<Mode> {
 }
 
 /// Gives the display `name` a mode that it offers, until the displays change again. The
-/// primary display is refused.
-pub(crate) fn set_mode(name: &str, mode: Mode, turn: Turn) -> anyhow::Result<()> {
+/// primary display is refused, unless it is the only one there is.
+pub(crate) fn set_mode(name: &str, mode: Mode, turn: Turn, is_only: bool) -> anyhow::Result<()> {
     let displays = attached()?;
     let display = displays.iter().find(|display| display.name == name);
     let display = display.context("the display is gone")?;
-    ensure!(!display.primary, "the primary display must stay as it is");
+    ensure!(
+        !display.primary || is_only,
+        "the primary display must stay as it is"
+    );
     let (_, mut settings) = offers(name)
         .into_iter()
         .filter(|(offered, _)| *offered == mode)
@@ -230,6 +235,25 @@ pub(crate) fn connected(monitor: &str) -> anyhow::Result<Vec<Target>> {
     // One without a path was disconnected just now.
     targets.retain(|target| target.has_id(monitor));
     Ok(targets)
+}
+
+/// Whether a monitor is connected, on or off, not counting displays that only exist in
+/// software. `None` if this program cannot tell, as in a remote session.
+pub fn has_monitor() -> Option<bool> {
+    if unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0 {
+        return None;
+    }
+    let paths = paths(QDC_ALL_PATHS).ok()?;
+    Some(has_real(&paths, |target| target.has_id(vdd::MONITOR_ID)))
+}
+
+/// `is_ours` tells the virtual displays of our driver, which look like others to Windows.
+fn has_real(paths: &[DISPLAYCONFIG_PATH_INFO], is_ours: impl Fn(Target) -> bool) -> bool {
+    let is_virtual = |path: &&DISPLAYCONFIG_PATH_INFO| {
+        path.targetInfo.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL
+    };
+    let real: Vec<_> = paths.iter().filter(|p| !is_virtual(p)).copied().collect();
+    available(&real).into_iter().any(|target| !is_ours(target))
 }
 
 /// Whether every connected display is part of the desktop on its own, so that extending it
@@ -413,6 +437,10 @@ fn config(
         unsafe { GetDisplayConfigBufferSizes(which, &mut path_count, &mut mode_count) }
             .ok()
             .context(NOT_READABLE)?;
+        if path_count == 0 {
+            // Nothing is connected, and Windows takes no empty lists.
+            return Ok(Default::default());
+        }
         let mut paths = vec![Default::default(); path_count as usize];
         let mut modes = vec![Default::default(); mode_count as usize];
         let result = unsafe {
@@ -606,6 +634,34 @@ mod tests {
         let mut other_adapter = path(0, SECOND, true);
         other_adapter.sourceInfo.adapterId.LowPart = 1;
         assert!(real_are_extended(&[path(0, REAL, true), other_adapter]));
+    }
+
+    #[test]
+    fn only_a_display_that_is_connected_and_not_virtual_is_a_monitor() {
+        let has = |paths: &[_]| has_real(paths, |target| target.id == VIRTUAL);
+        assert!(!has(&[]));
+        assert!(!has(&[path(0, VIRTUAL, true)]));
+        let mut unplugged = path(0, REAL, false);
+        unplugged.targetInfo.targetAvailable = false.into();
+        assert!(!has(&[unplugged, path(0, VIRTUAL, true)]));
+        // That of another program.
+        let mut other = path(0, SECOND, true);
+        other.targetInfo.outputTechnology = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL;
+        assert!(!has(&[other]));
+        // One that is switched off can be switched on again.
+        assert!(has(&[path(0, REAL, false), path(1, VIRTUAL, true)]));
+        assert!(has(&[path(0, REAL, true), other]));
+    }
+
+    #[test]
+    #[ignore = "needs a monitor"]
+    fn finds_the_monitor_of_this_pc() {
+        let start = std::time::Instant::now();
+        for _ in 0..20 {
+            assert_eq!(has_monitor(), Some(true));
+            assert!(!crate::asleep::are_asleep());
+        }
+        println!("a look takes {:?}", start.elapsed() / 20);
     }
 
     #[test]

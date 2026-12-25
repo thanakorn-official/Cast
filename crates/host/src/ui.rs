@@ -12,15 +12,19 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use castnoah_host::adb::{Adb, AdbError, Device, DeviceState};
+use castnoah_host::asleep::are_asleep;
+use castnoah_host::displays::has_monitor;
 use castnoah_host::fit::{self, FitError, Remedy};
 use castnoah_host::session::{ScreenMode, Session, SessionState, apk_dir};
 use castnoah_host::settings::Settings;
 use castnoah_host::stats::StatsSnapshot;
+use castnoah_host::vdd;
 use eframe::egui::{self, Align, Button, Label, Layout, TextStyle, ViewportCommand, vec2};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, w};
 
+use crate::alone::{Alone, Step};
 use crate::theme::{self, Stone};
 
 const TITLE: &str = "CastNoah";
@@ -29,6 +33,8 @@ const MARGIN: i8 = 20;
 const START: &str = "เริ่ม";
 const STOP: &str = "หยุด";
 const SCAN_EVERY: Duration = Duration::from_secs(2);
+/// How often the monitors are looked at.
+const WATCH_EVERY: Duration = Duration::from_secs(1);
 /// How often a session is looked at, which also updates its figures.
 const LOOK_EVERY: Duration = Duration::from_millis(500);
 /// After this, a device that ends its session and is still listed has been plugged in again
@@ -45,6 +51,7 @@ const REGISTERED: &str = "เพิ่มขนาดไว้แล้ว แ�
 const NO_REMEDY: &str = "มีแถบดำ เพราะไดรเวอร์ไม่มีขนาดที่พอดี ใช้ต่อได้ตามปกติ";
 const ONE_EXTENDS: &str = "จอเสริมใช้ได้ทีละเครื่อง เลือก \"แสดงซ้ำ\" หรือหยุดอีกเครื่องก่อน";
 const UNPLUGGED: &str = "สายหลุด เสียบกลับแล้วจะแสดงต่อเอง";
+const WHEN_ALONE: &str = "เมื่อคอมไม่มีจอ ให้แสดงบนอุปกรณ์เอง";
 const FIT: &str = "ปรับให้พอดีจอ";
 const FITTING: &str = "กำลังปรับขนาดจอ ถ้า Windows ถามว่าจะอนุญาตหรือไม่ ให้กด \"ใช่\"";
 const MODES: [(ScreenMode, &str); 2] = [
@@ -244,6 +251,43 @@ fn after_fit(result: Result<(), FitError>, closing: bool) -> AfterFit {
     }
 }
 
+/// What is said below the switch for a PC without a monitor. `showing` is the name of the device
+/// that shows the desktop for this reason.
+fn alone_text(on: bool, pc: Pc, showing: Option<&str>) -> Option<String> {
+    if let Some(name) = showing {
+        let name = readable(name);
+        return Some(format!(
+            "ไม่พบจอคอม จึงแสดงบน {name} ให้เอง ต่อจอกลับมาแล้วจะหยุดเอง"
+        ));
+    }
+    if !on {
+        return None;
+    }
+    let text = if pc.has_driver {
+        "เช่น จอเสียหรือถอดสายจอ ต้องเปิดโปรแกรมนี้ไว้ และเสียบสายอุปกรณ์ที่เคยกดอนุญาตแล้ว"
+    } else {
+        "ยังใช้ไม่ได้ ต้องติดตั้งไดรเวอร์ Parsec Virtual Display Driver ก่อน ดูวิธีใน README"
+    };
+    Some(text.into())
+}
+
+/// The devices to show the desktop on by itself, the best one first: `last` showed it last, and
+/// for the others the user may have chosen something before.
+fn candidates<'a>(listed: &'a [Device], settings: &Settings, last: Option<&str>) -> Vec<&'a str> {
+    let ready = listed.iter().filter(|d| d.state == DeviceState::Ready);
+    let mut ready: Vec<_> = ready.collect();
+    ready.sort_by_key(|d| {
+        let is_last = last == Some(&*d.serial);
+        (!is_last, !settings.knows(&d.serial), &d.model, &d.serial)
+    });
+    ready.into_iter().map(|d| &*d.serial).collect()
+}
+
+/// `adb` writes the spaces of a name as underscores.
+fn readable(model: &str) -> String {
+    model.replace('_', " ")
+}
+
 // ---- What is listed ----
 
 /// The devices to show: those that `adb` lists, and those with something left to say.
@@ -357,17 +401,35 @@ fn why_not(serial: &str, mode: ScreenMode, running: &[(&str, ScreenMode)]) -> Op
     }
 }
 
+/// How a session shows the desktop.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct How {
+    mode: ScreenMode,
+    /// It was begun because the PC has no monitor, and ends when there is one.
+    alone: bool,
+}
+
+impl How {
+    /// There is nothing to mirror then.
+    const ALONE: How = How {
+        mode: ScreenMode::Extend,
+        alone: true,
+    };
+}
+
 /// A device that was unplugged while it showed the screen.
 struct Resume {
     device: Device,
+    how: How,
     since: Instant,
     seen_gone: bool,
 }
 
 impl Resume {
-    fn new(device: Device, now: Instant) -> Resume {
+    fn new(device: Device, how: How, now: Instant) -> Resume {
         Resume {
             device,
+            how,
             since: now,
             seen_gone: false,
         }
@@ -427,10 +489,50 @@ fn scan(ctx: egui::Context) -> Receiver<Scan> {
     scans
 }
 
+/// What the PC has.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Pc {
+    /// `None` while nobody can tell.
+    monitor: Option<bool>,
+    /// The one for virtual displays.
+    has_driver: bool,
+}
+
+impl Pc {
+    const UNKNOWN: Pc = Pc {
+        monitor: None,
+        has_driver: true,
+    };
+}
+
+/// Reports each change of what the PC has.
+fn watch(ctx: egui::Context) -> Receiver<Pc> {
+    let (sender, changes) = mpsc::channel();
+    // Not joined, like the scan.
+    thread::spawn(move || {
+        let mut last = None;
+        loop {
+            let pc = Pc {
+                monitor: has_monitor().filter(|_| !are_asleep()),
+                has_driver: vdd::is_installed(),
+            };
+            if last != Some(pc) {
+                if sender.send(pc).is_err() {
+                    break;
+                }
+                ctx.request_repaint();
+                last = Some(pc);
+            }
+            thread::sleep(WATCH_EVERY);
+        }
+    });
+    changes
+}
+
 /// The session of a device. Each device has one at most.
 struct Active {
     device: Device,
-    mode: ScreenMode,
+    how: How,
     phase: Phase,
 }
 
@@ -505,6 +607,11 @@ struct App {
     waiting: Vec<Resume>,
     resumed: Resumed,
     settings: Settings,
+    changes: Receiver<Pc>,
+    pc: Pc,
+    alone: Alone,
+    /// The serial number of the device that showed something last.
+    last: Option<String>,
     /// The window is to close as soon as all sessions have ended.
     closing: bool,
 }
@@ -521,14 +628,26 @@ impl App {
             waiting: Vec::new(),
             resumed: Resumed::default(),
             settings: Settings::load(&settings_path()),
+            changes: watch(ctx.clone()),
+            pc: Pc::UNKNOWN,
+            alone: Alone::default(),
+            last: None,
             closing: false,
         }
     }
 
-    fn why_not(&self, serial: &str) -> Option<WhyNot> {
-        let running = self.active.iter().map(|a| (&*a.device.serial, a.mode));
-        let running: Vec<_> = running.collect();
-        why_not(serial, self.settings.mode(serial), &running)
+    /// `mode` is the one to start with.
+    fn why_not(&self, serial: &str, mode: ScreenMode) -> Option<WhyNot> {
+        let running = self.active.iter().map(|a| (&*a.device.serial, a.how.mode));
+        why_not(serial, mode, &running.collect::<Vec<_>>())
+    }
+
+    /// As the user has chosen.
+    fn chosen(&self, serial: &str) -> How {
+        How {
+            mode: self.settings.mode(serial),
+            alone: false,
+        }
     }
 
     fn active(&self, serial: &str) -> Option<&Active> {
@@ -541,18 +660,18 @@ impl App {
     }
 
     /// `note` stays below the status.
-    fn start(&mut self, device: Device, note: Option<String>) {
-        let mode = self.settings.mode(&device.serial);
-        if self.closing || self.why_not(&device.serial).is_some() {
+    fn start(&mut self, device: Device, how: How, note: Option<String>) {
+        if self.closing || self.why_not(&device.serial, how.mode).is_some() {
             return;
         }
         match Adb::locate() {
             Ok(adb) => {
                 self.roster.started(&device.serial);
-                let session = Session::start(adb, device.serial.clone(), apk_dir(), mode);
+                self.last = Some(device.serial.clone());
+                let session = Session::start(adb, device.serial.clone(), apk_dir(), how.mode);
                 self.active.push(Active {
                     device,
-                    mode,
+                    how,
                     phase: Phase::Running { session, note },
                 });
             }
@@ -570,11 +689,18 @@ impl App {
         let serial = &device.serial;
         let is_waiting = |resume: &Resume| resume.device.serial == *serial;
         match action {
-            Action::StartOrStop if self.active(serial).is_some() => self.stop(serial, ctx),
+            Action::StartOrStop if self.active(serial).is_some() => {
+                self.alone.decline();
+                self.stop(serial, ctx);
+            }
             Action::StartOrStop if self.waiting.iter().any(is_waiting) => {
+                self.alone.decline();
                 self.waiting.retain(|resume| !is_waiting(resume));
             }
-            Action::StartOrStop => self.start(device, None),
+            Action::StartOrStop => {
+                let how = self.chosen(serial);
+                self.start(device, how, None);
+            }
             Action::Choose(mode) => {
                 if let Err(e) = self.settings.set_mode(serial, mode) {
                     eprintln!("cannot save the settings: {e}");
@@ -613,11 +739,16 @@ impl App {
             Phase::Running { session, .. } => {
                 if let SessionState::Ended(note) = session.state() {
                     let (device, now) = (active.device.clone(), Instant::now());
+                    let how = active.how;
+                    let was_closed = session.closed_on_device();
                     if session.unplugged() && !self.closing && self.resumed.allows(serial, now) {
                         self.roster.ended(device.clone(), None);
-                        self.waiting.push(Resume::new(device, now));
+                        self.waiting.push(Resume::new(device, how, now));
                     } else {
                         self.roster.ended(device, note);
+                    }
+                    if was_closed {
+                        self.alone.decline();
                     }
                     self.stop(serial, ctx);
                 }
@@ -644,12 +775,65 @@ impl App {
             let serial = resume.device.serial.clone();
             let is_due = resume.is_due(&self.roster.listed, now);
             // The old session may still be cleaning up.
-            if is_due && self.why_not(&serial).is_none() {
+            if is_due && self.why_not(&serial, resume.how.mode).is_none() {
                 self.resumed.add(&serial, now);
-                self.start(resume.device, None);
+                self.start(resume.device, resume.how, None);
             } else {
                 self.waiting.push(resume);
             }
+        }
+    }
+
+    /// Shows the desktop on a device if the PC has no monitor, and ends that when it has one.
+    fn watch_monitor(&mut self, ctx: &egui::Context) {
+        while let Ok(pc) = self.changes.try_recv() {
+            self.pc = pc;
+        }
+        let is_wanted = self.settings.when_alone() && self.pc.has_driver && !self.closing;
+        let listed = if is_wanted { &*self.roster.listed } else { &[] };
+        let ready = candidates(listed, &self.settings, self.last.as_deref());
+        let is_showing = !self.active.is_empty();
+        let step = self
+            .alone
+            .next(self.pc.monitor, is_showing, &ready, Instant::now());
+        match step {
+            Some(Step::Show(serial)) => {
+                // Another device takes the place of one that was unplugged.
+                self.waiting.retain(|resume| !resume.how.alone);
+                let device = self.roster.listed.iter().find(|d| d.serial == serial);
+                if let Some(device) = device.cloned() {
+                    self.start(device, How::ALONE, None);
+                }
+            }
+            Some(Step::Stop) => {
+                self.waiting.retain(|resume| !resume.how.alone);
+                let begun = self.active.iter().filter(|a| a.how.alone);
+                let begun: Vec<_> = begun.map(|a| a.device.serial.clone()).collect();
+                for serial in begun {
+                    self.stop(&serial, ctx);
+                }
+            }
+            None => {}
+        }
+        if self.pc.monitor == Some(false) {
+            // Time alone can be a reason to start.
+            ctx.request_repaint_after(LOOK_EVERY);
+        }
+    }
+
+    /// The switch for a PC without a monitor, and what it means now.
+    fn show_alone(&mut self, ui: &mut egui::Ui) {
+        let mut on = self.settings.when_alone();
+        if theme::check(ui, &mut on, WHEN_ALONE)
+            && let Err(e) = self.settings.set_when_alone(on)
+        {
+            eprintln!("cannot save the settings: {e}");
+        }
+        let showing = self.active.iter().find(|a| a.how.alone);
+        let showing = showing.map(|a| &*a.device.model);
+        if let Some(text) = alone_text(on, self.pc, showing) {
+            let hint = egui::RichText::new(text).color(theme::colours(ui).ink_2);
+            ui.add(Label::new(hint).wrap());
         }
     }
 
@@ -657,6 +841,7 @@ impl App {
     fn finish_fit(&mut self, serial: &str) {
         let Some(Active {
             device,
+            how,
             phase: Phase::Fitting { thread, .. },
             ..
         }) = self.take_active(serial)
@@ -665,7 +850,7 @@ impl App {
         };
         let result = thread.join().unwrap_or(Err(FitError::PANICKED));
         match after_fit(result, self.closing) {
-            AfterFit::Start(note) => self.start(device, note),
+            AfterFit::Start(note) => self.start(device, how, note),
             AfterFit::Say(text) => {
                 self.closing = false;
                 self.roster.ended(device, Some(text));
@@ -676,8 +861,9 @@ impl App {
 
     fn view(&self, row: &Row) -> View {
         let serial = &row.device.serial;
-        let mode = self.settings.mode(serial);
-        let phase = self.active(serial).map(|a| &a.phase);
+        let active = self.active(serial);
+        let phase = active.map(|a| &a.phase);
+        let mode = active.map_or_else(|| self.settings.mode(serial), |a| a.how.mode);
         if let Some(Phase::Running { session, note }) = phase {
             return running_view(
                 &row.device,
@@ -688,10 +874,11 @@ impl App {
                 session.unfitted().map(fit::remedy),
             );
         }
-        if phase.is_none() && self.waiting.iter().any(|r| r.device.serial == *serial) {
-            return waiting_view(row, mode);
+        let waiting = self.waiting.iter().find(|r| r.device.serial == *serial);
+        if let (None, Some(resume)) = (phase, waiting) {
+            return waiting_view(row, resume.how.mode);
         }
-        let why_not = self.why_not(serial);
+        let why_not = self.why_not(serial, mode);
         let is_ready = row.attached && row.device.state == DeviceState::Ready;
         let (status, button) = match phase {
             Some(Phase::Fitting { .. }) => (FITTING.into(), "กำลังปรับ…"),
@@ -748,6 +935,7 @@ impl eframe::App for App {
             }
         }
         self.resume();
+        self.watch_monitor(ctx);
         if self.closing && self.active.is_empty() {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
@@ -779,6 +967,8 @@ impl eframe::App for App {
                         });
                     }
                     clicked = show_rows(ui, &rows, |row| self.view(row));
+                    ui.add_space(8.0);
+                    self.show_alone(ui);
                 });
         });
         if let Some((device, action)) = clicked {
@@ -800,8 +990,7 @@ fn show_rows(
         // Without an id of its own, a button would take over the press on the one that was in
         // its place before.
         let pressed = ui.push_id(&row.device.serial, |ui| {
-            // adb writes the spaces of a name as underscores.
-            show_row(ui, &row.device.model.replace('_', " "), &view)
+            show_row(ui, &readable(&row.device.model), &view)
         });
         if let Some(action) = pressed.inner {
             clicked = Some((row.device.clone(), action));
@@ -1005,11 +1194,43 @@ mod tests {
     }
 
     const S: Duration = Duration::from_secs(1);
+    const HOW: How = How {
+        mode: Mirror,
+        alone: false,
+    };
+
+    /// Without a monitor nobody can choose, so it takes the one that is most likely right.
+    #[test]
+    fn prefers_the_device_that_was_used_before() {
+        let file = std::env::temp_dir().join(format!("castnoah-ui-{}.txt", std::process::id()));
+        std::fs::write(&file, "c mirror\nd extend\n").unwrap();
+        let settings = Settings::load(&file);
+        std::fs::remove_file(&file).unwrap();
+        let locked = device("d", DeviceState::Unauthorized);
+        let listed = [ready("b"), ready("a"), locked, ready("c")];
+        assert_eq!(candidates(&listed, &settings, None), ["c", "a", "b"]);
+        assert_eq!(candidates(&listed, &settings, Some("b")), ["b", "c", "a"]);
+        assert_eq!(candidates(&listed, &settings, Some("d")), ["c", "a", "b"]);
+    }
+
+    #[test]
+    fn says_what_happens_without_a_monitor() {
+        let pc = |has_driver| Pc {
+            monitor: Some(true),
+            has_driver,
+        };
+        assert_eq!(alone_text(false, pc(false), None), None);
+        let text = |has_driver| alone_text(true, pc(has_driver), None).unwrap();
+        assert!(text(true).contains("เคยกดอนุญาต"));
+        assert!(text(false).contains("Parsec"));
+        let showing = alone_text(true, pc(true), Some("Tab_7")).unwrap();
+        assert!(showing.contains("แสดงบน Tab 7 ให้เอง"));
+    }
 
     #[test]
     fn resumes_when_the_device_is_back_and_may_be_used() {
         let start = Instant::now();
-        let mut resume = Resume::new(ready("a"), start);
+        let mut resume = Resume::new(ready("a"), HOW, start);
         assert!(!resume.is_due(&[ready("b")], start));
         for state in [DeviceState::Offline, DeviceState::Unauthorized] {
             assert!(!resume.is_due(&[device("a", state)], start + 60 * S));
@@ -1020,7 +1241,7 @@ mod tests {
     #[test]
     fn resumes_after_a_gap_that_no_scan_saw() {
         let start = Instant::now();
-        let mut resume = Resume::new(ready("a"), start);
+        let mut resume = Resume::new(ready("a"), HOW, start);
         // This can still be the list from before.
         assert!(!resume.is_due(&[ready("a")], start + 2 * S));
         assert!(resume.is_due(&[ready("a")], start + UNNOTICED));
