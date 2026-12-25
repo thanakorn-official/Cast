@@ -1,6 +1,7 @@
 //! Without arguments, opens the control window.
 //! `castnoah --probe <serial> --seconds <n> [--extend]` streams to one device and measures.
 //! `castnoah --fit-display <width>x<height>` is what the window runs as administrator.
+//! `castnoah --get-adb` is what the installer runs: it downloads `adb` if this PC has none.
 
 // No console window appears when the program is opened from Explorer.
 #![windows_subsystem = "windows"]
@@ -9,12 +10,14 @@ mod alone;
 mod instance;
 mod probe;
 mod theme;
+mod tray;
 mod ui;
 
 use std::process::ExitCode;
 use std::time::Duration;
 
 use castnoah_host::fit;
+use castnoah_host::platform_tools;
 use castnoah_host::session::ScreenMode;
 use instance::Instance;
 use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
@@ -40,6 +43,7 @@ enum Command<'a> {
     },
     /// Adds this size to the virtual display.
     FitDisplay((u32, u32)),
+    GetAdb,
     /// The arguments are wrong.
     Usage,
 }
@@ -53,6 +57,7 @@ fn parse_args<'a>(args: &[&'a str]) -> Command<'a> {
         ["--probe", serial, "--seconds", seconds, "--extend"] => {
             parse_probe(serial, seconds, ScreenMode::Extend)
         }
+        ["--get-adb"] => Some(Command::GetAdb),
         ["--fit-display", size] => fit::parse_size(size).map(Command::FitDisplay),
         _ => None,
     };
@@ -92,6 +97,13 @@ fn main() -> ExitCode {
                 eprintln!("{e}");
                 // An `ExitCode` has no room for the reason.
                 std::process::exit(e.exit_code() as i32)
+            }
+        },
+        Command::GetAdb => match platform_tools::fetch(&|_| {}) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
             }
         },
         Command::Window | Command::Usage => {
@@ -165,6 +177,8 @@ mod tests {
     #[test]
     fn opens_the_window_without_arguments() {
         assert_eq!(parse_args(&[]), Command::Window);
+        assert_eq!(parse_args(&["--get-adb"]), Command::GetAdb);
+        assert_eq!(parse_args(&["--get-adb", "more"]), Command::Usage);
     }
 
     #[test]

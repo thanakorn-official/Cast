@@ -15,23 +15,32 @@ use castnoah_host::adb::{Adb, AdbError, Device, DeviceState};
 use castnoah_host::asleep::are_asleep;
 use castnoah_host::displays::has_monitor;
 use castnoah_host::fit::{self, FitError, Remedy};
+use castnoah_host::platform_tools;
 use castnoah_host::session::{ScreenMode, Session, SessionState, apk_dir};
 use castnoah_host::settings::Settings;
 use castnoah_host::stats::StatsSnapshot;
 use castnoah_host::vdd;
 use eframe::egui::{self, Align, Button, Label, Layout, TextStyle, ViewportCommand, vec2};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, w};
 
 use crate::alone::{Alone, Step};
 use crate::theme::{self, Stone};
+use crate::tray::{self, Mood, Tray};
 
 const TITLE: &str = "CastNoah";
 /// Between the edge of the window and what is in it.
 const MARGIN: i8 = 20;
 const START: &str = "เริ่ม";
 const STOP: &str = "หยุด";
+/// After this, `adb` is downloaded again if that did not work.
+const FETCH_AGAIN: Duration = Duration::from_secs(60);
 const SCAN_EVERY: Duration = Duration::from_secs(2);
 /// How often the monitors are looked at.
 const WATCH_EVERY: Duration = Duration::from_secs(1);
@@ -52,6 +61,12 @@ const NO_REMEDY: &str = "มีแถบดำ เพราะไดรเวอ
 const ONE_EXTENDS: &str = "จอเสริมใช้ได้ทีละเครื่อง เลือก \"แสดงซ้ำ\" หรือหยุดอีกเครื่องก่อน";
 const UNPLUGGED: &str = "สายหลุด เสียบกลับแล้วจะแสดงต่อเอง";
 const WHEN_ALONE: &str = "เมื่อคอมไม่มีจอ ให้แสดงบนอุปกรณ์เอง";
+const KEEP_RUNNING: &str = "ปิดหน้าต่างแล้วยังทำงานต่อที่ไอคอนข้างนาฬิกา";
+const WINDOW: egui::Vec2 = vec2(640.0, 330.0);
+/// The width of the card beside the clock, and its height at most.
+const CARD: egui::Vec2 = vec2(580.0, 460.0);
+/// The click on the icon that takes the focus from the card also arrives as a click.
+const SAME_CLICK: Duration = Duration::from_millis(350);
 const FIT: &str = "ปรับให้พอดีจอ";
 const FITTING: &str = "กำลังปรับขนาดจอ ถ้า Windows ถามว่าจะอนุญาตหรือไม่ ให้กด \"ใช่\"";
 const MODES: [(ScreenMode, &str); 2] = [
@@ -64,9 +79,8 @@ pub fn run() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)
-            // Empty, so that Windows' own icon is used and not egui's logo.
-            .with_icon(egui::IconData::default())
-            .with_inner_size([640.0, 300.0])
+            .with_icon(theme::icon().unwrap_or_default())
+            .with_inner_size(WINDOW)
             .with_min_inner_size([560.0, 160.0]),
         ..Default::default()
     };
@@ -83,8 +97,25 @@ fn find_window() -> Option<HWND> {
     unsafe { FindWindowW(w!("Window Class"), &HSTRING::from(TITLE)) }.ok()
 }
 
+/// Takes away the button that Windows gives every window that is shown: the card beside the clock should
+/// have none. It is back when the window is shown again.
+fn leave_taskbar() {
+    let Some(window) = find_window() else { return };
+    unsafe {
+        let taskbar: windows::core::Result<ITaskbarList> =
+            CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER);
+        if let Ok(taskbar) = taskbar {
+            _ = taskbar.HrInit();
+            _ = taskbar.DeleteTab(window);
+        }
+    }
+}
+
 /// Brings the window of another copy of this program to the front, if it has one.
 pub fn show_existing() -> bool {
+    if tray::open_existing() {
+        return true;
+    }
     let Some(window) = find_window() else {
         return false;
     };
@@ -465,7 +496,13 @@ impl Resumed {
 
 // ---- The window ----
 
-type Scan = Result<Vec<Device>, AdbError>;
+#[derive(Debug, Clone, PartialEq)]
+enum Scan {
+    Devices(Vec<Device>),
+    /// This PC had no `adb`, and this many percent of it have arrived.
+    Fetching(u8),
+    Failed(String),
+}
 
 /// Lists the devices every now and then, and reports each change.
 fn scan(ctx: egui::Context) -> Receiver<Scan> {
@@ -473,10 +510,30 @@ fn scan(ctx: egui::Context) -> Receiver<Scan> {
     // Not joined: it may be waiting for `adb`, and holds nothing that needs cleaning up.
     thread::spawn(move || {
         let mut last = None;
+        let mut fetched = None;
         loop {
             // Looked for each time, so that installing it later is enough.
-            let found = Adb::locate().and_then(|adb| adb.devices());
-            if last.as_ref() != Some(&found) {
+            let found = match Adb::locate().and_then(|adb| adb.devices()) {
+                Ok(devices) => Scan::Devices(devices),
+                Err(AdbError::NotFound) => {
+                    if fetched.is_some_and(|at: Instant| at.elapsed() < FETCH_AGAIN) {
+                        thread::sleep(SCAN_EVERY);
+                        continue;
+                    }
+                    let result = platform_tools::fetch(&|percent| {
+                        // If nobody listens any more, the program is about to end.
+                        _ = sender.send(Scan::Fetching(percent));
+                        ctx.request_repaint();
+                    });
+                    fetched = Some(Instant::now());
+                    let Err(e) = result else { continue };
+                    Scan::Failed(format!(
+                        "คอมนี้ยังไม่มี adb ซึ่งใช้คุยกับอุปกรณ์ และโหลดจาก Google ไม่ได้ จะลองใหม่เอง ({e})"
+                    ))
+                }
+                Err(e) => Scan::Failed(e.to_string()),
+            };
+            if last.as_ref() != Some(&found) || fetched.is_some() {
                 if sender.send(found.clone()).is_err() {
                     break;
                 }
@@ -597,7 +654,63 @@ impl Active {
     }
 }
 
+/// The one window of this program takes three shapes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Shape {
+    Window,
+    /// Beside the clock, above the icon that is here on the screen, until the user looks elsewhere.
+    Card {
+        icon: RECT,
+        focused: bool,
+    },
+    /// Only the icon is there.
+    Hidden,
+}
+
+/// Where a card of `size` goes: above the middle of `icon`, inside `work`, the part of the screen that
+/// the taskbar leaves free. All in pixels.
+fn card_place(icon: RECT, work: RECT, size: (i32, i32), gap: i32) -> (i32, i32) {
+    let fit = |wanted: i32, from: i32, to: i32, length: i32| {
+        wanted.min(to - length - gap).max(from + gap)
+    };
+    let above = icon.top - size.1 - gap;
+    (
+        fit(
+            (icon.left + icon.right - size.0) / 2,
+            work.left,
+            work.right,
+            size.0,
+        ),
+        fit(above, work.top, work.bottom, size.1),
+    )
+}
+
+fn work_area(icon: RECT) -> RECT {
+    let point = POINT {
+        x: icon.left,
+        y: icon.top,
+    };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    _ = unsafe { GetMonitorInfoW(MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST), &mut info) };
+    info.rcWork
+}
+
 struct App {
+    tray: Option<Tray>,
+    clicks: Receiver<tray::Event>,
+    /// What the icon says now.
+    said: (Mood, String),
+    shape: Shape,
+    hidden_at: Option<Instant>,
+    /// How high everything in the window is.
+    height: f32,
+    /// How much of `adb` has arrived, while it is downloaded.
+    fetching: Option<u8>,
+    /// The program is to end, not only its window.
+    quitting: bool,
     scans: Receiver<Scan>,
     /// Why there is no list of devices, or why it is out of date.
     adb_error: Option<String>,
@@ -619,7 +732,16 @@ struct App {
 impl App {
     fn new(ctx: &egui::Context) -> App {
         theme::apply(ctx);
+        let (events, clicks) = mpsc::channel();
         App {
+            tray: Tray::start(events, ctx.clone()),
+            clicks,
+            said: Default::default(),
+            shape: Shape::Window,
+            hidden_at: None,
+            height: WINDOW.y,
+            fetching: None,
+            quitting: false,
             scans: scan(ctx.clone()),
             adb_error: None,
             scanned: false,
@@ -821,6 +943,113 @@ impl App {
         }
     }
 
+    fn hide(&mut self, ctx: &egui::Context) {
+        self.shape = Shape::Hidden;
+        self.hidden_at = Some(Instant::now());
+        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+    }
+
+    fn open_window(&mut self, ctx: &egui::Context) {
+        if matches!(self.shape, Shape::Card { .. }) || self.shape == Shape::Hidden {
+            ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(WINDOW));
+            let place = work_area(RECT::default());
+            let scale = ctx.pixels_per_point();
+            let middle = |from: i32, to: i32, length: f32| {
+                (((from + to) as f32 / scale - length) / 2.0).max(from as f32 / scale)
+            };
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(
+                middle(place.left, place.right, WINDOW.x),
+                middle(place.top, place.bottom, WINDOW.y),
+            )));
+        }
+        self.shape = Shape::Window;
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
+    /// Puts the card above the icon, as high as what is in it.
+    fn place_card(&self, ctx: &egui::Context, icon: RECT) {
+        let scale = ctx.pixels_per_point();
+        let size = vec2(CARD.x, self.height.clamp(120.0, CARD.y));
+        let pixels = ((size.x * scale) as i32, (size.y * scale) as i32);
+        let (x, y) = card_place(icon, work_area(icon), pixels, (12.0 * scale) as i32);
+        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(vec2(560.0, 120.0)));
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
+        let place = egui::pos2(x as f32 / scale, y as f32 / scale);
+        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(place));
+    }
+
+    fn open_card(&mut self, ctx: &egui::Context, icon: RECT) {
+        self.shape = Shape::Card {
+            icon,
+            focused: false,
+        };
+        ctx.send_viewport_cmd(ViewportCommand::Decorations(false));
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+        self.place_card(ctx, icon);
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
+    fn watch_tray(&mut self, ctx: &egui::Context) {
+        while let Ok(event) = self.clicks.try_recv() {
+            match (event, self.shape) {
+                (tray::Event::Quit, _) => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+                (tray::Event::Click(_), Shape::Card { .. }) => self.hide(ctx),
+                (tray::Event::Click(icon), Shape::Hidden) => {
+                    let same = (self.hidden_at).is_some_and(|at| at.elapsed() < SAME_CLICK);
+                    if !same {
+                        self.open_card(ctx, icon);
+                    }
+                }
+                (tray::Event::Open | tray::Event::Click(_), _) => self.open_window(ctx),
+            }
+        }
+        if let Shape::Card { icon, focused } = self.shape {
+            match ctx.input(|i| i.viewport().focused) {
+                Some(true) if !focused => {
+                    leave_taskbar();
+                    self.shape = Shape::Card {
+                        icon,
+                        focused: true,
+                    };
+                }
+                Some(false) if focused => self.hide(ctx),
+                _ => {}
+            }
+        }
+        let says = self.says();
+        if let Some(tray) = self.tray
+            && self.said != says
+        {
+            tray.set(says.0, says.1.clone());
+            self.said = says;
+        }
+    }
+
+    /// What the icon says: on which devices the screen is, or what is wrong.
+    fn says(&self) -> (Mood, String) {
+        let names: Vec<_> = (self.active.iter())
+            .filter(|a| matches!(a.phase, Phase::Running { .. }))
+            .map(|a| readable(&a.device.model))
+            .collect();
+        if !names.is_empty() {
+            (Mood::Showing, format!("กำลังแสดงบน {}", names.join(", ")))
+        } else if self.adb_error.is_some() {
+            (Mood::Problem, "CastNoah: มีปัญหา คลิกเพื่อดู".into())
+        } else {
+            (Mood::Quiet, TITLE.into())
+        }
+    }
+
     /// The switch for a PC without a monitor, and what it means now.
     fn show_alone(&mut self, ui: &mut egui::Ui) {
         let mut on = self.settings.when_alone();
@@ -834,6 +1063,17 @@ impl App {
         if let Some(text) = alone_text(on, self.pc, showing) {
             let hint = egui::RichText::new(text).color(theme::colours(ui).ink_2);
             ui.add(Label::new(hint).wrap());
+        }
+    }
+
+    fn show_keep_running(&mut self, ui: &mut egui::Ui) {
+        let mut on = self.settings.keep_running();
+        if self.tray.is_some()
+            && self.shape == Shape::Window
+            && theme::check(ui, &mut on, KEEP_RUNNING)
+            && let Err(e) = self.settings.set_keep_running(on)
+        {
+            eprintln!("cannot save the settings: {e}");
         }
     }
 
@@ -917,18 +1157,33 @@ impl eframe::App for App {
         while let Ok(found) = self.scans.try_recv() {
             self.scanned = true;
             match found {
-                Ok(devices) => {
+                Scan::Fetching(percent) => {
+                    self.adb_error = None;
+                    self.fetching = Some(percent);
+                    continue;
+                }
+                Scan::Devices(devices) => {
                     self.adb_error = None;
                     self.roster.update(devices);
                 }
-                Err(e) => self.adb_error = Some(e.to_string()),
+                Scan::Failed(e) => self.adb_error = Some(e),
             }
+            self.fetching = None;
         }
         self.watch_sessions(ctx);
-        // The window stays, and says that it is stopping, until every device is cleaned up.
-        if ctx.input(|i| i.viewport().close_requested()) && !self.active.is_empty() {
+        self.watch_tray(ctx);
+        let is_closed = ctx.input(|i| i.viewport().close_requested());
+        let goes_on = self.tray.is_some() && self.settings.keep_running() && !self.quitting;
+        if is_closed && goes_on {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.hide(ctx);
+        } else if is_closed || self.quitting && !self.closing {
+            self.quitting = true;
             self.closing = true;
+            // The window stays, and says that it is stopping, until every device is cleaned up.
+            if !self.active.is_empty() {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            }
             self.waiting.clear();
             for active in std::mem::take(&mut self.active) {
                 self.active.push(active.end(ctx));
@@ -941,6 +1196,12 @@ impl eframe::App for App {
         }
     }
 
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        if let Some(tray) = self.tray {
+            tray.remove();
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         let active = self.active.iter().map(|a| &a.device);
         let waiting = self.waiting.iter().map(|resume| &resume.device);
@@ -948,17 +1209,19 @@ impl eframe::App for App {
         let mut clicked = None;
         let frame = egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin::same(MARGIN));
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
-            egui::ScrollArea::vertical()
+            let shown = egui::ScrollArea::vertical()
                 .auto_shrink(false)
                 .show(ui, |ui| {
                     if let Some(error) = &self.adb_error {
                         theme::problem(ui, error);
                         ui.add_space(8.0);
                     } else if rows.is_empty() {
-                        let text = if self.scanned {
-                            NO_DEVICE
-                        } else {
-                            "กำลังค้นหาอุปกรณ์…"
+                        let text = match self.fetching {
+                            Some(percent) => &*format!(
+                                "กำลังโหลด adb จาก Google ครั้งเดียว ({percent}%) ใช้คุยกับอุปกรณ์ผ่านสาย USB"
+                            ),
+                            None if self.scanned => NO_DEVICE,
+                            None => "กำลังค้นหาอุปกรณ์…",
                         };
                         ui.horizontal_top(|ui| {
                             theme::stone(ui, Stone::Outline);
@@ -969,8 +1232,16 @@ impl eframe::App for App {
                     clicked = show_rows(ui, &rows, |row| self.view(row));
                     ui.add_space(8.0);
                     self.show_alone(ui);
+                    self.show_keep_running(ui);
                 });
+            self.height = shown.content_size.y + 2.0 * f32::from(MARGIN);
         });
+        if let Shape::Card { icon, .. } = self.shape {
+            let there = ui.ctx().content_rect().height();
+            if (there - self.height.clamp(120.0, CARD.y)).abs() > 1.0 {
+                self.place_card(ui.ctx(), icon);
+            }
+        }
         if let Some((device, action)) = clicked {
             self.act(device, action, ui.ctx());
             ui.ctx().request_repaint();
@@ -1106,6 +1377,25 @@ mod tests {
             attached,
             note: note.map(String::from),
         }
+    }
+
+    #[test]
+    fn the_card_stays_on_the_screen_above_its_icon() {
+        let rect = |left, top, right, bottom| RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let work = rect(0, 0, 1920, 1032);
+        let below = rect(1500, 1040, 1524, 1072);
+        assert_eq!(card_place(below, work, (580, 200), 12), (1222, 820));
+        let corner = rect(1890, 1040, 1914, 1072);
+        assert_eq!(card_place(corner, work, (580, 200), 12), (1328, 820));
+        // A taskbar at the top, and a screen to the left of the main one.
+        let above = rect(-300, 4, -276, 28);
+        let left = rect(-1280, 32, 0, 720);
+        assert_eq!(card_place(above, left, (580, 200), 12), (-592, 44));
     }
 
     #[test]

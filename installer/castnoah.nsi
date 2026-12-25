@@ -20,6 +20,8 @@ VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
 VIAddVersionKey "LegalCopyright" ""
 
+!define MUI_ICON "..\crates\host\assets\icon.ico"
+!define MUI_UNICON "..\crates\host\assets\icon.ico"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\castnoah.exe"
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
@@ -30,6 +32,11 @@ VIAddVersionKey "LegalCopyright" ""
 
 LangString OPEN ${LANG_THAI} "ปิด CastNoah ก่อน แล้วลองใหม่"
 LangString OPEN ${LANG_ENGLISH} "Close CastNoah first, then try again."
+
+LangString ADB ${LANG_THAI} "กำลังโหลด Android SDK Platform-Tools จาก Google ถ้าคอมยังไม่มี"
+LangString ADB ${LANG_ENGLISH} "Downloading Android SDK Platform-Tools from Google, unless this PC has them"
+LangString LATER ${LANG_THAI} "ยังโหลดไม่ได้ CastNoah จะโหลดเองเมื่อเปิด"
+LangString LATER ${LANG_ENGLISH} "Not downloaded. CastNoah will do it when it is opened."
 
 ; Never ends the program by force: a virtual display that vanishes at once can freeze every screen. The
 ; window is asked to close, as its own button does, and given time to take its displays down.
@@ -47,7 +54,11 @@ Function ${UN}CloseProgram
       Return
     ${EndIf}
     ${If} $1 == 0
-      FindWindow $2 "" "CastNoah"
+      ; Since 0.4.0 the program can go on without its window, and this one ends it.
+      FindWindow $2 "CastNoahTray"
+      ${If} $2 == 0
+        FindWindow $2 "" "CastNoah"
+      ${EndIf}
       ${If} $2 <> 0
         System::Call 'user32::PostMessageW(p r2, i 0x10, p 0, p 0)'
       ${EndIf}
@@ -92,6 +103,13 @@ Section
   WriteRegDWORD HKCU "${UNINSTALL}" "NoRepair" 1
   ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
   WriteRegDWORD HKCU "${UNINSTALL}" "EstimatedSize" $0
+  ; The device tools come with the program. Without a connection it gets them itself later.
+  DetailPrint "$(ADB)"
+  nsExec::Exec '"$INSTDIR\castnoah.exe" --get-adb'
+  Pop $0
+  ${If} $0 != 0
+    DetailPrint "$(LATER)"
+  ${EndIf}
   ${GetParameters} $0
   ClearErrors
   ${GetOptions} $0 "/R" $1

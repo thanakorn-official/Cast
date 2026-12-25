@@ -44,9 +44,9 @@ pub enum AdbError {
 impl fmt::Display for AdbError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            AdbError::NotFound => f.write_str(
-                "ไม่พบโปรแกรม adb: ติดตั้ง Android SDK Platform-Tools หรือวาง adb.exe ไว้ข้างโปรแกรม",
-            ),
+            AdbError::NotFound => {
+                f.write_str("ไม่พบโปรแกรม adb: เปิด CastNoah ตอนที่ต่อเน็ต แล้วโปรแกรมจะโหลดให้เอง")
+            }
             AdbError::InstallBlocked => f.write_str(
                 "อุปกรณ์ไม่ยอมให้ติดตั้งแอป: กดอนุญาตบนหน้าจออุปกรณ์ แล้วลองอีกครั้ง \
                  (บางรุ่นต้องเปิด \"ติดตั้งผ่าน USB\" ในตัวเลือกสำหรับนักพัฒนาก่อน)",
@@ -74,8 +74,8 @@ impl Adb {
         Adb { path }
     }
 
-    /// Looks at `CASTNOAH_ADB`, next to this program, on `PATH`, then in the
-    /// default Android SDK folder.
+    /// Looks at `CASTNOAH_ADB`, next to this program, on `PATH`, then in the Android SDK: where the
+    /// user says it is, and in its default folder.
     pub fn locate() -> Result<Adb, AdbError> {
         let exe_dir = std::env::current_exe()
             .ok()
@@ -84,7 +84,11 @@ impl Adb {
             std::env::var_os("CASTNOAH_ADB"),
             exe_dir,
             std::env::var_os("PATH"),
-            std::env::var_os("LOCALAPPDATA"),
+            ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
+                .into_iter()
+                .filter_map(std::env::var_os)
+                .map(PathBuf::from)
+                .chain(sdk_folder()),
         )
         .into_iter()
         .find(|path| path.is_file())
@@ -196,21 +200,24 @@ pub fn parse_version_name(dumpsys: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Where the Android SDK is unless the user has chosen another folder.
+pub fn sdk_folder() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("Android/Sdk"))
+}
+
 /// Where `adb.exe` may be, most preferred first.
 fn candidates(
     env_adb: Option<OsString>,
     exe_dir: Option<PathBuf>,
     path: Option<OsString>,
-    local_app_data: Option<OsString>,
+    sdks: impl Iterator<Item = PathBuf>,
 ) -> Vec<PathBuf> {
     let mut found: Vec<PathBuf> = env_adb.map(PathBuf::from).into_iter().collect();
     found.extend(exe_dir.map(|dir| dir.join("adb.exe")));
     if let Some(path) = path {
         found.extend(std::env::split_paths(&path).map(|dir| dir.join("adb.exe")));
     }
-    found.extend(
-        local_app_data.map(|dir| PathBuf::from(dir).join("Android/Sdk/platform-tools/adb.exe")),
-    );
+    found.extend(sdks.map(|sdk| sdk.join("platform-tools/adb.exe")));
     found
 }
 
@@ -490,13 +497,16 @@ TABLET01               device product:a model:Cable device:a transport_id:8
             Some("C:/env/my-adb.exe".into()),
             Some("C:/app".into()),
             Some("C:/one;C:/two".into()),
-            Some("C:/local".into()),
+            ["C:/sdk", "C:/local/Android/Sdk"]
+                .map(PathBuf::from)
+                .into_iter(),
         );
         let expected = [
             "C:/env/my-adb.exe",
             "C:/app/adb.exe",
             "C:/one/adb.exe",
             "C:/two/adb.exe",
+            "C:/sdk/platform-tools/adb.exe",
             "C:/local/Android/Sdk/platform-tools/adb.exe",
         ];
         assert_eq!(found, expected.map(PathBuf::from));

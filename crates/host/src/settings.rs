@@ -13,10 +13,13 @@ pub struct Settings {
     path: PathBuf,
     modes: BTreeMap<String, ScreenMode>,
     when_alone: bool,
+    keep_running: bool,
 }
 
 /// There if a device is not to show the desktop by itself when the PC has no monitor.
 const NOT_ALONE: &str = "without-monitor off";
+/// There if closing the window ends the program.
+const NOT_KEPT: &str = "keep-running off";
 
 const MODES: [(&str, ScreenMode); 2] = [
     ("mirror", ScreenMode::Mirror),
@@ -37,6 +40,7 @@ impl Settings {
             path: path.into(),
             modes: modes.collect(),
             when_alone: !text.lines().any(|line| line == NOT_ALONE),
+            keep_running: !text.lines().any(|line| line == NOT_KEPT),
         }
     }
 
@@ -48,6 +52,17 @@ impl Settings {
     /// Like `set_mode`.
     pub fn set_when_alone(&mut self, on: bool) -> io::Result<()> {
         self.when_alone = on;
+        self.save()
+    }
+
+    /// Whether the program goes on beside the clock when its window is closed.
+    pub fn keep_running(&self) -> bool {
+        self.keep_running
+    }
+
+    /// Like `set_mode`.
+    pub fn set_keep_running(&mut self, on: bool) -> io::Result<()> {
+        self.keep_running = on;
         self.save()
     }
 
@@ -71,6 +86,9 @@ impl Settings {
         let mut text = String::new();
         if !self.when_alone {
             text += &format!("{NOT_ALONE}\n");
+        }
+        if !self.keep_running {
+            text += &format!("{NOT_KEPT}\n");
         }
         for (serial, mode) in &self.modes {
             for (word, _) in MODES.iter().filter(|(_, m)| m == mode) {
@@ -141,6 +159,16 @@ mod tests {
         assert!(again.knows("b") && !again.knows("without-monitor"));
         again.set_when_alone(true).unwrap();
         assert!(Settings::load(&folder.file()).when_alone());
+    }
+
+    #[test]
+    fn remembers_that_closing_the_window_ends_the_program() {
+        let folder = Folder::new("kept");
+        let mut settings = Settings::load(&folder.file());
+        assert!(settings.keep_running());
+        settings.set_keep_running(false).unwrap();
+        let again = Settings::load(&folder.file());
+        assert!(!again.keep_running() && again.when_alone() && !again.knows("keep-running"));
     }
 
     #[test]

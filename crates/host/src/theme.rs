@@ -7,6 +7,8 @@ use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, RichTex
 use eframe::egui::{Button, CornerRadius, Margin, Sense, TextStyle, Theme, Visuals};
 
 const ANUPHAN: &[u8] = include_bytes!("../assets/Anuphan.ttf");
+/// The moai of this program, without a background.
+const ICON: &[u8] = include_bytes!("../assets/icon.png");
 const STRONG: &str = "strong";
 /// The height of a button.
 pub const BUTTON: f32 = 36.0;
@@ -19,7 +21,6 @@ pub struct Colours {
     line: Color32,
     ink: Color32,
     pub ink_2: Color32,
-    stone_light: Color32,
     stone_dark: Color32,
     accent: Color32,
     accent_ink: Color32,
@@ -39,7 +40,6 @@ const LIGHT: Colours = Colours {
     line: hex(0xd5d1d6),
     ink: hex(0x252327),
     ink_2: hex(0x5d5960),
-    stone_light: hex(0xb9b2b7),
     stone_dark: hex(0x938c94),
     accent: hex(0x2b57d6),
     accent_ink: hex(0xffffff),
@@ -54,7 +54,6 @@ const DARK: Colours = Colours {
     line: hex(0x454148),
     ink: hex(0xf0eef0),
     ink_2: hex(0xb9b4bb),
-    stone_light: hex(0x9d969c),
     stone_dark: hex(0x79727a),
     accent: hex(0x9db3ff),
     accent_ink: hex(0x17171c),
@@ -174,8 +173,8 @@ pub fn problem(ui: &mut egui::Ui, text: &str) {
         });
 }
 
-/// How a device stands: whole while it shows the screen, an outline when it can start, and half
-/// filled while something is missing.
+/// How a device stands: the moai is whole while the device shows the screen, faint when it can start,
+/// and rises halfway while something is missing.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Stone {
     Whole,
@@ -184,33 +183,43 @@ pub enum Stone {
 }
 
 pub fn stone(ui: &mut egui::Ui, stone: Stone) {
-    let colours = colours(ui);
-    let (place, _) = ui.allocate_exact_size(vec2(24.0, 32.0), Sense::hover());
-    let shape = CornerRadius {
-        nw: 11,
-        ne: 11,
-        sw: 3,
-        se: 3,
+    let (place, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
+    let Some(moai) = texture(ui.ctx()) else {
+        return;
     };
     let painter = ui.painter();
+    let draw = |clip, strength| {
+        let all = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        let tint = Color32::WHITE.gamma_multiply(strength);
+        painter
+            .with_clip_rect(clip)
+            .image(moai.id(), place, all, tint);
+    };
     match stone {
-        Stone::Whole => {
-            // The left face of the stone lies in the shade.
-            painter.rect_filled(place, shape, colours.stone_light);
-            let shade = place.with_max_x(place.left() + place.width() * 0.4);
-            painter
-                .with_clip_rect(shade)
-                .rect_filled(place, shape, colours.stone_dark);
-        }
+        Stone::Whole => draw(place, 1.0),
+        Stone::Outline => draw(place, 0.35),
         Stone::Half => {
-            painter
-                .with_clip_rect(place.with_min_y(place.center().y))
-                .rect_filled(place, shape, colours.stone_dark);
+            draw(place.with_max_y(place.center().y), 0.35);
+            draw(place.with_min_y(place.center().y), 1.0);
         }
-        Stone::Outline => {}
     }
-    if stone != Stone::Whole {
-        let line = Stroke::new(2.0, colours.stone_dark);
-        painter.rect_stroke(place, shape, line, egui::StrokeKind::Inside);
+}
+
+pub fn icon() -> Option<egui::IconData> {
+    eframe::icon_data::from_png_bytes(ICON).ok()
+}
+
+/// The moai on the graphics card, put there once.
+fn texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let id = egui::Id::unique("moai");
+    if let Some(known) = ctx.data(|data| data.get_temp(id)) {
+        return Some(known);
     }
+    let icon = icon()?;
+    let size = [icon.width as usize, icon.height as usize];
+    let image = egui::ColorImage::from_rgba_unmultiplied(size, &icon.rgba);
+    let options = egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
+    let made = ctx.load_texture("moai", image, options);
+    ctx.data_mut(|data| data.insert_temp(id, made.clone()));
+    Some(made)
 }

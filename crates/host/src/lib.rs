@@ -11,6 +11,7 @@ pub mod fit;
 pub mod gate;
 pub mod layout;
 pub mod patience;
+pub mod platform_tools;
 mod screen;
 pub mod session;
 pub mod settings;
