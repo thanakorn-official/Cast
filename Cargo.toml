@@ -8,3 +8,4 @@ default-members = ["crates/proto", "crates/host", "xtask"]
 edition = "2024"
 version = "0.7.0"
 authors = ["Thanakorn Ruenayu (https://github.com/thanakorn-official)"]
+license = "MIT"

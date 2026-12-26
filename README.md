@@ -266,4 +266,4 @@ Git Bash
 
 ## ผู้สร้าง
 
-© 2026 Thanakorn Ruenayu ([@thanakorn-official](https://github.com/thanakorn-official)) เป็นผู้ออกแบบและพัฒนา Cast
+© 2026 Thanakorn Ruenayu ([@thanakorn-official](https://github.com/thanakorn-official)) เป็นผู้ออกแบบและพัฒนา Cast โค้ดใช้สัญญาอนุญาต [MIT](LICENSE) ซึ่งให้นำไปใช้ต่อได้ แต่ต้องคงชื่อผู้สร้างไว้
