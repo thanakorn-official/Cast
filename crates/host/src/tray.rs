@@ -13,11 +13,16 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
+use crate::together;
+
 /// The installer looks for this name, and closes the program by closing the window.
 const CLASS: PCWSTR = w!("CastNoahTray");
 const ON_ICON: u32 = WM_APP + 1;
 const OPEN: u32 = WM_APP + 2;
 const CHANGED: u32 = WM_APP + 3;
+const CARD: u32 = WM_APP + 4;
+/// How often it looks whether NOAH shows this program, in milliseconds.
+const LOOK_EVERY: u32 = 1000;
 const ID: u32 = 1;
 const MENU_OPEN: usize = 1;
 const MENU_QUIT: usize = 2;
@@ -53,6 +58,8 @@ struct State {
     mood: Mood,
     text: String,
     icon: Option<HICON>,
+    /// NOAH's icon stands for this one.
+    hidden: bool,
 }
 
 thread_local! {
@@ -77,11 +84,15 @@ impl Tray {
                 mood: Mood::Quiet,
                 text: "Cast".into(),
                 icon: None,
+                hidden: together::is_held(),
             };
             STATE.set(Some(state));
             let window = make_window();
             if let Some(window) = window {
                 show_icon(window, NIM_ADD);
+                unsafe { SetTimer(Some(window), 1, LOOK_EVERY, None) };
+                together::say("");
+                together::announce();
             }
             _ = made.send(window.map(|window| Tray(window.0 as isize)));
             let mut message = MSG::default();
@@ -119,8 +130,17 @@ impl Tray {
     }
 }
 
-/// Asks another copy of this program to open its window, if there is one.
-pub fn open_existing() -> bool {
+/// What another copy of this program is asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Order {
+    Window,
+    /// The small window, beside an icon at this place.
+    Card(i32, i32),
+    Quit,
+}
+
+/// Hands an order to another copy of this program, if there is one.
+pub fn tell_existing(order: Order) -> bool {
     let Ok(window) = (unsafe { FindWindowW(CLASS, None) }) else {
         return false;
     };
@@ -129,7 +149,18 @@ pub fn open_existing() -> bool {
         GetWindowThreadProcessId(window, Some(&mut process));
         // Windows lets a program that the user has just started pass this on.
         _ = AllowSetForegroundWindow(process);
-        PostMessageW(Some(window), OPEN, WPARAM(0), LPARAM(0)).is_ok()
+        let (message, x, y) = match order {
+            Order::Window => (OPEN, 0, 0),
+            Order::Card(x, y) => (CARD, x, y),
+            Order::Quit => (WM_CLOSE, 0, 0),
+        };
+        PostMessageW(
+            Some(window),
+            message,
+            WPARAM(x as usize),
+            LPARAM(y as isize),
+        )
+        .is_ok()
     }
 }
 
@@ -174,6 +205,9 @@ fn data(window: HWND) -> NOTIFYICONDATAW {
 fn show_icon(window: HWND, how: NOTIFY_ICON_MESSAGE) {
     STATE.with_borrow_mut(|state| {
         let Some(state) = state else { return };
+        if state.hidden {
+            return;
+        }
         let side = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem()) };
         let side = side.clamp(16, 64) as usize;
         let icon = (state.picture.as_ref()).and_then(|picture| {
@@ -286,9 +320,31 @@ unsafe extern "system" fn on_message(
             _ => {}
         },
         OPEN => tell(Event::Open),
+        CARD => {
+            let (x, y) = (wide.0 as i32, long.0 as i32);
+            tell(Event::Click(RECT {
+                left: x,
+                top: y,
+                right: x,
+                bottom: y,
+            }));
+        }
+        WM_TIMER => {
+            let now = together::is_held();
+            let changed = STATE.with_borrow_mut(|state| {
+                (state.as_mut())
+                    .is_some_and(|state| std::mem::replace(&mut state.hidden, now) != now)
+            });
+            if changed && now {
+                _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &data(window)) };
+            } else if changed {
+                show_icon(window, NIM_ADD);
+            }
+        }
         CHANGED => {
             // Made by `set`, and arrives once.
             let (mood, text) = *unsafe { Box::from_raw(wide.0 as *mut (Mood, String)) };
+            together::say(&text);
             STATE.with_borrow_mut(|state| {
                 if let Some(state) = state {
                     (state.mood, state.text) = (mood, text);

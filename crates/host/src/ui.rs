@@ -37,7 +37,7 @@ use windows::core::{HSTRING, PCWSTR, w};
 use crate::alone::{Alone, Step};
 use crate::startup;
 use crate::theme::{self, Stone};
-use crate::tray::{self, Mood, Tray};
+use crate::tray::{self, Mood, Order, Tray};
 
 const TITLE: &str = "Cast";
 /// Between the edge of the window and what is in it.
@@ -135,10 +135,13 @@ fn leave_taskbar() {
     }
 }
 
-/// Brings the window of another copy of this program to the front, if it has one.
-pub fn show_existing() -> bool {
-    if tray::open_existing() {
+/// Hands the order to another copy of this program, or at least brings its window to the front.
+pub fn show_existing(order: Order) -> bool {
+    if tray::tell_existing(order) {
         return true;
+    }
+    if order == Order::Quit {
+        return false;
     }
     let Some(window) = find_window() else {
         return false;

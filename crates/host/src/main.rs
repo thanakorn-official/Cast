@@ -11,6 +11,7 @@ mod instance;
 mod probe;
 mod startup;
 mod theme;
+mod together;
 mod tray;
 mod ui;
 
@@ -21,6 +22,7 @@ use castnoah_host::fit;
 use castnoah_host::platform_tools;
 use castnoah_host::session::ScreenMode;
 use instance::Instance;
+use tray::Order;
 use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -39,6 +41,8 @@ enum Command<'a> {
     Window,
     /// Only the icon beside the clock, until the user opens the window.
     Quiet,
+    /// From NOAH, for the copy that is open.
+    Tell(Order),
     Probe {
         serial: &'a str,
         duration: Duration,
@@ -55,6 +59,10 @@ fn parse_args<'a>(args: &[&'a str]) -> Command<'a> {
     let command = match *args {
         [] => Some(Command::Window),
         [startup::QUIET] => Some(Command::Quiet),
+        ["--card", x, y] => {
+            (x.parse().ok().zip(y.parse().ok())).map(|(x, y)| Command::Tell(Order::Card(x, y)))
+        }
+        ["--quit"] => Some(Command::Tell(Order::Quit)),
         ["--probe", serial, "--seconds", seconds] => {
             parse_probe(serial, seconds, ScreenMode::Mirror)
         }
@@ -82,8 +90,11 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let command = parse_args(&args);
-    if matches!(command, Command::Window | Command::Quiet) {
-        return window(command == Command::Quiet);
+    match command {
+        Command::Window => return window(Some(Order::Window)),
+        Command::Quiet => return window(None),
+        Command::Tell(order) => return window(Some(order)),
+        _ => {}
     }
     // To print where the command was typed. Fails when there is no such console, and then
     // there is nothing to print to unless the output is redirected, which works without it.
@@ -110,7 +121,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Command::Window | Command::Quiet | Command::Usage => {
+        Command::Window | Command::Quiet | Command::Tell(_) | Command::Usage => {
             eprintln!("{USAGE}");
             ExitCode::FAILURE
         }
@@ -131,18 +142,22 @@ fn probe(serial: &str, duration: Duration, mode: ScreenMode) -> ExitCode {
     }
 }
 
-fn window(quiet: bool) -> ExitCode {
+/// Without an order it starts quietly, with only its icon.
+fn window(order: Option<Order>) -> ExitCode {
     let Some(_instance) = Instance::claim(INSTANCE) else {
-        if quiet {
+        let Some(order) = order else {
             return ExitCode::SUCCESS;
-        }
-        if ui::show_existing() {
+        };
+        if ui::show_existing(order) {
             return ExitCode::SUCCESS;
         }
         show_message(ALREADY_RUNNING, MB_ICONINFORMATION);
         return ExitCode::FAILURE;
     };
-    let Err(e) = ui::run(quiet) else {
+    if order == Some(Order::Quit) {
+        return ExitCode::SUCCESS;
+    }
+    let Err(e) = ui::run(order.is_none()) else {
         return ExitCode::SUCCESS;
     };
     show_message(&format!("เปิดหน้าต่างไม่ได้: {e}"), MB_ICONERROR);
@@ -187,6 +202,14 @@ mod tests {
         assert_eq!(parse_args(&["--quiet"]), Command::Quiet);
         assert_eq!(parse_args(&["--get-adb"]), Command::GetAdb);
         assert_eq!(parse_args(&["--get-adb", "more"]), Command::Usage);
+    }
+
+    #[test]
+    fn reads_the_orders_of_noah() {
+        let card = Command::Tell(Order::Card(-1200, 1060));
+        assert_eq!(parse_args(&["--card", "-1200", "1060"]), card);
+        assert_eq!(parse_args(&["--quit"]), Command::Tell(Order::Quit));
+        assert_eq!(parse_args(&["--card", "12"]), Command::Usage);
     }
 
     #[test]
