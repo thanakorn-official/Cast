@@ -7,8 +7,10 @@ use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, RichTex
 use eframe::egui::{Button, CornerRadius, Margin, Sense, TextStyle, Theme, Visuals};
 
 const ANUPHAN: &[u8] = include_bytes!("../assets/Anuphan.ttf");
-/// The moai of this program, without a background.
+/// The logo of this program.
 const ICON: &[u8] = include_bytes!("../assets/icon.png");
+/// Its moai, which stands for a device.
+const MOAI: &[u8] = include_bytes!("../assets/moai.png");
 const STRONG: &str = "strong";
 /// The height of a button.
 pub const BUTTON: f32 = 36.0;
@@ -239,7 +241,7 @@ fn texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     if let Some(known) = ctx.data(|data| data.get_temp(id)) {
         return Some(known);
     }
-    let icon = icon()?;
+    let icon = eframe::icon_data::from_png_bytes(MOAI).ok()?;
     let size = [icon.width as usize, icon.height as usize];
     let image = egui::ColorImage::from_rgba_unmultiplied(size, &icon.rgba);
     let options = egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));

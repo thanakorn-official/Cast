@@ -77,6 +77,8 @@ const MOVED: &str = "การใช้เมาส์และคีย์บ�
     Key และผังเดิมจะตามไปเอง";
 const GET_MULTI_DESK: &str = "ไปหน้าดาวน์โหลด Multi-Desk";
 const MULTI_DESK: PCWSTR = w!("https://github.com/thanakorn-official/Multi-Desk/releases/latest");
+/// What the installer also puts beside the program.
+const LICENCES: &str = include_str!("../../../installer/THIRD-PARTY-LICENSES.txt");
 const WINDOW: egui::Vec2 = vec2(720.0, 380.0);
 /// The width of the card beside the clock, and its height at most.
 const CARD: egui::Vec2 = vec2(660.0, 460.0);
@@ -1294,6 +1296,35 @@ impl App {
         }
     }
 
+    /// Who made it, and whose work is in it.
+    fn show_about(&self, ui: &mut egui::Ui) {
+        if self.shape != Shape::Window {
+            return;
+        }
+        ui.add_space(8.0);
+        ui.collapsing("เกี่ยวกับ Cast", |ui| {
+            ui.label(theme::strong(concat!("Cast ", env!("CARGO_PKG_VERSION"))));
+            ui.label("© 2026 Thanakorn Ruenayu เป็นผู้ออกแบบและพัฒนา");
+            ui.label("github.com/thanakorn-official");
+            ui.collapsing(
+                "ซอฟต์แวร์ของผู้อื่นที่ใช้ในโปรแกรมนี้",
+                |ui| {
+                    let lines: Vec<&str> = LICENCES.lines().collect();
+                    let height = ui.text_style_height(&egui::TextStyle::Small);
+                    // Only the lines in view are laid out: there are thousands.
+                    egui::ScrollArea::both()
+                        .max_height(260.0)
+                        .auto_shrink(false)
+                        .show_rows(ui, height, lines.len(), |ui, shown| {
+                            for line in &lines[shown] {
+                                ui.add(Label::new(egui::RichText::new(*line).small()).extend());
+                            }
+                        });
+                },
+            );
+        });
+    }
+
     /// Until Multi-Desk was opened once, or the user puts it away.
     fn show_moved(&mut self, ui: &mut egui::Ui) {
         if self.shape != Shape::Window || !self.settings.shared_pcs() || multi_desk_is_set_up() {
@@ -1343,6 +1374,7 @@ impl App {
         self.show_alone(ui);
         self.show_keep_running(ui);
         self.show_startup(ui);
+        self.show_about(ui);
         clicked
     }
 

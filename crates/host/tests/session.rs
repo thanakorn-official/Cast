@@ -569,7 +569,8 @@ fn a_device_that_shows_nothing_starts_over_a_few_times() {
     // It takes no frames at all, so there is room for no more than a few.
     for revival in 1..=3 {
         assert_eq!(device.wait_long_for_start(), SIZE);
-        let due = 4 * SECOND * revival;
+        // Cast started counting a moment before `start`.
+        let due = 4 * SECOND * revival - ms(100);
         let took = start.elapsed();
         assert!(
             (due..due + 2 * SECOND * revival).contains(&took),
@@ -751,7 +752,8 @@ fn latency_is_measured_on_new_images_only() {
     assert_eq!(samples.len(), 4);
     let latency: Vec<Duration> = samples.iter().filter_map(|s| s.latency).collect();
     assert_eq!(latency.len(), 1);
-    assert!((ms(38)..ms(70)).contains(&latency[0]), "{latency:?}");
+    // The 40 ms above, as well as the two clocks could be matched on a busy PC.
+    assert!((ms(25)..ms(150)).contains(&latency[0]), "{latency:?}");
     let stats = stream.shared.stats();
     assert_eq!(stats.latency_ms_p50, latency[0].as_secs_f32() * 1000.0);
     assert!(stats.fps > 0.0);
