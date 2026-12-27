@@ -439,6 +439,7 @@ impl Others {
             let field = egui::TextEdit::singleline(&mut self.typed_key)
                 .hint_text(TYPED.get())
                 .char_limit(40)
+                .align(egui::Align2::LEFT_CENTER)
                 .desired_width(270.0);
             let field = ui.add(field).labelled_by(label.id);
             let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -525,6 +526,7 @@ impl Others {
             let field = egui::TextEdit::singleline(&mut self.typed_address)
                 .hint_text(ADDRESS.get())
                 .char_limit(253)
+                .align(egui::Align2::LEFT_CENTER)
                 .desired_width(270.0);
             let field = ui.add(field).labelled_by(label.id);
             let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -598,8 +600,9 @@ fn show_line(ui: &mut egui::Ui, pc: &Pc, is_seen: bool) -> bool {
             ui.spacing_mut().item_spacing.y = 1.0;
             ui.add(Label::new(theme::strong(&pc.name)).truncate());
             let is_live = pc.there || pc.guest;
+            // Not as high as a line with a button.
+            ui.spacing_mut().interact_size.y = 0.0;
             ui.horizontal(|ui| {
-                ui.set_height(ui.text_style_height(&TextStyle::Body));
                 if is_live {
                     theme::live_dot(ui);
                 }

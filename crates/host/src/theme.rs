@@ -201,6 +201,8 @@ fn visuals(mut visuals: Visuals, colours: &Colours) -> Visuals {
     visuals.selection.bg_fill = colours.chosen;
     visuals.selection.stroke = Stroke::new(1.0, colours.chosen_ink);
     visuals.panel_fill = colours.sky;
+    visuals.text_edit_bg_color = Some(colours.field);
+    visuals.weak_text_color = Some(colours.ink_2);
     visuals.window_fill = colours.sky;
     visuals.warn_fg_color = colours.danger;
     visuals.error_fg_color = colours.danger;
