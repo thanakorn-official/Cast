@@ -1,8 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["crates/proto", "crates/host", "crates/android", "xtask"]
+members = ["crates/proto", "crates/share", "crates/host", "crates/android", "xtask"]
 # The Android app builds only for Android: `cargo xtask apk`.
-default-members = ["crates/proto", "crates/host", "xtask"]
+default-members = ["crates/proto", "crates/share", "crates/host", "xtask"]
 
 [workspace.package]
 edition = "2024"
