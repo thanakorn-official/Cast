@@ -521,7 +521,7 @@ dependencies = [
 
 [[package]]
 name = "castnoah-android"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "android-activity",
  "anyhow",
@@ -532,7 +532,7 @@ dependencies = [
 
 [[package]]
 name = "castnoah-host"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "castnoah-proto",
@@ -545,11 +545,11 @@ dependencies = [
 
 [[package]]
 name = "castnoah-proto"
-version = "0.11.0"
+version = "0.12.0"
 
 [[package]]
 name = "castnoah-share"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "getrandom 0.4.4",
  "hmac",
@@ -3804,7 +3804,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "sha2 0.10.9",

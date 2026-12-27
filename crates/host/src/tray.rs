@@ -92,6 +92,7 @@ impl Tray {
             STATE.set(Some(state));
             let window = make_window();
             if let Some(window) = window {
+                hear_others(window, restarted);
                 show_icon(window, NIM_ADD);
                 unsafe { SetTimer(Some(window), 1, LOOK_EVERY, None) };
                 together::say("");
@@ -142,6 +143,11 @@ pub enum Order {
     Quit,
 }
 
+/// Whether a copy of this program has its icon, and takes orders.
+pub fn is_there() -> bool {
+    unsafe { FindWindowW(CLASS, None) }.is_ok()
+}
+
 /// Hands an order to another copy of this program, if there is one.
 pub fn tell_existing(order: Order) -> bool {
     let Ok(window) = (unsafe { FindWindowW(CLASS, None) }) else {
@@ -164,6 +170,17 @@ pub fn tell_existing(order: Order) -> bool {
             LPARAM(y as isize),
         )
         .is_ok()
+    }
+}
+
+/// Windows keeps messages from a program that is administrator, unless it asks for them. These are from NOAH, the
+/// installer and the taskbar. `CHANGED` must not be among them: it holds an address.
+fn hear_others(window: HWND, restarted: u32) {
+    for message in [WM_CLOSE, OPEN, CARD, restarted] {
+        let allowed = unsafe { ChangeWindowMessageFilterEx(window, message, MSGFLT_ALLOW, None) };
+        if let Err(e) = allowed {
+            eprintln!("other programs may not reach the icon: {e}");
+        }
     }
 }
 

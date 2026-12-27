@@ -1,11 +1,13 @@
 //! Without arguments, opens the control window.
 //! `castnoah --probe <serial> --seconds <n> [--extend]` streams to one device and measures.
 //! `castnoah --fit-display <width>x<height>@<hz>` is what the window runs as administrator.
+//! `castnoah --admin-task on` or `off` changes whether Windows opens it as administrator.
 //! `castnoah --get-adb` is what the installer runs: it downloads `adb` if this PC has none.
 
 // No console window appears when the program is opened from Explorer.
 #![windows_subsystem = "windows"]
 
+mod admin;
 mod alone;
 mod guests;
 mod instance;
@@ -54,6 +56,11 @@ enum Command<'a> {
     /// Adds this size to the virtual display.
     FitDisplay(fit::Size),
     GetAdb,
+    /// As administrator, from the task that `admin` makes.
+    FromTask,
+    /// Once another copy has ended.
+    After(u32),
+    AdminTask(bool),
     /// The arguments are wrong.
     Usage,
 }
@@ -65,6 +72,10 @@ fn parse_args<'a>(args: &[&'a str]) -> Command<'a> {
         ["--card", x, y] => {
             (x.parse().ok().zip(y.parse().ok())).map(|(x, y)| Command::Tell(Order::Card(x, y)))
         }
+        [admin::FROM_TASK] => Some(Command::FromTask),
+        [admin::AFTER, process] => process.parse().ok().map(Command::After),
+        [admin::TASK, "on"] => Some(Command::AdminTask(true)),
+        [admin::TASK, "off"] => Some(Command::AdminTask(false)),
         ["--quit"] => Some(Command::Tell(Order::Quit)),
         ["--probe", serial, "--seconds", seconds] => {
             parse_probe(serial, seconds, ScreenMode::Mirror)
@@ -94,9 +105,15 @@ fn main() -> ExitCode {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let command = parse_args(&args);
     match command {
-        Command::Window => return window(Some(Order::Window)),
-        Command::Quiet => return window(None),
-        Command::Tell(order) => return window(Some(order)),
+        Command::Window => return window(Some(Order::Window), true),
+        Command::Quiet => return window(None, true),
+        Command::Tell(order) => return window(Some(order), true),
+        // Whatever rights it got: asking for the task again would never end.
+        Command::FromTask => return window(None, false),
+        Command::After(process) => {
+            admin::wait_for(process);
+            return window(Some(Order::Window), true);
+        }
         _ => {}
     }
     // To print where the command was typed. Fails when there is no such console, and then
@@ -124,7 +141,24 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Command::Window | Command::Quiet | Command::Tell(_) | Command::Usage => {
+        Command::AdminTask(on) => {
+            let done = if on {
+                admin::set(true, None)
+            } else {
+                admin::forget()
+            };
+            if done.is_ok() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Command::Window
+        | Command::Quiet
+        | Command::Tell(_)
+        | Command::FromTask
+        | Command::After(_)
+        | Command::Usage => {
             eprintln!("{USAGE}");
             ExitCode::FAILURE
         }
@@ -145,9 +179,18 @@ fn probe(serial: &str, duration: Duration, mode: ScreenMode) -> ExitCode {
     }
 }
 
-/// Without an order it starts quietly, with only its icon.
-fn window(order: Option<Order>) -> ExitCode {
-    let Some(_instance) = Instance::claim(INSTANCE) else {
+/// Without an order it starts quietly, with only its icon. `may_hand_over`: to a copy that is administrator, if
+/// the user has chosen that.
+fn window(order: Option<Order>, may_hand_over: bool) -> ExitCode {
+    let mut instance = Instance::claim(INSTANCE);
+    if instance.is_some() && may_hand_over && order != Some(Order::Quit) {
+        // The other copy wants it.
+        drop(instance.take());
+        if !admin::hand_over() {
+            instance = Instance::claim(INSTANCE);
+        }
+    }
+    let Some(_instance) = instance else {
         let Some(order) = order else {
             return ExitCode::SUCCESS;
         };
@@ -205,6 +248,13 @@ mod tests {
         assert_eq!(parse_args(&["--quiet"]), Command::Quiet);
         assert_eq!(parse_args(&["--get-adb"]), Command::GetAdb);
         assert_eq!(parse_args(&["--get-adb", "more"]), Command::Usage);
+        assert_eq!(parse_args(&["--from-task"]), Command::FromTask);
+        assert_eq!(parse_args(&["--after", "42"]), Command::After(42));
+        assert_eq!(
+            parse_args(&["--admin-task", "off"]),
+            Command::AdminTask(false)
+        );
+        assert_eq!(parse_args(&["--admin-task"]), Command::Usage);
     }
 
     #[test]
