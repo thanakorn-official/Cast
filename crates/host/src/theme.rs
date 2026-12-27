@@ -30,7 +30,7 @@ pub struct Colours {
     pub ink_2: Color32,
     pub stone_dark: Color32,
     pub accent: Color32,
-    accent_ink: Color32,
+    pub accent_ink: Color32,
     danger: Color32,
     danger_soft: Color32,
     /// Something is on right now.

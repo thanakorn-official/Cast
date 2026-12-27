@@ -18,12 +18,7 @@ pub struct Settings {
     language: Language,
     /// How much larger everything in the window is than usual.
     zoom: f32,
-    /// What Cast 0.6 kept for using one mouse on several PCs. Multi-Desk reads it when it is opened the first
-    /// time, so it stays as it is.
-    of_pcs: Vec<String>,
 }
-
-const PCS_ON: &str = "pcs on";
 
 /// There if a device is not to show the desktop by itself when the PC has no monitor.
 const NOT_ALONE: &str = "without-monitor off";
@@ -63,7 +58,6 @@ impl Settings {
                 .find_map(|line| line.strip_prefix(ZOOM)?.parse().ok())
                 .filter(|zoom| (0.5..=4.0).contains(zoom))
                 .unwrap_or(1.0),
-            of_pcs: text.lines().filter(is_of_pcs).map(Into::into).collect(),
         }
     }
 
@@ -109,17 +103,6 @@ impl Settings {
         self.save()
     }
 
-    /// Whether this PC shared its mouse when that was a part of Cast.
-    pub fn shared_pcs(&self) -> bool {
-        self.of_pcs.iter().any(|line| line == PCS_ON)
-    }
-
-    /// The key stays, in case Multi-Desk is installed later. Like `set_mode`.
-    pub fn forget_shared_pcs(&mut self) -> io::Result<()> {
-        self.of_pcs.retain(|line| line != PCS_ON);
-        self.save()
-    }
-
     /// Whether the user has chosen a mode for the device.
     pub fn knows(&self, serial: &str) -> bool {
         self.modes.contains_key(serial)
@@ -150,9 +133,6 @@ impl Settings {
         if self.zoom != 1.0 {
             text += &format!("{ZOOM}{}\n", self.zoom);
         }
-        for line in &self.of_pcs {
-            text += &format!("{line}\n");
-        }
         for (serial, mode) in &self.modes {
             for (word, _) in MODES.iter().filter(|(_, m)| m == mode) {
                 text += &format!("{serial} {word}\n");
@@ -163,17 +143,6 @@ impl Settings {
         }
         fs::write(&self.path, text)
     }
-}
-
-fn is_of_pcs(line: &&str) -> bool {
-    *line == PCS_ON || line.starts_with("pcs-") && line.split(' ').count() == 2 && !is_mode(line)
-}
-
-/// A device may be called that too.
-fn is_mode(line: &str) -> bool {
-    MODES
-        .iter()
-        .any(|(word, _)| line.ends_with(&format!(" {word}")))
 }
 
 #[cfg(test)]
@@ -265,25 +234,6 @@ mod tests {
         settings.set_keep_running(false).unwrap();
         let again = Settings::load(&folder.file());
         assert!(!again.keep_running() && again.when_alone() && !again.knows("keep-running"));
-    }
-
-    #[test]
-    fn what_multi_desk_takes_over_stays_as_it_is() {
-        let folder = Folder::new("pcs");
-        let mut settings = Settings::load(&folder.file());
-        assert!(!settings.shared_pcs());
-        settings.set_mode("pcs-9", ScreenMode::Extend).unwrap();
-        let device = fs::read_to_string(folder.file()).unwrap();
-        let kept = "pcs on\npcs-id 0a\npcs-key 00ff\npcs-address 10.0.0.2:4000\npcs-layout 01\n";
-        fs::write(folder.file(), format!("{kept}{device}")).unwrap();
-        let mut settings = Settings::load(&folder.file());
-        assert!(settings.shared_pcs() && settings.mode("pcs-9") == ScreenMode::Extend);
-        settings.set_when_alone(false).unwrap();
-        let text = fs::read_to_string(folder.file()).unwrap();
-        assert!(text.contains(kept) && text.matches("pcs-9").count() == 1);
-        settings.forget_shared_pcs().unwrap();
-        let text = fs::read_to_string(folder.file()).unwrap();
-        assert!(!Settings::load(&folder.file()).shared_pcs() && text.contains("pcs-key 00ff\n"));
     }
 
     #[test]

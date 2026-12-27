@@ -26,18 +26,20 @@ use castnoah_host::settings::Settings;
 use castnoah_host::stats::StatsSnapshot;
 use castnoah_host::vdd;
 use castnoah_host::words::{Language, Words, language, use_language};
+use castnoah_share::wire::Phone;
 use eframe::egui::{self, Align, Button, Label, Layout, TextStyle, ViewportCommand, vec2};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{HSTRING, PCWSTR, w};
+use windows::core::{HSTRING, w};
 
 use crate::alone::{Alone, Step};
+use crate::guests::Screens;
+use crate::pcs_page::{Others, PCS};
 use crate::startup;
 use crate::theme::{self, Stone};
 use crate::tray::{self, Mood, OPEN_WINDOW, Order, Tray};
@@ -45,8 +47,8 @@ use crate::tray::{self, Mood, OPEN_WINDOW, Order, Tray};
 const TITLE: &str = "Cast";
 /// Between the edge of the window and what is in it.
 const MARGIN: i8 = 20;
-const START: Words = Words("เริ่ม", "Start");
-const STOP: Words = Words("หยุด", "Stop");
+pub const START: Words = Words("เริ่ม", "Start");
+pub const STOP: Words = Words("หยุด", "Stop");
 /// After this, `adb` is downloaded again if that did not work.
 const FETCH_AGAIN: Duration = Duration::from_secs(60);
 const SCAN_EVERY: Duration = Duration::from_secs(2);
@@ -157,20 +159,20 @@ const KEEP_MEANS: Words = Words(
     "At the icon beside the clock. Right-click it to quit",
 );
 const STARTUP: Words = Words("เปิด Cast เองเมื่อเข้า Windows", "Start with Windows");
+const STARTUP_MEANS: Words = Words(
+    "คอมเครื่องอื่นจึงเชื่อมมาได้เสมอเมื่อเครื่องนี้เปิดอยู่",
+    "So that other PCs can connect whenever this one is on",
+);
+const NO_SCREEN: Words = Words(
+    "คอมไม่มีจอ จึงไม่มีภาพให้แสดงซ้ำ ติดตั้งไดรเวอร์จอเสมือนของ Parsec ใน Cast ที่คอมก่อน แล้วรีสตาร์ต",
+    "The PC has no screen, so there is nothing to duplicate. Install the Parsec display driver from Cast on the PC first, then restart it",
+);
 const LANGUAGE: Words = Words("ภาษา", "Language");
 const ZOOM: Words = Words(
     "ขยายหรือย่อทั้งหน้าต่างได้ด้วย Ctrl และ + หรือ - กลับเท่าเดิมด้วย Ctrl และ 0",
     "Ctrl and + or - make everything larger or smaller, Ctrl and 0 puts it back",
 );
 const NOT_SAVED: Words = Words("บันทึกการตั้งค่าไม่ได้", "The setting could not be saved");
-const MOVED: Words = Words(
-    "การใช้เมาส์และคีย์บอร์ดกับคอมเครื่องอื่นย้ายไปอยู่ในโปรแกรม Multi-Desk แล้ว ติดตั้งแล้วเปิดครั้งแรก \
-    Key และผังเดิมจะตามไปเอง",
-    "Sharing the mouse and keyboard with other PCs has moved to the program Multi-Desk. \
-    When you open it the first time, it takes over your Key and arrangement",
-);
-const GET_MULTI_DESK: Words = Words("ไปหน้าดาวน์โหลด Multi-Desk", "Get Multi-Desk");
-const MULTI_DESK: PCWSTR = w!("https://github.com/thanakorn-official/Multi-Desk/releases/latest");
 /// What the installer also puts beside the program.
 const LICENCES: &str = include_str!("../../../installer/THIRD-PARTY-LICENSES.txt");
 const WINDOW: egui::Vec2 = vec2(720.0, 420.0);
@@ -716,6 +718,15 @@ impl How {
         mode: ScreenMode::Main,
         alone: true,
     };
+
+    /// For a device that the user begins on. `adds_display` is whether there is a virtual display already,
+    /// which can be mirrored.
+    fn chosen(mode: ScreenMode, pc: Pc, adds_display: bool) -> How {
+        if mode == ScreenMode::Mirror && pc.shows_nothing(adds_display) && pc.has_driver {
+            return How::ALONE;
+        }
+        How { mode, alone: false }
+    }
 }
 
 /// A device that was unplugged while it showed the screen.
@@ -882,6 +893,10 @@ impl Pc {
         monitor: None,
         has_driver: true,
     };
+
+    fn shows_nothing(self, adds_display: bool) -> bool {
+        self.monitor == Some(false) && !adds_display
+    }
 }
 
 /// Reports each change of what the PC has.
@@ -1006,6 +1021,8 @@ enum Shape {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
     Devices,
+    /// The other PCs.
+    Pcs,
     Settings,
 }
 
@@ -1084,6 +1101,7 @@ struct App {
     resumed: Resumed,
     settings: Settings,
     changes: Receiver<Pc>,
+    others: Others,
     pc: Pc,
     setup: Setup,
     alone: Alone,
@@ -1138,6 +1156,7 @@ impl App {
             resumed: Resumed::default(),
             settings,
             changes: watch(ctx.clone()),
+            others: Others::start(local_folder(), ctx),
             pc: Pc::UNKNOWN,
             setup: Setup::default(),
             alone: Alone::default(),
@@ -1155,16 +1174,24 @@ impl App {
 
     /// `mode` is the one to start with.
     fn why_not(&self, serial: &str, mode: ScreenMode) -> Option<WhyNot> {
-        let running = self.active.iter().map(|a| (&*a.device.serial, a.how.mode));
-        why_not(serial, mode, &running.collect::<Vec<_>>())
+        why_not(serial, mode, &self.running(""))
+    }
+
+    /// Who has a session, but for `serial`. A PC that looks at this one counts as well if it has a display.
+    fn running(&self, serial: &str) -> Vec<(&str, ScreenMode)> {
+        let devices = self.active.iter().filter(|a| a.device.serial != serial);
+        let devices = devices.map(|a| (&*a.device.serial, a.how.mode));
+        let guest = self.others.adds_display().then_some(("", ScreenMode::Main));
+        devices.chain(guest).collect()
+    }
+
+    fn adds_display(&self) -> bool {
+        self.running("").iter().any(|(_, mode)| mode.adds_display())
     }
 
     /// As the user has chosen.
     fn chosen(&self, serial: &str) -> How {
-        How {
-            mode: self.settings.mode(serial),
-            alone: false,
-        }
+        How::chosen(self.settings.mode(serial), self.pc, self.adds_display())
     }
 
     fn active(&self, serial: &str) -> Option<&Active> {
@@ -1179,6 +1206,10 @@ impl App {
     /// `note` stays below the status.
     fn start(&mut self, device: Device, how: How, note: Option<String>) {
         if self.closing || self.why_not(&device.serial, how.mode).is_some() {
+            return;
+        }
+        if how.mode == ScreenMode::Mirror && self.pc.shows_nothing(self.adds_display()) {
+            self.roster.ended(device, Some(NO_SCREEN.into()));
             return;
         }
         match Adb::locate() {
@@ -1345,8 +1376,7 @@ impl App {
                 .iter()
                 .find(|n| n.device.serial == *serial);
             let taken = self.calls.get(serial).map_or(0, |(id, _)| *id);
-            let others = self.active.iter().filter(|a| a.device.serial != *serial);
-            let others: Vec<_> = others.map(|a| (&*a.device.serial, a.how.mode)).collect();
+            let others = self.running(serial);
             let mode = self.settings.mode(serial);
             let note = note.filter(|_| !self.closed.contains(serial));
             let note = note.map(|n| &*n.text);
@@ -1399,7 +1429,7 @@ impl App {
         let listed = if is_wanted { &*self.roster.listed } else { &[] };
         let has_monitor = self.pc.monitor != Some(false);
         let ready = candidates(listed, &self.settings, self.last.as_deref(), has_monitor);
-        let is_showing = !self.active.is_empty();
+        let is_showing = !self.active.is_empty() || self.others.adds_display();
         let monitor = counted(self.pc.monitor, has_monitor && !ready.is_empty());
         let step = self.alone.next(monitor, is_showing, &ready, Instant::now());
         match step {
@@ -1430,6 +1460,48 @@ impl App {
             // Time alone can be a reason to start.
             ctx.request_repaint_after(LOOK_EVERY);
         }
+    }
+
+    /// Does for the other PCs what they may ask for, and tells them which devices there are here.
+    fn watch_others(&mut self, ctx: &egui::Context) {
+        let devices = self.active.iter().any(|a| a.how.mode.adds_display());
+        let screens = Screens {
+            monitor: self.pc.monitor,
+            has_driver: self.pc.has_driver,
+            adds_display: devices,
+        };
+        for (serial, start) in self.others.watch(screens, ctx) {
+            let runs = self.active(&serial).is_some()
+                || self.waiting.iter().any(|r| r.device.serial == serial);
+            let device = self.rows().into_iter().map(|row| row.device);
+            let device = device.into_iter().find(|d| d.serial == serial);
+            if let Some(device) = device.filter(|_| runs != start) {
+                self.act(device, Action::StartOrStop, ctx);
+            }
+        }
+        let phones = self.rows().into_iter().map(|row| {
+            let view = self.view(&row);
+            let runs = view.button == STOP;
+            Phone {
+                serial: row.device.serial.clone(),
+                name: readable(&row.device),
+                // The figures change all the time.
+                status: if view.live {
+                    SHOWING.into()
+                } else {
+                    view.status
+                },
+                runs,
+                ready: view.enabled,
+            }
+        });
+        self.others.show_phones(phones.collect());
+    }
+
+    fn rows(&self) -> Vec<Row> {
+        let active = self.active.iter().map(|a| &a.device);
+        let waiting = self.waiting.iter().map(|resume| &resume.device);
+        self.roster.rows(&active.chain(waiting).collect::<Vec<_>>())
     }
 
     /// Escape leaves the settings, or the card. Also keeps the zoom, which egui changes by itself.
@@ -1562,7 +1634,9 @@ impl App {
             .filter(|a| matches!(a.phase, Phase::Running { .. }))
             .map(|a| readable(&a.device))
             .collect();
-        if !names.is_empty() {
+        if let Some(lookers) = self.others.lookers() {
+            (Mood::Showing, lookers)
+        } else if !names.is_empty() {
             (
                 Mood::Showing,
                 say!("กำลังแสดงบน {}", "Showing on {}", names.join(", ")),
@@ -1592,7 +1666,16 @@ impl App {
     fn show_top(&mut self, ui: &mut egui::Ui) {
         let is_card = self.shape != Shape::Window;
         ui.horizontal(|ui| {
-            theme::title(ui, if is_card { TITLE } else { DEVICES.get() });
+            if is_card {
+                theme::title(ui, TITLE);
+            } else {
+                for (page, name) in [(Page::Devices, DEVICES), (Page::Pcs, PCS)] {
+                    let button = Button::new(name.get()).selected(self.page == page);
+                    if ui.add(button.min_size(vec2(0.0, theme::BUTTON))).clicked() {
+                        self.page = page;
+                    }
+                }
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if is_card && ui.button(OPEN_WINDOW.get()).clicked() {
                     self.open_window(ui.ctx());
@@ -1602,6 +1685,27 @@ impl App {
             });
         });
         ui.add_space(10.0);
+        self.others.show_lookers(ui);
+    }
+
+    /// The other PCs.
+    fn show_pcs(&mut self, ui: &mut egui::Ui) {
+        self.show_top(ui);
+        self.show_trouble(ui);
+        self.others.show(ui);
+        if self.others.is_on() && !self.starts_itself {
+            ui.add_space(8.0);
+            self.show_startup(ui, Some(STARTUP_MEANS));
+        }
+    }
+
+    fn show_startup(&mut self, ui: &mut egui::Ui, below: Option<Words>) {
+        let mut on = self.starts_itself;
+        if theme::switch(ui, &mut on, STARTUP.get(), below.map(Words::get)) {
+            let set = startup::set(on);
+            self.saved(set.map_err(std::io::Error::from));
+            self.starts_itself = startup::is_on();
+        }
     }
 
     fn show_settings(&mut self, ui: &mut egui::Ui, rows: &[Row]) {
@@ -1646,12 +1750,7 @@ impl App {
                 self.saved(saved);
             }
         }
-        let mut on = self.starts_itself;
-        if theme::switch(ui, &mut on, STARTUP.get(), None) {
-            let set = startup::set(on);
-            self.saved(set.map_err(std::io::Error::from));
-            self.starts_itself = startup::is_on();
-        }
+        self.show_startup(ui, None);
         ui.separator();
         theme::hint(ui, ZOOM.get());
         self.show_about(ui);
@@ -1714,25 +1813,6 @@ impl App {
         });
     }
 
-    /// Until Multi-Desk was opened once, or the user puts it away.
-    fn show_moved(&mut self, ui: &mut egui::Ui) {
-        if self.shape != Shape::Window || !self.settings.shared_pcs() || multi_desk_is_set_up() {
-            return;
-        }
-        let is_closed = show_message(ui, |ui| {
-            ui.add(Label::new(MOVED.get()).wrap());
-        });
-        if is_closed {
-            let saved = self.settings.forget_shared_pcs();
-            self.saved(saved);
-        }
-        ui.add_space(4.0);
-        if ui.button(GET_MULTI_DESK.get()).clicked() {
-            unsafe { ShellExecuteW(None, w!("open"), MULTI_DESK, None, None, SW_SHOWNORMAL) };
-        }
-        ui.add_space(10.0);
-    }
-
     /// What to say while no device is listed.
     fn show_none(&self, ui: &mut egui::Ui) {
         let text = match self.fetching {
@@ -1766,7 +1846,6 @@ impl App {
     fn show_devices(&mut self, ui: &mut egui::Ui, rows: &[Row]) -> Option<(Device, Action)> {
         self.show_top(ui);
         self.show_trouble(ui);
-        self.show_moved(ui);
         if let Some(error) = &self.adb_error {
             theme::problem(ui, error);
             ui.add_space(8.0);
@@ -1782,6 +1861,9 @@ impl App {
             theme::hint(ui, why.get());
         }
         self.show_driver(ui, rows);
+        if self.shape != Shape::Window {
+            self.others.show_card(ui);
+        }
         clicked
     }
 
@@ -1878,12 +1960,6 @@ fn settings_path() -> PathBuf {
     local_folder().join("CastNoah").join("settings.txt")
 }
 
-/// It takes over what is in Cast's settings when it is opened the first time.
-fn multi_desk_is_set_up() -> bool {
-    let folder = local_folder().join("app.noah.multidesk");
-    folder.join("pcs.json").exists()
-}
-
 impl eframe::App for App {
     /// Also runs while the window is minimized.
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
@@ -1927,7 +2003,8 @@ impl eframe::App for App {
             self.quitting = true;
             self.closing = true;
             // The window stays, and says that it is stopping, until every device is cleaned up.
-            if !self.active.is_empty() {
+            self.others.end(ctx);
+            if !self.active.is_empty() || !self.others.is_over() {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             }
             self.waiting.clear();
@@ -1938,12 +2015,14 @@ impl eframe::App for App {
         self.answer_calls(ctx);
         self.resume();
         self.watch_monitor(ctx);
-        if self.closing && self.active.is_empty() {
+        self.watch_others(ctx);
+        if self.closing && self.active.is_empty() && self.others.is_over() {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
     }
 
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        self.others.close();
         if let Some(tray) = self.tray {
             tray.remove();
         }
@@ -1951,9 +2030,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         theme::follow_contrast(ui.ctx());
-        let active = self.active.iter().map(|a| &a.device);
-        let waiting = self.waiting.iter().map(|resume| &resume.device);
-        let rows = self.roster.rows(&active.chain(waiting).collect::<Vec<_>>());
+        let rows = self.rows();
         let mut clicked = None;
         let frame = egui::Frame::central_panel(ui.style()).inner_margin(egui::Margin::same(MARGIN));
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
@@ -1963,6 +2040,7 @@ impl eframe::App for App {
                     // The usual text wraps at the edge, and the bar for scrolling lies above it.
                     match self.page {
                         Page::Devices => clicked = self.show_devices(ui, &rows),
+                        Page::Pcs => self.show_pcs(ui),
                         Page::Settings => self.show_settings(ui, &rows),
                     }
                     if self.by_keyboard {
@@ -2009,7 +2087,7 @@ fn show_rows(
 }
 
 /// A message with an X. Returns whether that was pressed.
-fn show_message(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) -> bool {
+pub fn show_message(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) -> bool {
     const SIDE: f32 = 32.0;
     let shown = ui.horizontal_top(|ui| {
         show_column(ui, ui.available_width() - SIDE - 12.0, add);
@@ -2135,7 +2213,7 @@ fn show_status(ui: &mut egui::Ui, view: &View) {
 }
 
 /// For those who hear the window: every row has the same buttons.
-fn belongs_to(ui: &egui::Ui, button: &egui::Response, name: &str) {
+pub fn belongs_to(ui: &egui::Ui, button: &egui::Response, name: &str) {
     ui.ctx()
         .accesskit_node_builder(button.id, |node| node.set_description(name));
 }
@@ -2154,7 +2232,7 @@ fn show_modes(ui: &mut egui::Ui, name: &str, view: &View) -> Option<ScreenMode> 
     chosen
 }
 
-fn show_column(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui)) {
+pub fn show_column(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui)) {
     ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::LEFT), |ui| {
         ui.set_width(width);
         add(ui);
@@ -2346,6 +2424,29 @@ mod tests {
         assert_eq!(alone_text(false, pc(false)), ALONE_MEANS);
         assert_eq!(alone_text(true, pc(true)), ALONE_MEANS);
         assert_eq!(alone_text(true, pc(false)), ALONE_NEEDS);
+    }
+
+    /// Nothing is there to be mirrored then, and the device would stay dark.
+    #[test]
+    fn mirroring_without_a_monitor_becomes_the_main_display() {
+        let pc = |monitor, has_driver| Pc {
+            monitor,
+            has_driver,
+        };
+        let how = |mode, pc, adds| How::chosen(mode, pc, adds);
+        assert_eq!(how(Mirror, pc(Some(false), true), false), How::ALONE);
+        for (monitor, has_driver, adds) in [
+            (Some(true), true, false),
+            (None, true, false),
+            // Told that it needs the driver.
+            (Some(false), false, false),
+            // Another device or PC has a display that can be seen.
+            (Some(false), true, true),
+        ] {
+            assert_eq!(how(Mirror, pc(monitor, has_driver), adds), HOW);
+        }
+        let extra = how(Extend, pc(Some(false), true), false);
+        assert_eq!((extra.mode, extra.alone), (Extend, false));
     }
 
     #[test]

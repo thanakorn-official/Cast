@@ -116,8 +116,8 @@ impl Drop for Watch {
 pub fn why(closed: Closed, name: &str) -> String {
     match closed {
         Closed::NotAllowed => say!(
-            "{} ยังไม่ให้เครื่องนี้ดูจอ เปิด “ดูจอ” ให้เครื่องนี้ใน Cast ที่ {} ก่อน",
-            "{} does not let this PC see its screen. Turn on “See the screen” for this PC in Cast on {} first",
+            "{} ยังไม่ให้ดูจอ เปิด Cast ที่ {} แล้วเปิด “ดูจอเครื่องนี้” ให้คอมเครื่องที่คุณใช้อยู่",
+            "{} does not let you see its screen. Open Cast on {} and turn on “See this screen” for the PC you are using",
             name,
             name
         ),
