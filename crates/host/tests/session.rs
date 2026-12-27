@@ -55,6 +55,7 @@ struct ScreenState {
     /// One of them does so now.
     waiting: AtomicBool,
     dropped: AtomicBool,
+    hides_pointer: AtomicBool,
 }
 
 /// Takes the time in `duration`, once.
@@ -151,6 +152,10 @@ impl FrameSource for FakeSource {
         self.screen.wait_if(endless, &self.patience)?;
         anyhow::ensure!(!self.screen.0.broken.load(SeqCst), "จอหาย");
         Ok(())
+    }
+
+    fn show_pointer(&mut self, on: bool) {
+        self.screen.0.hides_pointer.store(!on, SeqCst);
     }
 }
 
@@ -364,6 +369,86 @@ fn streaming() -> (Stream, Device) {
     let device = Device::new(device);
     device.expect_start(SIZE);
     (stream, device)
+}
+
+// ---- Another PC ----
+
+/// A session that another PC looks at, once that one has said hello.
+fn visited(screen: &Screen, version: u16) -> (Session, Device, Arc<AtomicBool>) {
+    let (pc, mut other) = connection();
+    let (may_steer, shows) = (Arc::new(AtomicBool::new(false)), screen.clone());
+    let session = Session::for_pc_with(pc, may_steer.clone(), move |patience| {
+        anyhow::ensure!(!shows.0.broken.load(SeqCst), "ไม่มีจอ");
+        Ok(shows.source(patience))
+    });
+    let hello = Message::Hello {
+        version,
+        token: [0; 16],
+        width: SIZE.0,
+        height: SIZE.1,
+        hz: 60,
+    };
+    write_message(&mut other, &hello).unwrap();
+    (session, Device::new(other), may_steer)
+}
+
+#[test]
+fn another_pc_gets_the_picture_until_it_hangs_up() {
+    let screen = Screen::default();
+    let (session, mut other, may_steer) = visited(&screen, VERSION);
+    other.expect_start(SIZE);
+    other.ack(other.next_frame().0);
+    assert!(!screen.0.hides_pointer.load(SeqCst));
+    // Not allowed, so Windows gets none of it.
+    other.send(Message::Pointer { x: 9, y: 9 });
+    other.send(Message::Wheel {
+        sideways: false,
+        delta: 120,
+    });
+    screen.draw();
+    other.ack(other.next_frame().0);
+    // Whoever steers has a pointer already.
+    may_steer.store(true, SeqCst);
+    let start = Instant::now();
+    while !screen.0.hides_pointer.load(SeqCst) {
+        assert!(start.elapsed() < 3 * SECOND, "the pointer stays");
+        thread::sleep(ms(5));
+    }
+    drop(other.stream.shutdown(std::net::Shutdown::Both));
+    assert_eq!(wait_for_end(&session), None);
+    assert!(screen.0.dropped.load(SeqCst));
+}
+
+#[test]
+fn another_pc_is_told_why_there_is_no_picture() {
+    let screen = Screen::default();
+    screen.0.broken.store(true, SeqCst);
+    let (session, other, _) = visited(&screen, VERSION);
+    let text = "ไม่มีจอ".to_string();
+    assert_eq!(other.next(), Message::Failed { text: text.clone() });
+    drop(other.stream.shutdown(std::net::Shutdown::Both));
+    assert_eq!(wait_for_end(&session), Some(text));
+}
+
+#[test]
+fn an_older_cast_on_another_pc_is_told_so() {
+    let (session, other, _) = visited(&Screen::default(), VERSION - 1);
+    let Message::Failed { text } = other.next() else {
+        panic!("not told");
+    };
+    assert!(text.contains("อัปเดต"), "{text}");
+    drop(other.stream.shutdown(std::net::Shutdown::Both));
+    assert_eq!(wait_for_end(&session), None);
+}
+
+#[test]
+fn ending_it_here_ends_it_there() {
+    let (session, other, _) = visited(&Screen::default(), VERSION);
+    other.expect_start(SIZE);
+    drop(session);
+    other.next_frame();
+    let end = other.messages.recv_timeout(SECOND);
+    assert_eq!(end, Err(mpsc::RecvTimeoutError::Disconnected));
 }
 
 // ---- accept_device ----

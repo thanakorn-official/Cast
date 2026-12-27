@@ -282,7 +282,7 @@ impl Scaler {
     }
 }
 
-fn to_rect(r: Rect) -> RECT {
+pub(crate) fn to_rect(r: Rect) -> RECT {
     RECT {
         left: r.x as i32,
         top: r.y as i32,
@@ -318,10 +318,10 @@ fn create_nv12(
 // ---- Media Foundation ----
 
 /// Keeps Media Foundation running. Calls are counted, so each owner has its own.
-struct MediaFoundation;
+pub(crate) struct MediaFoundation;
 
 impl MediaFoundation {
-    fn start() -> anyhow::Result<MediaFoundation> {
+    pub fn start() -> anyhow::Result<MediaFoundation> {
         unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) }
             .context("cannot start Media Foundation")?;
         Ok(MediaFoundation)

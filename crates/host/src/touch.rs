@@ -46,7 +46,7 @@ impl Aim {
     }
 
     /// Asks Windows every time, because the user can move the display.
-    fn place(&self) -> Option<Place> {
+    pub(crate) fn place(&self) -> Option<Place> {
         let target = *self.0.lock().unwrap_or_else(|e| e.into_inner());
         let Target { monitor, picture } = target?;
         let mut info = MONITORINFO {
@@ -66,7 +66,7 @@ impl Aim {
 
 /// Where on the desktop the picture comes from.
 #[derive(Clone, Copy)]
-struct Place {
+pub(crate) struct Place {
     picture: (u32, u32),
     origin: (i32, i32),
     size: (u32, u32),
@@ -75,7 +75,7 @@ struct Place {
 impl Place {
     /// The pixel of the desktop under a finger. In a black bar, that is the closest one, and
     /// `false`.
-    fn under(&self, finger: Finger) -> ((i32, i32), bool) {
+    pub(crate) fn under(&self, finger: Finger) -> ((i32, i32), bool) {
         let image = letterbox(self.size, self.picture);
         let along = |at: u16, picture: u32, start: u32, length: u32, size: u32| {
             let in_picture = (f64::from(at) + 0.5) / 65536.0 * f64::from(picture);

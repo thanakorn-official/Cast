@@ -15,6 +15,12 @@ pub struct Instance {
 impl Instance {
     /// `None` if there is one already, in this program or in another.
     pub fn claim(name: &str) -> Option<Instance> {
+        // Two copies can be tried out on one PC, as if they were on two.
+        #[cfg(debug_assertions)]
+        let name = &match std::env::var("CASTNOAH_NAME") {
+            Ok(copy) => format!("{name}.{copy}"),
+            Err(_) => name.into(),
+        };
         let name = HSTRING::from(name);
         // Only whether it exists matters; nobody waits for it or owns it. Creating it fails
         // if it belongs to a copy that runs as administrator.

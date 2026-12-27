@@ -7,7 +7,10 @@
 #![windows_subsystem = "windows"]
 
 mod alone;
+mod guests;
 mod instance;
+mod pcs;
+mod pcs_page;
 mod probe;
 mod startup;
 mod theme;
