@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="sky">#28262a</color>
+    <color name="field">#3a373d</color>
+    <color name="line">#454148</color>
+    <color name="ink">#f0eef0</color>
+    <color name="ink_2">#b9b4bb</color>
+    <color name="accent">#9db3ff</color>
+    <color name="accent_ink">#17171c</color>
+    <color name="danger">#ff9c93</color>
+    <color name="danger_soft">#4a2b2b</color>
+    <color name="live">#4cc583</color>
+    <bool name="light">false</bool>
+</resources>

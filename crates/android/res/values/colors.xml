@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Those of packages/ui/tokens.css in the NOAH repository; change them there first. -->
+<resources>
+    <color name="icon_ground">#eceaec</color>
+    <color name="sky">#eceaec</color>
+    <color name="field">#ffffff</color>
+    <color name="line">#d5d1d6</color>
+    <color name="ink">#252327</color>
+    <color name="ink_2">#5d5960</color>
+    <color name="accent">#2b57d6</color>
+    <color name="accent_ink">#ffffff</color>
+    <color name="danger">#a92a20</color>
+    <color name="danger_soft">#f8e4e2</color>
+    <color name="live">#28804f</color>
+    <color name="ripple">#33888088</color>
+    <bool name="light">true</bool>
+</resources>

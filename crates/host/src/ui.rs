@@ -3,7 +3,7 @@
 //! Nothing here waits: `adb` runs on its own thread, and so does the end of a session, with
 //! what may follow it.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use castnoah_host::adb::{Adb, AdbError, Device, DeviceState};
 use castnoah_host::asleep::are_asleep;
+use castnoah_host::bell::{Adds, Bell, Call, Notice};
 use castnoah_host::care::{Care, Chore, DECK_PORT};
 use castnoah_host::displays::has_monitor;
 use castnoah_host::driver;
@@ -744,6 +745,30 @@ impl Resume {
     }
 }
 
+/// What a device is told on the screen where its user can begin. `others` are the other devices that
+/// have a session.
+fn notice(
+    mode: ScreenMode,
+    has_driver: bool,
+    others: &[(&str, ScreenMode)],
+    taken: u64,
+    note: Option<&str>,
+) -> Notice {
+    Notice {
+        pc: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into()),
+        adds: if !has_driver {
+            Adds::NoDriver
+        } else if others.iter().any(|(_, mode)| mode.adds_display()) {
+            Adds::Busy
+        } else {
+            Adds::Yes
+        },
+        mode,
+        taken,
+        note: note.unwrap_or_default().into(),
+    }
+}
+
 /// When sessions went on by themselves.
 #[derive(Default)]
 struct Resumed(VecDeque<(String, Instant)>);
@@ -1062,6 +1087,14 @@ struct App {
     pc: Pc,
     setup: Setup,
     alone: Alone,
+    /// Asks the devices whether their user wants to begin.
+    bell: Bell,
+    /// The last call that each device made, and whether what it began still runs.
+    calls: HashMap<String, (u64, bool)>,
+    /// Calls that wait until the last session on their device has ended.
+    pending: Vec<Call>,
+    /// The devices whose user has closed the app. They know why it ended.
+    closed: Vec<String>,
     /// The serial number of the device that showed something last.
     last: Option<String>,
     /// The window is to close as soon as all sessions have ended.
@@ -1108,6 +1141,13 @@ impl App {
             pc: Pc::UNKNOWN,
             setup: Setup::default(),
             alone: Alone::default(),
+            bell: Bell::start({
+                let ctx = ctx.clone();
+                move || ctx.request_repaint()
+            }),
+            calls: HashMap::new(),
+            pending: Vec::new(),
+            closed: Vec::new(),
             last: None,
             closing: false,
         }
@@ -1144,6 +1184,7 @@ impl App {
         match Adb::locate() {
             Ok(adb) => {
                 self.roster.started(&device.serial);
+                self.closed.retain(|serial| *serial != device.serial);
                 self.last = Some(device.serial.clone());
                 let session = Session::start(adb, device.serial.clone(), apk_dir(), how.mode);
                 self.active.push(Active {
@@ -1226,9 +1267,11 @@ impl App {
                         self.roster.ended(device.clone(), None);
                         self.waiting.push(Resume::new(device, how, now));
                     } else {
+                        self.report_back(serial, note.is_some() && !was_closed);
                         self.roster.ended(device, note);
                     }
                     if was_closed {
+                        self.closed.push(serial.into());
                         self.alone.decline();
                     }
                     self.stop(serial, ctx);
@@ -1246,6 +1289,88 @@ impl App {
                     ctx.request_repaint();
                 }
             }
+        }
+    }
+
+    /// Begins on the devices whose user has pressed the button there, and tells the others how
+    /// things are.
+    fn answer_calls(&mut self, ctx: &egui::Context) {
+        while let Some(call) = self.bell.call() {
+            self.pending.retain(|other| other.serial != call.serial);
+            self.pending.push(call);
+        }
+        for call in std::mem::take(&mut self.pending) {
+            // Its user has left the picture without ending it, and begins anew.
+            if self.active(&call.serial).is_some() {
+                self.stop(&call.serial, ctx);
+                self.pending.push(call);
+                continue;
+            }
+            let listed = self.roster.listed.iter();
+            let device = listed.into_iter().find(|d| d.serial == call.serial);
+            let Some(device) = device.cloned() else {
+                continue;
+            };
+            // It may show that the last attempt failed, and wait to be plugged in again.
+            self.waiting.retain(|r| r.device.serial != call.serial);
+            let saved = self.settings.set_mode(&call.serial, call.mode);
+            self.saved(saved);
+            let how = self.chosen(&call.serial);
+            self.start(device, how, None);
+            let began = self.active(&call.serial).is_some();
+            self.calls.insert(call.serial, (call.id, began));
+        }
+        let mut asked = Vec::new();
+        for device in &self.roster.listed {
+            let serial = &device.serial;
+            let is_waiting = self.waiting.iter().any(|r| r.device.serial == *serial);
+            let is_called = self.pending.iter().any(|call| call.serial == *serial);
+            // While something else covers the picture, that can be the screen with the button.
+            let is_covered = |active: &Active| match &active.phase {
+                Phase::Running { session, .. } => session.state() == SessionState::Paused,
+                _ => false,
+            };
+            let active = self.active(serial);
+            if self.closing
+                || device.state != DeviceState::Ready
+                || is_waiting
+                || is_called
+                || active.is_some_and(|active| !is_covered(active))
+            {
+                continue;
+            }
+            let note = self
+                .roster
+                .notes
+                .iter()
+                .find(|n| n.device.serial == *serial);
+            let taken = self.calls.get(serial).map_or(0, |(id, _)| *id);
+            let others = self.active.iter().filter(|a| a.device.serial != *serial);
+            let others: Vec<_> = others.map(|a| (&*a.device.serial, a.how.mode)).collect();
+            let mode = self.settings.mode(serial);
+            let note = note.filter(|_| !self.closed.contains(serial));
+            let note = note.map(|n| &*n.text);
+            asked.push((
+                serial.clone(),
+                notice(mode, self.pc.has_driver, &others, taken, note),
+            ));
+        }
+        self.bell.ask(asked);
+    }
+
+    /// If what the user began on the device has failed, says so there: the app was closed.
+    fn report_back(&mut self, serial: &str, failed: bool) {
+        let Some((_, runs)) = self.calls.get_mut(serial) else {
+            return;
+        };
+        if std::mem::take(runs) && failed {
+            let serial = serial.to_owned();
+            thread::spawn(move || {
+                let opened = Adb::locate().and_then(|adb| adb.open_home(&serial));
+                if let Err(e) = opened {
+                    eprintln!("{serial}: {e}");
+                }
+            });
         }
     }
 
@@ -1810,6 +1935,7 @@ impl eframe::App for App {
                 self.active.push(active.end(ctx));
             }
         }
+        self.answer_calls(ctx);
         self.resume();
         self.watch_monitor(ctx);
         if self.closing && self.active.is_empty() {
@@ -2165,6 +2291,20 @@ mod tests {
         mode: Mirror,
         alone: false,
     };
+
+    #[test]
+    fn tells_a_device_what_can_begin_there() {
+        use ScreenMode::*;
+        let adds = |has_driver, running: &[(&str, ScreenMode)]| {
+            notice(Extend, has_driver, running, 0, None).adds
+        };
+        assert_eq!(adds(true, &[]), Adds::Yes);
+        assert_eq!(adds(true, &[("a", Mirror)]), Adds::Yes);
+        assert_eq!(adds(true, &[("a", Mirror), ("b", Main)]), Adds::Busy);
+        assert_eq!(adds(false, &[("b", Extend)]), Adds::NoDriver);
+        let told = notice(Main, true, &[], 7, Some("สายหลุด"));
+        assert_eq!((told.mode, told.taken, &*told.note), (Main, 7, "สายหลุด"));
+    }
 
     /// Without a monitor nobody can choose, so it takes the one that is most likely right.
     #[test]

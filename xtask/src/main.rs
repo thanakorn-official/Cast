@@ -123,8 +123,14 @@ fn apk() -> anyhow::Result<()> {
     let java = Path::new(JAVA_BIN);
 
     let library = build_library(root, &sdk)?;
-    let manifest = root.join("crates/android/AndroidManifest.xml");
-    let version = version(&library, &fs::read(&manifest)?);
+    let android = root.join("crates/android");
+    let manifest = android.join("AndroidManifest.xml");
+    let mut parts = vec![fs::read(&manifest)?];
+    let java_files = files(&android.join("java"))?;
+    for file in java_files.iter().chain(&files(&android.join("res"))?) {
+        parts.push(fs::read(file)?);
+    }
+    let version = version(&library, &parts);
 
     // Start empty, so that nothing old gets into the package.
     let work = root.join("target/apk");
@@ -135,21 +141,44 @@ fn apk() -> anyhow::Result<()> {
     fs::create_dir_all(work.join("lib/arm64-v8a"))?;
     fs::write(work.join(in_apk), &library)?;
 
+    let resources = work.join("resources.zip");
+    run(Command::new(tools.join("aapt2.exe"))
+        .arg("compile")
+        .args([OsStr::new("--dir"), android.join("res").as_ref()])
+        .args([OsStr::new("-o"), resources.as_ref()]))?;
     let unaligned = work.join("unaligned.apk");
+    let generated = work.join("generated");
     let platform = sdk.join(format!("platforms/android-{TARGET_SDK}/android.jar"));
     run(Command::new(tools.join("aapt2.exe"))
         .arg("link")
         .args([OsStr::new("-o"), unaligned.as_ref()])
         .args([OsStr::new("--manifest"), manifest.as_ref()])
         .args([OsStr::new("-I"), platform.as_ref()])
+        .args([OsStr::new("--java"), generated.as_ref()])
         .args(["--min-sdk-version", MIN_SDK])
         .args(["--target-sdk-version", TARGET_SDK])
-        .args(["--version-code", "1", "--version-name", &version]))?;
+        .args(["--version-code", "1", "--version-name", &version])
+        .arg(&resources))?;
+    let classes = work.join("classes");
+    fs::create_dir_all(&classes)?;
+    run(Command::new(java.join("javac.exe"))
+        .args(["-encoding", "UTF-8", "-source", "11", "-target", "11"])
+        .args(["-Xlint:all,-options", "-Werror"])
+        .args([OsStr::new("-classpath"), platform.as_ref()])
+        .args([OsStr::new("-d"), classes.as_ref()])
+        .args(java_files.iter().chain(&files(&generated)?)))?;
+    run(Command::new(java.join("java.exe"))
+        .args([OsStr::new("-cp"), tools.join("lib/d8.jar").as_ref()])
+        .args(["com.android.tools.r8.D8", "--release", "--min-api", MIN_SDK])
+        .args([OsStr::new("--lib"), platform.as_ref()])
+        .args([OsStr::new("--output"), work.as_ref()])
+        .args(files(&classes)?))?;
     // An APK is a zip file, like a JAR. `M`: without a JAR's own manifest.
     run(Command::new(java.join("jar.exe"))
         .arg("ufM")
         .args([unaligned.as_ref(), OsStr::new("-C"), work.as_ref()])
-        .arg(in_apk))?;
+        .arg(in_apk)
+        .args([OsStr::new("-C"), work.as_ref(), OsStr::new("classes.dex")]))?;
 
     let aligned = work.join("castnoah.apk");
     run(Command::new(tools.join("zipalign.exe"))
@@ -183,12 +212,30 @@ fn apk() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// All files below `folder`, always in the same order.
+fn files(folder: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    let entries =
+        fs::read_dir(folder).with_context(|| format!("cannot read {}", folder.display()))?;
+    for entry in entries {
+        let path = entry?.path();
+        if path.is_dir() {
+            found.extend(files(&path)?);
+        } else {
+            found.push(path);
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
 /// Differs for every app that differs, because a device gets the app only if it has another
-/// version.
-fn version(library: &[u8], manifest: &[u8]) -> String {
-    let hash: String = Sha256::new()
-        .chain_update(library)
-        .chain_update(manifest)
+/// version. `parts` is what the app is made of besides the library.
+fn version(library: &[u8], parts: &[Vec<u8>]) -> String {
+    let all = Sha256::new().chain_update(library);
+    let hash: String = parts
+        .iter()
+        .fold(all, |all, part| all.chain_update(part))
         .finalize()
         .iter()
         .take(6)
@@ -244,11 +291,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_version_changes_with_the_library_and_the_manifest() {
-        let first = version(b"library", b"manifest");
-        assert_eq!(first, version(b"library", b"manifest"));
-        assert_ne!(first, version(b"library 2", b"manifest"));
-        assert_ne!(first, version(b"library", b"manifest 2"));
+    fn the_version_changes_with_every_part_of_the_app() {
+        let parts = |manifest: &str| [manifest.into(), b"java".to_vec()];
+        let first = version(b"library", &parts("manifest"));
+        assert_eq!(first, version(b"library", &parts("manifest")));
+        assert_ne!(first, version(b"library 2", &parts("manifest")));
+        assert_ne!(first, version(b"library", &parts("manifest 2")));
+        assert_ne!(first, version(b"library", &parts("manifest")[..1]));
         let (number, hash) = first.split_once('+').unwrap();
         assert_eq!(number, env!("CARGO_PKG_VERSION"));
         assert_eq!(hash.len(), 12);

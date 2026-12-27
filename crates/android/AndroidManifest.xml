@@ -8,7 +8,7 @@
     <application
         android:allowBackup="false"
         android:extractNativeLibs="true"
-        android:hasCode="false"
+        android:icon="@mipmap/icon"
         android:label="Cast"
         android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
 
@@ -16,16 +16,32 @@
             android:name="author"
             android:value="Thanakorn Ruenayu (github.com/thanakorn-official)" />
 
+        <!-- What the user opens. Cast on the PC asks it, over the cable, whether to begin. -->
+        <activity
+            android:name=".Home"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:theme="@style/Home">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
         <!-- Not in the app drawer: it only works when the PC opens it. The permission keeps
              other apps from opening it; `adb` has it. Once closed it is no longer among the
-             recent apps, which would show the last picture of the PC's screen. -->
+             recent apps, which would show the last picture of the PC's screen. Without the word
+             about the callback, Android 16 tells a native activity nothing when the user goes back. -->
         <activity
             android:name="android.app.NativeActivity"
             android:autoRemoveFromRecents="true"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode|density|keyboard|navigation|locale|layoutDirection|fontScale"
+            android:enableOnBackInvokedCallback="false"
             android:exported="true"
             android:permission="android.permission.DUMP"
-            android:screenOrientation="fullUser">
+            android:screenOrientation="fullUser"
+            android:taskAffinity="dev.castnoah.app.screen">
             <meta-data
                 android:name="android.app.lib_name"
                 android:value="castnoah" />

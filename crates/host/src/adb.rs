@@ -13,6 +13,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::bell::{Answer, Notice};
 use crate::say;
 use crate::words::Words;
 
@@ -168,6 +169,22 @@ impl Adb {
         let args = launch_args(port, token);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         check_launch(&self.on(serial, &args)?)
+    }
+
+    /// Tells the screen that the user opens in the app about this PC, and returns what it says.
+    /// `None` if it is not open.
+    pub fn ask_home(&self, serial: &str, notice: &Notice) -> Result<Option<Answer>, AdbError> {
+        let home = format!("{PACKAGE}/.Home");
+        let digits = notice.digits();
+        // It can fail only because nothing is open, or the app is not installed.
+        let args = ["shell", "dumpsys", "activity", &home, "cast", &digits];
+        Ok(Answer::parse(&self.on(serial, &args)?.stdout))
+    }
+
+    /// Opens that screen.
+    pub fn open_home(&self, serial: &str) -> Result<(), AdbError> {
+        let home = format!("{PACKAGE}/.Home");
+        check_launch(&self.on(serial, &["shell", "am", "start", "-n", &home])?)
     }
 
     pub fn stop_app(&self, serial: &str) -> Result<(), AdbError> {

@@ -4,6 +4,7 @@ pub mod adb;
 mod alarm;
 pub mod annexb;
 pub mod asleep;
+pub mod bell;
 pub mod capture;
 pub mod care;
 pub mod displays;

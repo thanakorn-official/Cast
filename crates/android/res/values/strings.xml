@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="lead">Use this device as a screen of the PC</string>
+    <string name="connected">Connected to %s</string>
+    <string name="not_yet">Not connected to the PC yet. Once these 3 steps are done, the Start button appears</string>
+    <string name="step_cable">Plug the USB cable into the PC</string>
+    <string name="step_cable_how">The cable has to carry data. One that only charges does not work</string>
+    <string name="step_debugging">Turn on USB debugging</string>
+    <string name="step_debugging_how">It is in Developer options</string>
+    <string name="step_developer_how">Developer options have to be on first: go to About device > Version and tap Build number 7 times</string>
+    <string name="open_settings">Open settings</string>
+    <string name="step_pc">Open Cast on the PC</string>
+    <string name="step_pc_how">Version 0.10 or later. If this device asks whether to allow debugging, allow it</string>
+    <string name="done">Done: %s</string>
+    <string name="mirror">Mirror</string>
+    <string name="mirror_means">Shows the same picture as the PC\'s main display</string>
+    <string name="extend">Extend</string>
+    <string name="extend_means">One more display, to drag windows to</string>
+    <string name="main">Main display</string>
+    <string name="main_means">All windows move here, and the PC\'s other displays stay off until you stop</string>
+    <string name="needs_driver">The PC needs the driver for virtual displays first. Open Cast there and press Install the driver</string>
+    <string name="busy">Another device is extending the desktop or is the main display. Only one can at a time</string>
+    <string name="start">Start</string>
+    <string name="starting">Starting</string>
+    <string name="how_to_stop">To stop, go back on this device, or press Stop on the PC</string>
+    <string name="no_answer">The PC does not answer. Check that Cast is still open there, then press Start again</string>
+</resources>
