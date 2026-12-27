@@ -110,6 +110,8 @@ pub enum Closed {
     NobodyHome,
     /// The two are not connected now.
     Away,
+    /// Its user has just ended the last visit.
+    Stopped,
 }
 
 /// A phone or tablet plugged into a PC, as its row there reads.
@@ -416,7 +418,12 @@ impl Message {
             },
             14 => Message::Welcome,
             15 => {
-                let all = [Closed::NotAllowed, Closed::NobodyHome, Closed::Away];
+                let all = [
+                    Closed::NotAllowed,
+                    Closed::NobodyHome,
+                    Closed::Away,
+                    Closed::Stopped,
+                ];
                 Message::Refused(*all.get(usize::from(rest.byte()?))?)
             }
             16 => Message::CallBack {
@@ -583,7 +590,7 @@ mod tests {
                 ticket: [9; 16],
             },
             Message::Welcome,
-            Message::Refused(Closed::Away),
+            Message::Refused(Closed::Stopped),
             Message::CallBack { ticket: [8; 16] },
             Message::Phones(vec![
                 Phone {
@@ -630,7 +637,7 @@ mod tests {
             &[1, 1, 2, 3],
             &[10, 1, 0xff],
             &[13, 0],
-            &[15, 3],
+            &[15, 4],
             &[17, 1, 65],
         ] {
             assert_eq!(Message::decode(bytes), None, "{bytes:?}");

@@ -423,7 +423,9 @@ mod tests {
         let at_b = Visits::start(b.folder.clone(), |_| {}, answers).unwrap();
         let mut stream = None;
         wait_until("the program at b is found", || {
-            lock(&b.door).as_ref().is_some_and(|door| !lock(&door.shared.watchers).is_empty())
+            lock(&b.door)
+                .as_ref()
+                .is_some_and(|door| !lock(&door.shared.watchers).is_empty())
         });
         stream.replace(visit(&a.folder, id, Place::Projects).unwrap());
         let mut stream = stream.unwrap();
@@ -432,7 +434,9 @@ mod tests {
         stream.read_to_string(&mut heard).unwrap();
         assert_eq!(heard, "and hello to you");
 
-        b.node.handle().with(|steer| steer.allow(Id([1; 16]), Rights::of(7)));
+        b.node
+            .handle()
+            .with(|steer| steer.allow(Id([1; 16]), Rights::of(7)));
         let refused = visit(&a.folder, id, Place::Projects).err();
         assert_eq!(refused, Some(Closed::NotAllowed));
         drop(at_b);

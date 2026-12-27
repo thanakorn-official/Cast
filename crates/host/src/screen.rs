@@ -170,6 +170,10 @@ impl FrameSource for Screen {
     fn monitor(&self) -> Option<isize> {
         Some(self.capture.monitor_handle())
     }
+
+    fn show_pointer(&mut self, on: bool) {
+        self.capture.show_pointer(on);
+    }
 }
 
 /// Calls what is in `wake` by then.
@@ -414,6 +418,12 @@ impl FrameSource for ExtendedDisplay {
 
     fn monitor(&self) -> Option<isize> {
         self.stage.shown.as_ref()?.screen.monitor()
+    }
+
+    fn show_pointer(&mut self, on: bool) {
+        if let Some(shown) = &mut self.stage.shown {
+            shown.screen.show_pointer(on);
+        }
     }
 }
 

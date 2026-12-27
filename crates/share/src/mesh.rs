@@ -20,7 +20,7 @@ use windows::Win32::NetworkManagement::IpHelper::{GetIpAddrTable, MIB_IPADDRROW_
 
 use crate::key::Key;
 use crate::link::{self, Reader, Writer};
-use crate::visit::{self, Within, Visitor};
+use crate::visit::{self, Visitor, Within};
 use crate::wire::{Closed, Id, Message, Place, Ticket};
 
 /// Where the PCs listen, for calls and for connections.

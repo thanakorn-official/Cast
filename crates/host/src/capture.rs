@@ -133,6 +133,13 @@ impl Capture {
         state.image.clone()
     }
 
+    /// Whether the pointer is in the picture, as it is at first. Before Windows 10 2004 it always is.
+    pub fn show_pointer(&self, on: bool) {
+        if let Some(stream) = &*lock(&self.shared.stream) {
+            _ = stream.session.SetIsCursorCaptureEnabled(on);
+        }
+    }
+
     /// When the newest image arrived, or `None` before the first one.
     pub fn captured_at(&self) -> Option<Instant> {
         lock(&self.shared.state).captured_at

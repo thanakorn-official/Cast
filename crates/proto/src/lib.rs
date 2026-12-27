@@ -2,15 +2,15 @@
 //!
 //! Wire format: type `u8`, payload length `u32` little-endian, then the payload:
 //! the fields in declaration order, integers little-endian, booleans as one
-//! byte (0 or 1). `Frame::data` and `Touch::fingers` are not length-prefixed; they
-//! are the rest of the payload.
+//! byte (0 or 1). `Frame::data`, `Touch::fingers` and `Failed::text` are not
+//! length-prefixed; they are the rest of the payload.
 
 pub mod viewer;
 
 use std::io::{self, Read, Write};
 
 /// Protocol version carried by [`Message::Hello`].
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
 /// Largest payload either side may send.
 pub const MAX_PAYLOAD: usize = 8 * 1024 * 1024;
 /// Most fingers in one [`Message::Touch`].
@@ -78,6 +78,32 @@ pub enum Message {
         /// All that are there now.
         fingers: Vec<Finger>,
     },
+    /// From another PC that shows the screen: the pointer, in 65536ths of the picture.
+    Pointer {
+        x: u16,
+        y: u16,
+    },
+    /// 0 left, 1 right, 2 middle, 3 and 4 the ones at the side.
+    Button {
+        button: u8,
+        down: bool,
+    },
+    Wheel {
+        sideways: bool,
+        delta: i16,
+    },
+    Key {
+        /// Windows' name for it, which some keys have instead of a place.
+        vk: u16,
+        /// Its place on the keyboard: the other PC may have another language.
+        scan: u16,
+        extended: bool,
+        down: bool,
+    },
+    /// To another PC: why nothing more will come, in words for its user.
+    Failed {
+        text: String,
+    },
 }
 
 // Type bytes on the wire.
@@ -91,6 +117,11 @@ const FRAME: u8 = 7;
 const PING: u8 = 8;
 const PONG: u8 = 9;
 const TOUCH: u8 = 10;
+const POINTER: u8 = 11;
+const BUTTON: u8 = 12;
+const WHEEL: u8 = 13;
+const KEY: u8 = 14;
+const FAILED: u8 = 15;
 
 /// Type byte and payload length.
 const HEADER_LEN: usize = 5;
@@ -184,6 +215,35 @@ pub fn write_message(w: &mut impl Write, m: &Message) -> io::Result<()> {
             }
             TOUCH
         }
+        Message::Pointer { x, y } => {
+            head.extend_from_slice(&x.to_le_bytes());
+            head.extend_from_slice(&y.to_le_bytes());
+            POINTER
+        }
+        Message::Button { button, down } => {
+            head.extend_from_slice(&[*button, u8::from(*down)]);
+            BUTTON
+        }
+        Message::Wheel { sideways, delta } => {
+            head.push(u8::from(*sideways));
+            head.extend_from_slice(&delta.to_le_bytes());
+            WHEEL
+        }
+        Message::Key {
+            vk,
+            scan,
+            extended,
+            down,
+        } => {
+            head.extend_from_slice(&vk.to_le_bytes());
+            head.extend_from_slice(&scan.to_le_bytes());
+            head.extend_from_slice(&[u8::from(*extended), u8::from(*down)]);
+            KEY
+        }
+        Message::Failed { text } => {
+            data = text.as_bytes();
+            FAILED
+        }
     };
 
     let len = head.len() - HEADER_LEN + data.len();
@@ -270,6 +330,33 @@ pub fn read_message(r: &mut impl Read) -> io::Result<Message> {
                 fingers.push(Finger { id, x, y });
             }
             Message::Touch { cancelled, fingers }
+        }
+        POINTER => Message::Pointer {
+            x: u16::from_le_bytes(p.take()?),
+            y: u16::from_le_bytes(p.take()?),
+        },
+        BUTTON => {
+            let [button] = p.take()?;
+            if button > 4 {
+                return Err(invalid_data("no such button"));
+            }
+            let down = p.bool()?;
+            Message::Button { button, down }
+        }
+        WHEEL => Message::Wheel {
+            sideways: p.bool()?,
+            delta: i16::from_le_bytes(p.take()?),
+        },
+        KEY => Message::Key {
+            vk: u16::from_le_bytes(p.take()?),
+            scan: u16::from_le_bytes(p.take()?),
+            extended: p.bool()?,
+            down: p.bool()?,
+        },
+        FAILED => {
+            let text = String::from_utf8(payload);
+            let text = text.map_err(|_| invalid_data("not a text"))?;
+            return Ok(Message::Failed { text });
         }
         _ => return Err(invalid_data("unknown message type")),
     };
@@ -381,6 +468,24 @@ mod tests {
                 cancelled: true,
                 fingers: vec![],
             },
+            Message::Pointer { x: 1, y: 0xfffe },
+            Message::Button {
+                button: 4,
+                down: true,
+            },
+            Message::Wheel {
+                sideways: true,
+                delta: -120,
+            },
+            Message::Key {
+                vk: 0x41,
+                scan: 0x1e,
+                extended: false,
+                down: true,
+            },
+            Message::Failed {
+                text: "ไม่มีจอ".into(),
+            },
         ]
     }
 
@@ -481,14 +586,14 @@ mod tests {
 
     #[test]
     fn rejects_unknown_type_and_short_payload() {
-        for kind in [0, 11, 255] {
+        for kind in [0, 16, 255] {
             assert_eq!(read_error(&raw(kind, &[])), ErrorKind::InvalidData);
         }
         // Every variant with fields, cut one byte short of its fixed part.
         for m in every_variant() {
             let bytes = encode(&m);
             let fixed = match &m {
-                Message::Pause => continue,
+                Message::Pause | Message::Failed { .. } => continue,
                 Message::Frame { .. } => 5,
                 _ => bytes.len() - 5,
             };
@@ -501,7 +606,7 @@ mod tests {
     fn rejects_trailing_bytes() {
         for m in every_variant() {
             // Frame data takes whatever follows the fixed fields.
-            if matches!(m, Message::Frame { .. }) {
+            if matches!(m, Message::Frame { .. } | Message::Failed { .. }) {
                 continue;
             }
             let bytes = encode(&m);

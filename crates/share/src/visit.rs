@@ -98,12 +98,7 @@ pub fn pair() -> io::Result<(TcpStream, TcpStream)> {
 }
 
 /// Carries everything between the program and the other PC, until both have said all.
-fn join(
-    reader: Reader,
-    writer: Writer,
-    program: TcpStream,
-    to: Place,
-) -> io::Result<()> {
+fn join(reader: Reader, writer: Writer, program: TcpStream, to: Place) -> io::Result<()> {
     if to == Place::Projects {
         writer.stream().set_write_timeout(Some(SLOW))?;
     }

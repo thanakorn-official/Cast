@@ -133,12 +133,7 @@ impl Node {
         clipboard: impl Clipboard,
         listener: impl Fn(News) + Send + Sync + 'static,
     ) -> io::Result<Node> {
-        let steer = Steer::new(
-            setup.me,
-            setup.name.clone(),
-            setup.layout,
-            setup.allowed,
-        );
+        let steer = Steer::new(setup.me, setup.name.clone(), setup.layout, setup.allowed);
         let (jobs, to_do) = mpsc::channel();
         let handle = Handle {
             steer: Arc::new(Mutex::new(steer)),

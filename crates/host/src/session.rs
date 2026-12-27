@@ -23,8 +23,10 @@ use windows::Win32::System::IO::CancelIoEx;
 
 use crate::adb::{Adb, AdbError, DeviceState};
 use crate::alarm::Alarm;
+use crate::asleep::Awake;
 use crate::encoder::EncodedFrame;
 use crate::gate::FrameGate;
+use crate::hand;
 use crate::layout::encode_size;
 use crate::patience::Patience;
 use crate::say;
@@ -117,6 +119,8 @@ pub trait FrameSource: Send {
     fn monitor(&self) -> Option<isize> {
         None
     }
+    /// Whether the pointer is to be in the picture. Called now and then, whether it changes or not.
+    fn show_pointer(&mut self, _on: bool) {}
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -385,6 +389,19 @@ pub fn run_stream(
     patience: &Patience,
     shared: &Shared,
 ) -> anyhow::Result<()> {
+    stream_to(stream, size, hz, open_source, None, patience, shared)
+}
+
+/// `may_steer` is there if another PC shows the picture, and says whether its mouse and keyboard count.
+fn stream_to(
+    stream: TcpStream,
+    size: (u32, u32),
+    hz: u32,
+    open_source: impl FnOnce(&Patience) -> anyhow::Result<Box<dyn FrameSource>>,
+    may_steer: Option<&AtomicBool>,
+    patience: &Patience,
+    shared: &Shared,
+) -> anyhow::Result<()> {
     let handle = (|| {
         stream.set_nodelay(true)?;
         stream.set_write_timeout(Some(SILENCE))?;
@@ -401,42 +418,59 @@ pub fn run_stream(
         let _hang_up = HangUp(shared);
         // By itself, so that a finger is not kept waiting by a picture or a display.
         scope.spawn(|| touch::run(commands, &aim));
+        let hands = may_steer.map(|may_steer| {
+            let (hands, does) = mpsc::channel();
+            let aim = &aim;
+            scope.spawn(move || hand::run(does, aim, may_steer));
+            hands
+        });
         scope.spawn(|| {
-            receive(&stream, sender, touches, &alarm);
+            receive(&stream, sender, touches, hands, &alarm);
             // Only now, so that the reason is there for whoever this interrupts.
             patience.lose_device();
         });
-        let mut source = open_source(patience).map_err(|e| lost_or(e, &incoming))?;
-        source.on_new_frame(Box::new({
-            let alarm = alarm.clone();
-            move || alarm.ring()
-        }));
-        let now = Instant::now();
-        Streamer {
-            stream: &stream,
-            source,
-            shared,
-            alarm: &alarm,
-            aim: &aim,
-            hz,
-            window: None,
-            picture: None,
-            gate: FrameGate::new(FPS),
-            start: now,
-            clock: DeviceClock::default(),
-            first_ping: None,
-            last_heard: now,
-            new_size: Some(size).filter(|size| is_real_size(*size)),
-            size_due: (!is_real_size(size)).then(|| now + CONNECT_TIMEOUT),
-            paused: false,
-            started: now,
-            unshown_since: None,
-            revivals: 0,
-            sent: VecDeque::new(),
-            buffer: Vec::new(),
+        let show = || {
+            let mut source = open_source(patience).map_err(|e| lost_or(e, &incoming))?;
+            source.on_new_frame(Box::new({
+                let alarm = alarm.clone();
+                move || alarm.ring()
+            }));
+            let now = Instant::now();
+            Streamer {
+                stream: &stream,
+                source,
+                shared,
+                alarm: &alarm,
+                aim: &aim,
+                may_steer,
+                hz,
+                window: None,
+                picture: None,
+                gate: FrameGate::new(FPS),
+                start: now,
+                clock: DeviceClock::default(),
+                first_ping: None,
+                last_heard: now,
+                new_size: Some(size).filter(|size| is_real_size(*size)),
+                size_due: (!is_real_size(size)).then(|| now + CONNECT_TIMEOUT),
+                paused: false,
+                started: now,
+                unshown_since: None,
+                revivals: 0,
+                sent: VecDeque::new(),
+                buffer: Vec::new(),
+            }
+            .run(&incoming, patience)
+            .map_err(|e| lost_or(e, &incoming))
+        };
+        let result = show();
+        if let (Some(_), Err(e)) = (may_steer, &result)
+            && !e.is::<Lost>()
+            && !patience.is_stopped()
+        {
+            say_why(&stream, e, &incoming);
         }
-        .run(&incoming, patience)
-        .map_err(|e| lost_or(e, &incoming))
+        result
     });
     if patience.is_stopped() {
         // `interrupt` looks like a lost connection.
@@ -455,6 +489,19 @@ fn lost_or(e: anyhow::Error, incoming: &Receiver<Received>) -> anyhow::Error {
     lost.map_or(e, anyhow::Error::from)
 }
 
+/// Tells a PC why it gets no picture, and waits a moment for it to hang up: doing that here could take back
+/// what is still on its way.
+fn say_why(mut stream: &TcpStream, e: &anyhow::Error, incoming: &Receiver<Received>) {
+    let mut bytes = Vec::new();
+    let text = e.to_string();
+    let written = write_message(&mut bytes, &Message::Failed { text });
+    if written.and_then(|()| stream.write_all(&bytes)).is_ok() {
+        let until = Instant::now() + HELLO_TIMEOUT;
+        let left = || until.saturating_duration_since(Instant::now());
+        while let Ok((_, Ok(_))) = incoming.recv_timeout(left()) {}
+    }
+}
+
 struct HangUp<'a>(&'a Shared);
 
 impl Drop for HangUp<'_> {
@@ -469,7 +516,13 @@ type Received = (Instant, Result<Message, Lost>);
 
 /// Reads until the connection ends. There is no time limit on a read: one that ran out in
 /// the middle of a message would lose the place in the stream.
-fn receive(stream: &TcpStream, sender: Sender<Received>, touches: Sender<Command>, alarm: &Alarm) {
+fn receive(
+    stream: &TcpStream,
+    sender: Sender<Received>,
+    touches: Sender<Command>,
+    hands: Option<Sender<Message>>,
+    alarm: &Alarm,
+) {
     let mut reader = BufReader::new(stream);
     loop {
         let message = read_message(&mut reader).map_err(Lost::from);
@@ -477,6 +530,15 @@ fn receive(stream: &TcpStream, sender: Sender<Received>, touches: Sender<Command
         match message {
             Ok(Message::Touch { cancelled, fingers }) => {
                 _ = touches.send(Command::Touch { fingers, cancelled });
+                continue;
+            }
+            Ok(
+                message @ (Message::Pointer { .. }
+                | Message::Button { .. }
+                | Message::Wheel { .. }
+                | Message::Key { .. }),
+            ) if let Some(hands) = &hands => {
+                _ = hands.send(message);
                 continue;
             }
             Ok(Message::Resize { .. } | Message::Pause) => _ = touches.send(Command::Cancel),
@@ -500,6 +562,7 @@ struct Streamer<'a> {
     shared: &'a Shared,
     alarm: &'a Alarm,
     aim: &'a Aim,
+    may_steer: Option<&'a AtomicBool>,
     hz: u32,
     /// The size of the device's window, once it is known.
     window: Option<(u32, u32)>,
@@ -557,6 +620,7 @@ impl Streamer<'_> {
             if now >= next_tick || self.new_size.is_some() {
                 next_tick = now + TICK;
                 self.ask_source(|source| source.check())?;
+                self.show_pointer();
                 // It may have had to replace the display.
                 self.take_aim();
                 if !self.paused {
@@ -665,6 +729,13 @@ impl Streamer<'_> {
         answer
     }
 
+    /// Whoever steers from another PC sees the pointer of that one, which is there at once.
+    fn show_pointer(&mut self) {
+        if let Some(may_steer) = self.may_steer {
+            self.source.show_pointer(!may_steer.load(SeqCst));
+        }
+    }
+
     /// Leads touches to what the device shows, or nowhere while that is about to change.
     fn take_aim(&self) {
         let target = self.source.monitor().zip(self.picture);
@@ -681,6 +752,7 @@ impl Streamer<'_> {
         // Also before the first `Start`.
         self.aim.set(None);
         self.ask_source(|source| source.configure((width, height), fps))?;
+        self.show_pointer();
         self.gate.restart(fps);
         self.sent.clear();
         self.unshown_since = None;
@@ -829,6 +901,52 @@ impl Session {
         }
     }
 
+    /// Shows a screen of this PC on another one, which has been let in over `stream`.
+    pub fn for_pc(stream: TcpStream, mode: ScreenMode, may_steer: Arc<AtomicBool>) -> Session {
+        Session::for_pc_with(stream, may_steer, move |patience| {
+            Ok(match mode {
+                ScreenMode::Mirror => Box::new(Screen::primary(patience)?),
+                // Another size of the display is chosen as well as it can be, and the rest is black.
+                _ => Box::new(ExtendedDisplay::new(true, |_| {}, patience)?),
+            })
+        })
+    }
+
+    /// Like `for_pc`, but shows what `open_source` returns.
+    pub fn for_pc_with(
+        stream: TcpStream,
+        may_steer: Arc<AtomicBool>,
+        open_source: impl FnOnce(&Patience) -> anyhow::Result<Box<dyn FrameSource>> + Send + 'static,
+    ) -> Session {
+        let patience = Patience::default();
+        let shared = Arc::new(Shared::default());
+        let thread = thread::spawn({
+            let (patience, shared) = (patience.clone(), shared.clone());
+            move || {
+                let serve = || serve_pc(stream, open_source, &may_steer, &patience, &shared);
+                let note = match catch_unwind(AssertUnwindSafe(serve)) {
+                    // It was closed there, or is out of reach. Neither is news to anybody here.
+                    Ok(Ok(())) => None,
+                    Ok(Err(e)) if e.is::<Lost>() => None,
+                    Ok(Err(e)) => {
+                        eprintln!("another PC: {e:#}");
+                        Some(e.to_string())
+                    }
+                    Err(_) => Some(UNEXPECTED.into()),
+                };
+                shared.set_state(SessionState::Ended(note.filter(|_| !patience.is_stopped())));
+            }
+        });
+        Session {
+            patience,
+            shared,
+            unfitted: Arc::default(),
+            unplugged: Arc::default(),
+            closed: Arc::default(),
+            thread: Some(thread),
+        }
+    }
+
     pub fn state(&self) -> SessionState {
         self.shared.state()
     }
@@ -883,6 +1001,50 @@ impl Drop for Session {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// The whole session with another PC, once it has been let in.
+fn serve_pc(
+    mut stream: TcpStream,
+    open_source: impl FnOnce(&Patience) -> anyhow::Result<Box<dyn FrameSource>>,
+    may_steer: &AtomicBool,
+    patience: &Patience,
+    shared: &Shared,
+) -> anyhow::Result<()> {
+    // There may be nobody here to keep the screens on.
+    let _awake = Awake::begin();
+    stream.set_read_timeout(Some(SILENCE)).context(UNEXPECTED)?;
+    let hello = read_message(&mut stream).map_err(Lost::from)?;
+    stream.set_read_timeout(None).context(UNEXPECTED)?;
+    let Message::Hello {
+        version,
+        width,
+        height,
+        hz,
+        ..
+    } = hello
+    else {
+        return Err(Lost::Garbled.into());
+    };
+    if version != VERSION {
+        let text = Words(
+            "Cast ของสองเครื่องเป็นคนละรุ่น อัปเดตทั้งสองเครื่องก่อน",
+            "The two PCs have different versions of Cast. Update both first",
+        );
+        let text = text.into();
+        let mut bytes = Vec::new();
+        write_message(&mut bytes, &Message::Failed { text }).context(UNEXPECTED)?;
+        stream.write_all(&bytes).map_err(Lost::from)?;
+        // Until it hangs up.
+        stream
+            .set_read_timeout(Some(HELLO_TIMEOUT))
+            .context(UNEXPECTED)?;
+        while read_message(&mut stream).is_ok() {}
+        return Ok(());
+    }
+    let size = (width, height);
+    let may_steer = Some(may_steer);
+    stream_to(stream, size, hz, open_source, may_steer, patience, shared)
 }
 
 /// The whole session, from installing the app to cleaning up. Errors are in Thai.

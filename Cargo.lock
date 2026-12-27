@@ -536,6 +536,7 @@ version = "0.10.0"
 dependencies = [
  "anyhow",
  "castnoah-proto",
+ "castnoah-share",
  "eframe",
  "windows 0.101.0",
  "winresource",

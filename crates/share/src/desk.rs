@@ -846,7 +846,10 @@ mod tests {
         assert_eq!(sent.len(), 7);
         // SAFETY: the first is one of a keyboard, the second of a mouse.
         let (up, off) = unsafe { (sent[5].Anonymous.ki, sent[6].Anonymous.mi) };
-        assert_eq!((up.wScan, up.dwFlags & KEYEVENTF_KEYUP), (1, KEYEVENTF_KEYUP));
+        assert_eq!(
+            (up.wScan, up.dwFlags & KEYEVENTF_KEYUP),
+            (1, KEYEVENTF_KEYUP)
+        );
         assert_eq!(off.dwFlags, MOUSEEVENTF_MIDDLEUP);
     }
 
