@@ -12,11 +12,13 @@ use castnoah_host::watch::Watch;
 use castnoah_host::words::Words;
 use castnoah_share::wire::{Id, Phone, Rights};
 use eframe::egui::{self, Button, Label, TextStyle, vec2};
+use windows::Win32::Foundation::HWND;
 
+use crate::admin;
 use crate::guests::{Guests, Screens};
 use crate::pcs::{self, Answer, Event, Pc, Pcs, Problem, Shown};
 use crate::theme::{self, Stone};
-use crate::ui::{START, STOP, belongs_to, show_column, show_message};
+use crate::ui::{START, STOP, belongs_to, find_window, show_column, show_message};
 
 pub const PCS: Words = Words("คอมเครื่องอื่น", "Other PCs");
 const SEE: Words = Words("ดูจอ", "See the screen");
@@ -69,8 +71,37 @@ const ADDRESSES: Words = Words("เครื่องที่ไม่เจอ
 const ADDRESS: Words = Words("ชื่อเครื่องหรือ IP", "Name or IP of the PC");
 const ADD: Words = Words("เพิ่ม", "Add");
 const LIMITS: Words = Words(
-    "หน้าล็อก หน้าต่างที่เปิดแบบผู้ดูแลระบบ และหน้าต่างขออนุญาตของ Windows ดูหรือควบคุมจากเครื่องอื่นไม่ได้ ในหน้าต่างดูจอ กด F11 เพื่อเต็มจอ",
-    "The lock screen, windows opened as administrator and Windows' permission prompts cannot be seen or used from another PC. F11 makes the window with a screen fill yours",
+    "หน้าล็อกและหน้าต่างขออนุญาตของ Windows ดูหรือควบคุมจากเครื่องอื่นไม่ได้ ในหน้าต่างดูจอ กด F11 เพื่อเต็มจอ",
+    "The lock screen and Windows' permission prompts cannot be seen or used from another PC. F11 makes the window with a screen fill yours",
+);
+const ADMIN: Words = Words(
+    "ใช้กับโปรแกรมที่เปิดแบบผู้ดูแลระบบได้ด้วย",
+    "Work with programs opened as administrator too",
+);
+const ADMIN_MEANS: Words = Words(
+    "เช่น Driver Booster และบางเกม ถ้าปิดไว้ พิมพ์หรือคลิกในโปรแกรมพวกนี้ข้ามเครื่องไม่ได้ เปิดแล้ว Cast จะเปิดใหม่ด้วยสิทธิ์ผู้ดูแลระบบ และเครื่องที่มี Key เดียวกันจะใช้โปรแกรมพวกนี้ได้ ควรเปิดทุกเครื่อง",
+    "Such as Driver Booster and some games. While this is off, you cannot type or click in them from another PC. Once it is on, Cast opens again as administrator, and PCs with the same Key can use such programs. Switch it on on every PC",
+);
+const ADMIN_LATER: Words = Words(
+    "Cast จะกลับไปใช้สิทธิ์ปกติเมื่อปิดแล้วเปิดใหม่",
+    "Cast goes back to ordinary rights once you quit and open it again",
+);
+const ADMIN_NEEDS: Words = Words(
+    "เปิดไว้แล้ว ปิด Cast แล้วเปิดใหม่เพื่อเริ่มใช้",
+    "This is on. Quit Cast and open it again to begin",
+);
+const ADMIN_NOT: Words = Words(
+    "บัญชี Windows นี้ไม่ใช่ผู้ดูแลระบบ จึงใช้กับโปรแกรมที่เปิดแบบผู้ดูแลระบบไม่ได้",
+    "This Windows account is no administrator, so programs opened as administrator cannot be used",
+);
+const ADMIN_ASKS: Words = Words("รอ Windows ถามสิทธิ์…", "Waiting for Windows to ask…");
+const ADMIN_DECLINED: Words = Words(
+    "ไม่ได้รับสิทธิ์จาก Windows จึงยังเหมือนเดิม",
+    "Windows was not given permission, so nothing has changed",
+);
+const ADMIN_FAILED: Words = Words(
+    "เปลี่ยนสิทธิ์ของ Cast ไม่ได้ ลองอีกครั้ง",
+    "The rights of Cast could not be changed. Try again",
 );
 const RIGHTS_HINT: Words = Words(
     "สิทธิ์นี้กันการใช้ผิดเครื่อง ทุกเครื่องใช้ Key เดียวกัน ถ้าเครื่องไหนไม่ควรเข้าได้อีก ให้เปลี่ยน Key",
@@ -134,6 +165,68 @@ const RIGHTS: [Right; 4] = [
     },
 ];
 
+/// Whether Cast is administrator, as the page shows it. Windows is not asked for every frame.
+struct Admin {
+    can: bool,
+    on: bool,
+    now: bool,
+    asking: Option<Receiver<Result<(), admin::Problem>>>,
+}
+
+impl Admin {
+    fn look() -> Admin {
+        Admin {
+            can: admin::can_be(),
+            on: admin::is_on(),
+            now: admin::is_admin(),
+            asking: None,
+        }
+    }
+
+    /// Returns what went wrong.
+    fn show(&mut self, ui: &mut egui::Ui) -> Option<Words> {
+        if !self.can {
+            theme::hint(ui, ADMIN_NOT.get());
+            return None;
+        }
+        let answer = (self.asking.as_ref()).and_then(|asking| asking.try_recv().ok());
+        let mut trouble = None;
+        if let Some(answer) = answer {
+            *self = Admin::look();
+            match answer {
+                Ok(()) if self.on && !self.now => _ = admin::open_again(),
+                Ok(()) => {}
+                Err(admin::Problem::Declined) => trouble = Some(ADMIN_DECLINED),
+                Err(admin::Problem::Failed) => trouble = Some(ADMIN_FAILED),
+            }
+        }
+        let mut on = self.on;
+        let is_free = self.asking.is_none();
+        let changed = ui
+            .add_enabled_ui(is_free, |ui| {
+                theme::switch(ui, &mut on, ADMIN.get(), Some(ADMIN_MEANS.get()))
+            })
+            .inner;
+        if changed {
+            let (sender, asking) = channel();
+            let ctx = ui.ctx().clone();
+            let owner = find_window().map(|window| window.0 as isize);
+            std::thread::spawn(move || {
+                _ = sender.send(admin::set(on, owner.map(|window| HWND(window as *mut _))));
+                ctx.request_repaint();
+            });
+            self.asking = Some(asking);
+        }
+        match (self.on, self.now) {
+            _ if self.asking.is_some() => theme::hint(ui, ADMIN_ASKS.get()),
+            (true, false) => theme::hint(ui, ADMIN_NEEDS.get()),
+            (false, true) => theme::hint(ui, ADMIN_LATER.get()),
+            _ => {}
+        }
+        trouble
+    }
+}
+
 /// The other PCs, as far as the window has to do with them.
 pub struct Others {
     local: PathBuf,
@@ -148,6 +241,8 @@ pub struct Others {
     shown_key: Option<String>,
     copied: Option<Instant>,
     changing: bool,
+    /// Once the page was shown.
+    admin: Option<Admin>,
 }
 
 /// What the user can press in the row of a PC.
@@ -175,6 +270,7 @@ impl Others {
             shown_key: None,
             copied: None,
             changing: false,
+            admin: None,
         }
     }
 
@@ -361,6 +457,9 @@ impl Others {
             theme::hint(ui, Words("กำลังเริ่ม…", "Starting…").get());
         }
         self.show_pcs(ui, &shown);
+        let trouble = self.admin.get_or_insert_with(Admin::look).show(ui);
+        self.trouble = trouble.or(self.trouble);
+        ui.add_space(8.0);
         self.show_key(ui);
         self.show_addresses(ui, &shown.addresses);
         ui.add_space(8.0);

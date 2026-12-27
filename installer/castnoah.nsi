@@ -128,6 +128,9 @@ SectionEnd
 ; The user's choices stay in %LOCALAPPDATA%\CastNoah.
 Section "Uninstall"
   Call un.CloseProgram
+  ; What opens it as administrator, if the user chose that. Windows asks for permission then, and only then.
+  nsExec::Exec '"$INSTDIR\castnoah.exe" --admin-task off'
+  Pop $0
   Delete "$INSTDIR\castnoah.exe"
   Delete "$INSTDIR\castnoah.apk"
   Delete "$INSTDIR\castnoah.version"

@@ -451,6 +451,17 @@ pub fn ask_admin(size: Size, owner: Option<HWND>) -> Result<Helper, FitError> {
     launch(w!("runas"), &program, &arguments, SW_HIDE, owner).map(Helper)
 }
 
+/// Runs a copy of this program as administrator, and returns how it ended. Windows asks the user first, in
+/// front of the window `owner`.
+pub fn as_admin(arguments: &str, owner: Option<HWND>) -> Result<u32, FitError> {
+    let program = std::env::current_exe().map_err(|e| {
+        let code = e.raw_os_error().unwrap_or_default();
+        FitError::Failed(Fault::new(START, code as u32))
+    })?;
+    let process = launch(w!("runas"), &program, arguments, SW_HIDE, owner)?;
+    exit_code(&process, ADMIN_TIMEOUT)
+}
+
 /// Opens an installer, which asks for administrator rights by itself, and waits until it has closed.
 pub(crate) fn run_setup(setup: &Path, owner: Option<HWND>) -> Result<(), FitError> {
     let process = launch(w!("open"), setup, "", SW_SHOWNORMAL, owner)?;

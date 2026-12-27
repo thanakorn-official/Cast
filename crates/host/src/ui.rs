@@ -248,7 +248,7 @@ pub fn run(quiet: bool) -> eframe::Result {
 }
 
 /// The window of this program, of whichever copy.
-fn find_window() -> Option<HWND> {
+pub fn find_window() -> Option<HWND> {
     // The class name is that of every window made by winit, which eframe uses.
     unsafe { FindWindowW(w!("Window Class"), &HSTRING::from(TITLE)) }.ok()
 }
