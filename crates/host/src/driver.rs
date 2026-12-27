@@ -13,7 +13,9 @@ use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
 use crate::fit::{self, FitError};
 use crate::platform_tools::{download, sha256};
+use crate::say;
 use crate::vdd;
+use crate::words::Words;
 
 /// The version that this program was tried with. Its signature is that of Parsec Cloud, Inc.
 const URL: &str = "https://builds.parsec.app/vdd/parsec-vdd-0.45.0.0.exe";
@@ -39,19 +41,30 @@ pub fn install(owner: Option<HWND>, progress: &dyn Fn(Step)) -> Result<(), Strin
 }
 
 fn install_from(work: &Path, owner: Option<HWND>, progress: &dyn Fn(Step)) -> Result<(), String> {
-    fs::create_dir_all(work).map_err(|e| format!("เขียนไฟล์ไม่ได้: {e}"))?;
+    fs::create_dir_all(work)
+        .map_err(|e| say!("เขียนไฟล์ไม่ได้: {e}", "Writing the file failed: {e}"))?;
     download(URL, SETUP, SIZE, work, &|percent| {
         progress(Step::Downloading(percent));
     })?;
     let setup = work.join(SETUP);
     let _held = checked(&setup, SHA256)
-        .map_err(|e| format!("เปิดไฟล์ไม่ได้: {e}"))?
-        .ok_or("ไฟล์ที่ได้มาไม่ตรงกับของ Parsec จึงไม่เปิด")?;
+        .map_err(|e| say!("เปิดไฟล์ไม่ได้: {e}", "Opening the file failed: {e}"))?
+        .ok_or(Words(
+            "ไฟล์ที่ได้มาไม่ตรงกับของ Parsec จึงไม่เปิด",
+            "The file that arrived is not the one from Parsec, so it was not opened",
+        ))?;
     progress(Step::Installing);
     match fit::run_setup(&setup, owner) {
         Ok(()) if vdd::is_installed() => Ok(()),
-        Ok(()) | Err(FitError::Declined) => Err("ยังไม่ได้ติดตั้งไดรเวอร์ กดติดตั้งอีกครั้งได้".into()),
-        Err(e) => Err(format!("เปิดตัวติดตั้งไม่ได้: {e}")),
+        Ok(()) | Err(FitError::Declined) => Err(Words(
+            "ยังไม่ได้ติดตั้งไดรเวอร์ กดติดตั้งอีกครั้งได้",
+            "The driver is not installed yet. You can start the installation again",
+        )
+        .into()),
+        Err(e) => Err(say!(
+            "เปิดตัวติดตั้งไม่ได้: {e}",
+            "The installer did not open: {e}"
+        )),
     }
 }
 

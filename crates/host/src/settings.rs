@@ -6,6 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::session::ScreenMode;
+use crate::words::Language;
 
 /// One line for each device: its serial number, a space, and one of the words in `MODES`.
 /// Older versions leave out the line `NOT_ALONE`, like any other that they cannot read.
@@ -14,6 +15,9 @@ pub struct Settings {
     modes: BTreeMap<String, ScreenMode>,
     when_alone: bool,
     keep_running: bool,
+    language: Language,
+    /// How much larger everything in the window is than usual.
+    zoom: f32,
     /// What Cast 0.6 kept for using one mouse on several PCs. Multi-Desk reads it when it is opened the first
     /// time, so it stays as it is.
     of_pcs: Vec<String>,
@@ -25,6 +29,9 @@ const PCS_ON: &str = "pcs on";
 const NOT_ALONE: &str = "without-monitor off";
 /// There if closing the window ends the program.
 const NOT_KEPT: &str = "keep-running off";
+const IN_ENGLISH: &str = "language english";
+/// Followed by the number.
+const ZOOM: &str = "zoom ";
 
 const MODES: [(&str, ScreenMode); 3] = [
     ("mirror", ScreenMode::Mirror),
@@ -47,6 +54,15 @@ impl Settings {
             modes: modes.collect(),
             when_alone: !text.lines().any(|line| line == NOT_ALONE),
             keep_running: !text.lines().any(|line| line == NOT_KEPT),
+            language: if text.lines().any(|line| line == IN_ENGLISH) {
+                Language::English
+            } else {
+                Language::Thai
+            },
+            zoom: (text.lines())
+                .find_map(|line| line.strip_prefix(ZOOM)?.parse().ok())
+                .filter(|zoom| (0.5..=4.0).contains(zoom))
+                .unwrap_or(1.0),
             of_pcs: text.lines().filter(is_of_pcs).map(Into::into).collect(),
         }
     }
@@ -70,6 +86,26 @@ impl Settings {
     /// Like `set_mode`.
     pub fn set_keep_running(&mut self, on: bool) -> io::Result<()> {
         self.keep_running = on;
+        self.save()
+    }
+
+    pub fn language(&self) -> Language {
+        self.language
+    }
+
+    /// Like `set_mode`.
+    pub fn set_language(&mut self, language: Language) -> io::Result<()> {
+        self.language = language;
+        self.save()
+    }
+
+    pub fn zoom(&self) -> f32 {
+        self.zoom
+    }
+
+    /// Like `set_mode`.
+    pub fn set_zoom(&mut self, zoom: f32) -> io::Result<()> {
+        self.zoom = zoom;
         self.save()
     }
 
@@ -107,6 +143,12 @@ impl Settings {
         }
         if !self.keep_running {
             text += &format!("{NOT_KEPT}\n");
+        }
+        if self.language == Language::English {
+            text += &format!("{IN_ENGLISH}\n");
+        }
+        if self.zoom != 1.0 {
+            text += &format!("{ZOOM}{}\n", self.zoom);
         }
         for line in &self.of_pcs {
             text += &format!("{line}\n");
@@ -158,6 +200,28 @@ mod tests {
         fn drop(&mut self) {
             _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn remembers_the_language_and_the_zoom() {
+        let folder = Folder::new("language");
+        let mut settings = Settings::load(&folder.file());
+        assert_eq!(
+            (settings.language(), settings.zoom()),
+            (Language::Thai, 1.0)
+        );
+        settings.set_language(Language::English).unwrap();
+        settings.set_zoom(1.5).unwrap();
+        settings.set_mode("a", ScreenMode::Extend).unwrap();
+        let settings = Settings::load(&folder.file());
+        assert_eq!(
+            (settings.language(), settings.zoom()),
+            (Language::English, 1.5)
+        );
+        assert_eq!(settings.mode("a"), ScreenMode::Extend);
+        assert!(!settings.knows("zoom") && !settings.knows("language"));
+        fs::write(folder.file(), "zoom 900\n").unwrap();
+        assert_eq!(Settings::load(&folder.file()).zoom(), 1.0);
     }
 
     #[test]

@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 use windows::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
 
 use crate::adb::{Adb, sdk_folder};
+use crate::say;
+use crate::words::Words;
 
 /// A fixed version, so that what arrives can be checked. The SHA-1 that Google publishes for it in
 /// https://dl.google.com/android/repository/repository2-3.xml is
@@ -33,7 +35,10 @@ pub fn fetch(progress: &dyn Fn(u8)) -> Result<(), String> {
     if Adb::locate().is_ok() {
         return Ok(());
     }
-    let sdk = sdk_folder().ok_or("ไม่พบโฟลเดอร์ข้อมูลของผู้ใช้")?;
+    let sdk = sdk_folder().ok_or(Words(
+        "ไม่พบโฟลเดอร์ข้อมูลของผู้ใช้",
+        "Your data folder was not found",
+    ))?;
     // Beside its final place, so that the files only have to be renamed.
     let work = sdk.join(format!(".castnoah-{}", std::process::id()));
     let result = fetch_into(&sdk, &work, progress);
@@ -42,14 +47,19 @@ pub fn fetch(progress: &dyn Fn(u8)) -> Result<(), String> {
 }
 
 fn fetch_into(sdk: &Path, work: &Path, progress: &dyn Fn(u8)) -> Result<(), String> {
-    let on_disk = |e: io::Error| format!("เขียนไฟล์ไม่ได้: {e}");
+    let on_disk = |e: io::Error| say!("เขียนไฟล์ไม่ได้: {e}", "Writing the file failed: {e}");
     fs::create_dir_all(work).map_err(on_disk)?;
     let zip = work.join(ZIP);
     download(URL, ZIP, SIZE, work, progress)?;
     if sha256(&fs::read(&zip).map_err(on_disk)?) != SHA256 {
-        return Err("ไฟล์ที่ได้มาไม่ตรงกับของ Google จึงไม่ใช้".into());
+        return Err(Words(
+            "ไฟล์ที่ได้มาไม่ตรงกับของ Google จึงไม่ใช้",
+            "The file that arrived is not the one from Google, so it is not used",
+        )
+        .into());
     }
-    run("tar.exe", &["-xf", ZIP], work, &|| {}).map_err(|e| format!("แตกไฟล์ไม่สำเร็จ: {e}"))?;
+    run("tar.exe", &["-xf", ZIP], work, &|| {})
+        .map_err(|e| say!("แตกไฟล์ไม่สำเร็จ: {e}", "Unpacking failed: {e}"))?;
     place(&work.join(FOLDER), &sdk.join(FOLDER)).map_err(on_disk)
 }
 
@@ -87,7 +97,7 @@ pub(crate) fn download(
         let arrived = fs::metadata(&file).map_or(0, |file| file.len());
         progress((arrived.min(size) * 100 / size) as u8);
     })
-    .map_err(|e| format!("ดาวน์โหลดไม่สำเร็จ: {e}"))
+    .map_err(|e| say!("ดาวน์โหลดไม่สำเร็จ: {e}", "The download failed: {e}"))
 }
 
 /// Moves the files to where they belong. `adb.exe` goes last: it is what others look for, and it does
@@ -125,7 +135,7 @@ fn run(program: &str, args: &[&str], folder: &Path, meanwhile: &dyn Fn()) -> Res
         if start.elapsed() > LONGEST {
             _ = child.kill();
             _ = child.wait();
-            return Err("ใช้เวลานานเกินไป".into());
+            return Err(Words("ใช้เวลานานเกินไป", "it took too long").into());
         }
         meanwhile();
         thread::sleep(Duration::from_millis(200));

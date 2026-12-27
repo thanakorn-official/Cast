@@ -23,7 +23,7 @@ pub struct Interrupted;
 
 impl fmt::Display for Interrupted {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str("หยุดก่อนจะเสร็จ")
+        crate::words::Words("หยุดก่อนจะเสร็จ", "stopped before it was done").fmt(f)
     }
 }
 

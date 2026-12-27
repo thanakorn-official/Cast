@@ -18,7 +18,9 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::{SHOW_WINDOW_CMD, SW_HIDE, SW_SHOWNORMAL};
 use windows::core::{HSTRING, Owned, PCWSTR, w};
 
+use crate::say;
 use crate::vdd::{self, RestartError, Unfitted, VddError};
+use crate::words::Words;
 
 /// Its keys `0` to `4` hold one size each. Another program may have added some.
 const SIZES_KEY: &str = r"SOFTWARE\Parsec\vdd";
@@ -31,6 +33,12 @@ const SIDE: std::ops::RangeInclusive<u32> = 640..=4096;
 const ADMIN_TIMEOUT: Duration = Duration::from_secs(60);
 /// For the window to end its session after the user has allowed the other copy.
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Shutting down and switching on can bring back the driver as it was.
+pub(crate) const RESTART: Words = Words(
+    "รีสตาร์ตคอม (เลือก Restart ไม่ใช่ปิดแล้วเปิด)",
+    "restart the PC (choose Restart, not off and on)",
+);
 
 // Where something can fail, as in `Fault::step`.
 /// The window starts the other copy.
@@ -97,49 +105,52 @@ impl Fault {
 
 impl fmt::Display for Fault {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "(รหัส {}-{})", self.step, self.code)
+        f.write_str(&say!("(รหัส {}-{})", "(code {}-{})", self.step, self.code))
     }
 }
 
 impl fmt::Display for FitError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        // Shutting down and switching on can bring back the driver as it was.
-        const RESTART: &str = "รีสตาร์ตคอม (เลือก Restart ไม่ใช่ปิดแล้วเปิด)";
-        f.write_str(match self {
-            FitError::Declined => "ไม่ได้ปรับขนาด ใช้ต่อได้ตามปกติแต่จะมีแถบดำ",
+        let text = match self {
+            FitError::Declined => say!(
+                "ไม่ได้ปรับขนาด ใช้ต่อได้ตามปกติแต่จะมีแถบดำ",
+                "The size was not changed. Everything works, with black bars"
+            ),
             FitError::NotInstalled => return VddError::NotInstalled.fmt(f),
-            FitError::InUse => {
+            FitError::InUse => say!(
                 "ยังไม่ได้ปรับขนาด เพราะโปรแกรมอื่นใช้จอเสมือน Parsec อยู่ \
-                ปิดโปรแกรมนั้นก่อน แล้วกด \"ปรับให้พอดีจอ\" อีกครั้ง"
-            }
-            FitError::Full => {
-                "มีแถบดำ เพราะไดรเวอร์จอเสมือนมีขนาดที่เพิ่มไว้ครบ 5 ขนาดแล้ว จึงเพิ่มขนาดที่พอดีไม่ได้"
-            }
-            FitError::Failed(fault) => {
-                return write!(f, "ปรับขนาดไม่สำเร็จ {fault} ใช้ต่อได้ตามปกติแต่จะมีแถบดำ");
-            }
-            FitError::KeepsOldSizes(fault) => {
-                return write!(
-                    f,
-                    "เพิ่มขนาดจอแล้ว แต่ไดรเวอร์ยังใช้ขนาดชุดเดิม {fault} \
-                    ใช้ต่อได้ตามปกติแต่จะมีแถบดำ ถ้าต้องการให้พอดีจอ ให้{RESTART}"
-                );
-            }
-            FitError::LeftDisabled(fault) => {
-                return write!(
-                    f,
-                    "เพิ่มขนาดจอแล้ว แต่ไดรเวอร์จอเสมือนเริ่มใหม่ไม่สำเร็จ และตอนนี้ถูกปิดอยู่ {fault} \
-                    {RESTART} แล้วกด \"เริ่ม\" อีกครั้ง ระหว่างนี้ใช้แบบแสดงซ้ำได้"
-                );
-            }
-            FitError::NotRestarted(fault) => {
-                return write!(
-                    f,
-                    "เพิ่มขนาดจอแล้ว แต่ไดรเวอร์จอเสมือนเริ่มใหม่ไม่สำเร็จ {fault} \
-                    {RESTART} แล้วกด \"เริ่ม\" อีกครั้ง ระหว่างนี้ใช้แบบแสดงซ้ำได้"
-                );
-            }
-        })
+                ปิดโปรแกรมนั้นก่อน แล้วกด \"ปรับให้พอดีจอ\" อีกครั้ง",
+                "The size was not changed, because another program uses the Parsec display. \
+                Close that program and press \"Fit to the screen\" again"
+            ),
+            FitError::Full => say!(
+                "มีแถบดำ เพราะไดรเวอร์จอเสมือนมีขนาดที่เพิ่มไว้ครบ 5 ขนาดแล้ว จึงเพิ่มขนาดที่พอดีไม่ได้",
+                "There are black bars: the display driver already has its 5 extra sizes, so no fitting one can be added"
+            ),
+            FitError::Failed(fault) => say!(
+                "ปรับขนาดไม่สำเร็จ {fault} ใช้ต่อได้ตามปกติแต่จะมีแถบดำ",
+                "Changing the size failed {fault}. Everything works, with black bars"
+            ),
+            FitError::KeepsOldSizes(fault) => say!(
+                "เพิ่มขนาดจอแล้ว แต่ไดรเวอร์ยังใช้ขนาดชุดเดิม {fault} \
+                ใช้ต่อได้ตามปกติแต่จะมีแถบดำ ถ้าต้องการให้พอดีจอ ให้{RESTART}",
+                "The size was added, but the driver still uses the old ones {fault}. \
+                Everything works, with black bars. To make it fit, {RESTART}"
+            ),
+            FitError::LeftDisabled(fault) => say!(
+                "เพิ่มขนาดจอแล้ว แต่ไดรเวอร์จอเสมือนเริ่มใหม่ไม่สำเร็จ และตอนนี้ถูกปิดอยู่ {fault} \
+                {RESTART} แล้วกด \"เริ่ม\" อีกครั้ง ระหว่างนี้ใช้แบบแสดงซ้ำได้",
+                "The size was added, but the display driver did not start again and is off now {fault}. \
+                To use it, {RESTART}, then press \"Start\". Until then you can duplicate the screen"
+            ),
+            FitError::NotRestarted(fault) => say!(
+                "เพิ่มขนาดจอแล้ว แต่ไดรเวอร์จอเสมือนเริ่มใหม่ไม่สำเร็จ {fault} \
+                {RESTART} แล้วกด \"เริ่ม\" อีกครั้ง ระหว่างนี้ใช้แบบแสดงซ้ำได้",
+                "The size was added, but the display driver did not start again {fault}. \
+                To use it, {RESTART}, then press \"Start\". Until then you can duplicate the screen"
+            ),
+        };
+        f.write_str(&text)
     }
 }
 

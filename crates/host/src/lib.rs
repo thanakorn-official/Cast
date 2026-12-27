@@ -21,6 +21,7 @@ pub mod settings;
 pub mod stats;
 mod touch;
 pub mod vdd;
+pub mod words;
 
 #[cfg(test)]
 #[allow(dead_code)]

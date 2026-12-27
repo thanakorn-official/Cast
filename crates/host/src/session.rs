@@ -27,10 +27,12 @@ use crate::encoder::EncodedFrame;
 use crate::gate::FrameGate;
 use crate::layout::encode_size;
 use crate::patience::Patience;
+use crate::say;
 use crate::screen::{ExtendedDisplay, Screen};
 use crate::stats::{DeviceClock, Sample, Stats, StatsSnapshot};
 use crate::touch::{self, Aim, Command, Target};
 use crate::vdd::Unfitted;
+use crate::words::Words;
 
 /// How many pictures a second a device gets that shows this many or does not say.
 pub const FPS: u32 = 60;
@@ -59,9 +61,12 @@ const UNSHOWN: usize = 5;
 /// Far more frames than a device can hold. Only one that never shows any gets here.
 const MAX_SENT: usize = 256;
 
-const GO_AGAIN: &str = "แล้วกด \"เริ่ม\" อีกครั้ง";
+const GO_AGAIN: Words = Words("แล้วกด \"เริ่ม\" อีกครั้ง", "then press \"Start\" again");
 /// For errors that the user can do nothing else about.
-const UNEXPECTED: &str = "Cast ทำงานผิดพลาด ปิดแล้วเปิดโปรแกรมใหม่ แล้วกด \"เริ่ม\" อีกครั้ง";
+const UNEXPECTED: Words = Words(
+    "Cast ทำงานผิดพลาด ปิดแล้วเปิดโปรแกรมใหม่ แล้วกด \"เริ่ม\" อีกครั้ง",
+    "Something went wrong in Cast. Close and reopen it, then press \"Start\" again",
+);
 
 /// What the device shows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -137,14 +142,20 @@ pub enum Lost {
 
 impl fmt::Display for Lost {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Lost::Closed => write!(f, "แอปบนอุปกรณ์ถูกปิดแล้ว กด \"เริ่ม\" เพื่อแสดงภาพอีกครั้ง"),
-            Lost::Silent => write!(f, "อุปกรณ์ไม่ตอบเกิน 3 วินาที ตรวจสาย USB {GO_AGAIN}"),
-            Lost::Garbled => write!(
-                f,
-                "แอปบนอุปกรณ์ส่งข้อมูลที่อ่านไม่ได้ ถอนการติดตั้ง Cast บนอุปกรณ์ {GO_AGAIN}"
+        f.write_str(&match self {
+            Lost::Closed => say!(
+                "แอปบนอุปกรณ์ถูกปิดแล้ว กด \"เริ่ม\" เพื่อแสดงภาพอีกครั้ง",
+                "The app on the device was closed. Press \"Start\" to show the screen again"
             ),
-        }
+            Lost::Silent => say!(
+                "อุปกรณ์ไม่ตอบเกิน 3 วินาที ตรวจสาย USB {GO_AGAIN}",
+                "The device has not answered for 3 seconds. Check the USB cable, {GO_AGAIN}"
+            ),
+            Lost::Garbled => say!(
+                "แอปบนอุปกรณ์ส่งข้อมูลที่อ่านไม่ได้ ถอนการติดตั้ง Cast บนอุปกรณ์ {GO_AGAIN}",
+                "The app on the device sent something unreadable. Uninstall Cast on the device, {GO_AGAIN}"
+            ),
+        })
     }
 }
 
@@ -268,8 +279,11 @@ fn accept_unless(
         callers = waiting;
         ensure!(
             Instant::now() < deadline,
-            "แอปบนอุปกรณ์ไม่ได้ต่อกลับมาภายใน {} วินาที ปลดล็อกหน้าจออุปกรณ์ {GO_AGAIN}",
-            timeout.as_secs()
+            say!(
+                "แอปบนอุปกรณ์ไม่ได้ต่อกลับมาภายใน {} วินาที ปลดล็อกหน้าจออุปกรณ์ {GO_AGAIN}",
+                "The app on the device did not answer within {} seconds. Unlock the device, {GO_AGAIN}",
+                timeout.as_secs()
+            )
         );
         thread::sleep(POLL);
     }
@@ -348,7 +362,10 @@ fn random_token() -> anyhow::Result<[u8; 16]> {
     let mut token = [0; 16];
     unsafe { BCryptGenRandom(None, &mut token, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }
         .ok()
-        .context("Windows สุ่มรหัสให้ไม่ได้ รีสตาร์ตคอม (เลือก Restart ไม่ใช่ปิดแล้วเปิด) แล้วลองอีกครั้ง")?;
+        .context(Words(
+            "Windows สุ่มรหัสให้ไม่ได้ รีสตาร์ตคอม (เลือก Restart ไม่ใช่ปิดแล้วเปิด) แล้วลองอีกครั้ง",
+            "Windows did not make a random code. Restart the PC (choose Restart, not off and on) and try again",
+        ))?;
     Ok(token)
 }
 
@@ -532,7 +549,10 @@ impl Streamer<'_> {
                 return Err(Lost::Silent.into());
             }
             if !self.paused && self.size_due.is_some_and(|due| now >= due) {
-                bail!("แอปบนอุปกรณ์ยังไม่รู้ขนาดหน้าจอ ปลดล็อกหน้าจออุปกรณ์ {GO_AGAIN}");
+                bail!(say!(
+                    "แอปบนอุปกรณ์ยังไม่รู้ขนาดหน้าจอ ปลดล็อกหน้าจออุปกรณ์ {GO_AGAIN}",
+                    "The app on the device does not know the size of its screen yet. Unlock the device, {GO_AGAIN}"
+                ));
             }
             if now >= next_tick || self.new_size.is_some() {
                 next_tick = now + TICK;
@@ -700,8 +720,10 @@ impl Streamer<'_> {
     /// In a single write, so that it is not split into small packets.
     fn send(&mut self, message: &Message) -> anyhow::Result<()> {
         self.buffer.clear();
-        write_message(&mut self.buffer, message)
-            .context("ภาพใหญ่เกินไป ลดความละเอียดหน้าจอของอุปกรณ์")?;
+        write_message(&mut self.buffer, message).context(Words(
+            "ภาพใหญ่เกินไป ลดความละเอียดหน้าจอของอุปกรณ์",
+            "The picture is too large. Lower the resolution of the device's screen",
+        ))?;
         self.stream.write_all(&self.buffer).map_err(Lost::from)?;
         Ok(())
     }
@@ -880,7 +902,10 @@ fn serve(
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .and_then(|listener| Ok((listener.local_addr()?.port(), listener)));
     let (port, listener) =
-        listener.context("เปิดพอร์ตบนคอมไม่ได้ รีสตาร์ตคอม (เลือก Restart ไม่ใช่ปิดแล้วเปิด) แล้วลองอีกครั้ง")?;
+        listener.context(Words(
+            "เปิดพอร์ตบนคอมไม่ได้ รีสตาร์ตคอม (เลือก Restart ไม่ใช่ปิดแล้วเปิด) แล้วลองอีกครั้ง",
+            "A port on the PC could not be opened. Restart the PC (choose Restart, not off and on) and try again",
+        ))?;
     // Before the entry is made: a call that seems to fail may still have made it. The port
     // stays taken until the entry is gone, so it never leads to another program.
     let _cleanup = Cleanup { adb, serial, port };
@@ -900,8 +925,9 @@ fn serve(
 /// Installs the app unless the device has this version of it.
 fn install(adb: &Adb, serial: &str, apk_dir: &Path) -> anyhow::Result<()> {
     let version = std::fs::read_to_string(apk_dir.join("castnoah.version")).with_context(|| {
-        format!(
+        say!(
             "ไม่พบ castnoah.version และ castnoah.apk ใน {} วางไฟล์ทั้งสองไว้ข้างโปรแกรม {GO_AGAIN}",
+            "castnoah.version and castnoah.apk are missing in {}. Put both files beside the program, {GO_AGAIN}",
             apk_dir.display()
         )
     })?;
@@ -917,7 +943,10 @@ fn install(adb: &Adb, serial: &str, apk_dir: &Path) -> anyhow::Result<()> {
 fn adb_failed(e: AdbError) -> anyhow::Error {
     match e {
         AdbError::Failed(what) => {
-            anyhow!("{what}\nตรวจสาย USB และดูว่าหน้าจออุปกรณ์มีคำถามให้อนุญาตหรือไม่ {GO_AGAIN}")
+            anyhow!(say!(
+                "{what}\nตรวจสาย USB และดูว่าหน้าจออุปกรณ์มีคำถามให้อนุญาตหรือไม่ {GO_AGAIN}",
+                "{what}\nCheck the USB cable, and whether the device asks for permission on its screen, {GO_AGAIN}"
+            ))
         }
         e => e.into(),
     }
@@ -957,7 +986,10 @@ fn reconnected(e: &anyhow::Error, adb: &Adb, serial: &str) -> bool {
 /// The text for the user.
 fn explain(e: &anyhow::Error, is_unplugged: bool) -> String {
     if is_unplugged {
-        return format!("อุปกรณ์หลุดจากการเชื่อมต่อ ตรวจสาย USB {GO_AGAIN}");
+        return say!(
+            "อุปกรณ์หลุดจากการเชื่อมต่อ ตรวจสาย USB {GO_AGAIN}",
+            "The device was disconnected. Check the USB cable, {GO_AGAIN}"
+        );
     }
     e.to_string()
 }

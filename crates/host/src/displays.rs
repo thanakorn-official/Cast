@@ -14,12 +14,16 @@ use windows::core::{BOOL, HSTRING};
 
 use crate::layout::letterbox;
 use crate::vdd;
+use crate::words::Words;
 
 /// While Windows rearranges the displays, its lists do not agree with each other.
 const ATTEMPTS: u32 = 20;
 const ATTEMPT_INTERVAL: Duration = Duration::from_millis(50);
 
-const NOT_READABLE: &str = "อ่านรายชื่อจอจาก Windows ไม่ได้ ลองอีกครั้ง";
+const NOT_READABLE: Words = Words(
+    "อ่านรายชื่อจอจาก Windows ไม่ได้ ลองอีกครั้ง",
+    "Windows did not say which displays there are. Try again",
+);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Turn {

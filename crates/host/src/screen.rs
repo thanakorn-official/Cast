@@ -12,6 +12,7 @@ use crate::encoder::{EncodedFrame, Encoder};
 use crate::patience::{Interrupted, Patience};
 use crate::session::FrameSource;
 use crate::vdd::{self, GONE, Presence, Unfitted, VirtualDisplay};
+use crate::words::Words;
 
 /// For up to `USUAL_FPS`, and in proportion for more, so that each picture stays as sharp.
 const BITRATE: u32 = 8_000_000;
@@ -27,11 +28,22 @@ const CAPTURE_TIMEOUT: Duration = Duration::from_secs(45);
 const RESTART_TIMEOUT: Duration = Duration::from_secs(3);
 const RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
-const CAPTURE_FAILED: &str =
-    "จับภาพหน้าจอคอมไม่ได้ (จอถูกถอดหรือปิด หรือการ์ดจอเริ่มทำงานใหม่) ตรวจว่าจอหลักเปิดอยู่ แล้วกด \"เริ่ม\" อีกครั้ง";
-const ENCODING_FAILED: &str = "เข้ารหัสภาพไม่สำเร็จ กด \"เริ่ม\" อีกครั้ง ถ้ายังไม่ได้ให้อัปเดตไดรเวอร์การ์ดจอ";
-const NOT_CAPTURED: &str = "จับภาพจอเสริมไม่ได้ กด \"เริ่ม\" อีกครั้ง ถ้ายังไม่ได้ให้ใช้แบบแสดงซ้ำจอหลักแทน";
-const KEEPS_GOING_AWAY: &str = "จอเสริมหายไปหลายครั้งติดกัน ไดรเวอร์จอเสมือน Parsec อาจมีปัญหา รีสตาร์ตคอม (เลือก Restart ไม่ใช่ปิดแล้วเปิด) แล้วลองอีกครั้ง หรือใช้แบบแสดงซ้ำจอหลักแทน";
+const CAPTURE_FAILED: Words = Words(
+    "จับภาพหน้าจอคอมไม่ได้ (จอถูกถอดหรือปิด หรือการ์ดจอเริ่มทำงานใหม่) ตรวจว่าจอหลักเปิดอยู่ แล้วกด \"เริ่ม\" อีกครั้ง",
+    "The PC's screen cannot be captured (it was unplugged or switched off, or the graphics card restarted). Check that the main screen is on, then press \"Start\" again",
+);
+const ENCODING_FAILED: Words = Words(
+    "เข้ารหัสภาพไม่สำเร็จ กด \"เริ่ม\" อีกครั้ง ถ้ายังไม่ได้ให้อัปเดตไดรเวอร์การ์ดจอ",
+    "Encoding the picture failed. Press \"Start\" again, and if that does not help, update the graphics driver",
+);
+const NOT_CAPTURED: Words = Words(
+    "จับภาพจอเสริมไม่ได้ กด \"เริ่ม\" อีกครั้ง ถ้ายังไม่ได้ให้ใช้แบบแสดงซ้ำจอหลักแทน",
+    "The extra screen cannot be captured. Press \"Start\" again, and if that does not help, duplicate the main screen instead",
+);
+const KEEPS_GOING_AWAY: Words = Words(
+    "จอเสริมหายไปหลายครั้งติดกัน ไดรเวอร์จอเสมือน Parsec อาจมีปัญหา รีสตาร์ตคอม (เลือก Restart ไม่ใช่ปิดแล้วเปิด) แล้วลองอีกครั้ง หรือใช้แบบแสดงซ้ำจอหลักแทน",
+    "The extra screen went away several times in a row. The Parsec display driver may have a problem: restart the PC (choose Restart, not off and on) and try again, or duplicate the main screen instead",
+);
 
 type Wake = Box<dyn Fn() + Send + Sync>;
 type OnFit = Box<dyn Fn(Option<Unfitted>) + Send>;
@@ -51,7 +63,7 @@ pub struct Screen {
     encoder: Option<(Picture, Encoder)>,
     keyframe_wanted: bool,
     /// What the user reads when it cannot be captured.
-    capture_failed: &'static str,
+    capture_failed: Words,
 }
 
 impl Screen {
@@ -81,7 +93,7 @@ impl Screen {
     fn new(
         capture: Capture,
         wake: Arc<OnceLock<Wake>>,
-        capture_failed: &'static str,
+        capture_failed: Words,
         patience: &Patience,
     ) -> anyhow::Result<Screen> {
         let deadline = Instant::now() + FIRST_IMAGE_TIMEOUT;

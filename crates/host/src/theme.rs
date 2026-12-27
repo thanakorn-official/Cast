@@ -1,10 +1,14 @@
 //! The look that all NOAH programs share. The colours are those of `packages/ui/tokens.css` in the
 //! NOAH repository; change them there first.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, RichText, Stroke, vec2};
 use eframe::egui::{Button, CornerRadius, Margin, Sense, TextStyle, Theme, Visuals};
+use windows::Win32::Foundation::COLORREF;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+use windows::Win32::UI::WindowsAndMessaging::*;
 
 const ANUPHAN: &[u8] = include_bytes!("../assets/Anuphan.ttf");
 /// The logo of this program.
@@ -16,6 +20,7 @@ const STRONG: &str = "strong";
 pub const BUTTON: f32 = 36.0;
 const ROUND: CornerRadius = CornerRadius::same(9);
 
+#[derive(Clone, Copy, PartialEq)]
 pub struct Colours {
     pub sky: Color32,
     pub field: Color32,
@@ -28,6 +33,11 @@ pub struct Colours {
     accent_ink: Color32,
     danger: Color32,
     danger_soft: Color32,
+    /// Something is on right now.
+    pub live: Color32,
+    /// What is chosen is ink, not blue: blue is for the one thing to do next.
+    chosen: Color32,
+    chosen_ink: Color32,
 }
 
 const fn hex(rgb: u32) -> Color32 {
@@ -47,6 +57,9 @@ const LIGHT: Colours = Colours {
     accent_ink: hex(0xffffff),
     danger: hex(0xa92a20),
     danger_soft: hex(0xf8e4e2),
+    live: hex(0x28804f),
+    chosen: hex(0x252327),
+    chosen_ink: hex(0xeceaec),
 };
 
 const DARK: Colours = Colours {
@@ -61,10 +74,80 @@ const DARK: Colours = Colours {
     accent_ink: hex(0x17171c),
     danger: hex(0xff9c93),
     danger_soft: hex(0x4a2b2b),
+    live: hex(0x4cc583),
+    chosen: hex(0xf0eef0),
+    chosen_ink: hex(0x28262a),
 };
 
+/// Those of the contrast theme that the user has chosen in Windows, while there is one.
+static CONTRAST: Mutex<Option<&'static Colours>> = Mutex::new(None);
+
+fn contrast() -> Option<&'static Colours> {
+    *CONTRAST.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn from_windows() -> Option<Colours> {
+    let mut contrast = HIGHCONTRASTW {
+        cbSize: size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    let to = Some((&raw mut contrast).cast());
+    let how = SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0);
+    unsafe { SystemParametersInfoW(SPI_GETHIGHCONTRAST, contrast.cbSize, to, how) }.ok()?;
+    let is_on = contrast.dwFlags.contains(HCF_HIGHCONTRASTON);
+    is_on.then(|| contrast_colours(|which| COLORREF(unsafe { GetSysColor(which) })))
+}
+
+/// The few colours of a contrast theme, each used for what Windows means it for.
+fn contrast_colours(colour: impl Fn(SYS_COLOR_INDEX) -> COLORREF) -> Colours {
+    let of = |which| {
+        // Blue is in the high byte.
+        let [r, g, b, _] = colour(which).0.to_le_bytes();
+        Color32::from_rgb(r, g, b)
+    };
+    let (ground, ink) = (of(COLOR_WINDOW), of(COLOR_WINDOWTEXT));
+    let (chosen, chosen_ink) = (of(COLOR_HIGHLIGHT), of(COLOR_HIGHLIGHTTEXT));
+    Colours {
+        sky: ground,
+        field: ground,
+        hover: ground,
+        line: ink,
+        ink,
+        ink_2: ink,
+        stone_dark: ink,
+        accent: chosen,
+        accent_ink: chosen_ink,
+        danger: ink,
+        danger_soft: ground,
+        live: chosen,
+        chosen,
+        chosen_ink,
+    }
+}
+
+/// Takes over the contrast theme of Windows, or puts the usual colours back.
+pub fn follow_contrast(ctx: &egui::Context) {
+    let (now, before) = (from_windows(), contrast());
+    if now.as_ref() == before {
+        return;
+    }
+    // Once for each time that the user changes the theme.
+    let now = now.map(|colours| &*Box::leak(Box::new(colours)));
+    *CONTRAST.lock().unwrap_or_else(PoisonError::into_inner) = now;
+    paint_with(ctx);
+}
+
+fn paint_with(ctx: &egui::Context) {
+    for (theme, colours) in [(Theme::Light, &LIGHT), (Theme::Dark, &DARK)] {
+        let colours = contrast().unwrap_or(colours);
+        ctx.set_visuals_of(theme, visuals(theme.default_visuals(), colours));
+    }
+}
+
 pub fn colours(ui: &egui::Ui) -> &'static Colours {
-    if ui.visuals().dark_mode {
+    if let Some(colours) = contrast() {
+        colours
+    } else if ui.visuals().dark_mode {
         &DARK
     } else {
         &LIGHT
@@ -86,9 +169,7 @@ pub fn apply(ctx: &egui::Context) {
         fonts.families.insert(family, vec![name.into()]);
     }
     ctx.set_fonts(fonts);
-    for (theme, colours) in [(Theme::Light, &LIGHT), (Theme::Dark, &DARK)] {
-        ctx.set_visuals_of(theme, visuals(theme.default_visuals(), colours));
-    }
+    paint_with(ctx);
     ctx.all_styles_mut(|style| {
         for (kind, font) in &mut style.text_styles {
             if matches!(kind, TextStyle::Body | TextStyle::Button) {
@@ -117,9 +198,8 @@ fn visuals(mut visuals: Visuals, colours: &Colours) -> Visuals {
         widget.corner_radius = ROUND;
         widget.expansion = 0.0;
     }
-    // What is chosen is ink, not blue: blue is for the one thing to do next.
-    visuals.selection.bg_fill = colours.ink;
-    visuals.selection.stroke = Stroke::new(1.0, colours.sky);
+    visuals.selection.bg_fill = colours.chosen;
+    visuals.selection.stroke = Stroke::new(1.0, colours.chosen_ink);
     visuals.panel_fill = colours.sky;
     visuals.window_fill = colours.sky;
     visuals.warn_fg_color = colours.danger;
@@ -164,27 +244,81 @@ pub fn primary(ui: &egui::Ui, text: &str) -> Button<'static> {
         .stroke(Stroke::new(1.0, colours.accent))
 }
 
-/// A setting that is on or off, whose box can be told from the background. Returns whether it
-/// was changed.
-pub fn check(ui: &mut egui::Ui, on: &mut bool, text: &str) -> bool {
+/// The title of a page.
+pub fn title(ui: &mut egui::Ui, text: &str) {
+    ui.add(egui::Label::new(strong(text).size(18.0)));
+}
+
+/// Quieter than the rest.
+pub fn hint(ui: &mut egui::Ui, text: &str) {
+    let text = RichText::new(text).color(colours(ui).ink_2);
+    ui.add(egui::Label::new(text).wrap());
+}
+
+/// A setting that is on or off, with what it means below. The whole line can be pressed. Returns whether
+/// it was changed.
+pub fn switch(ui: &mut egui::Ui, on: &mut bool, text: &str, below: Option<&str>) -> bool {
+    const TRACK: egui::Vec2 = vec2(42.0, 24.0);
     let colours = colours(ui);
-    let changed = ui.scope(|ui| {
-        ui.spacing_mut().icon_width = 20.0;
-        ui.spacing_mut().icon_width_inner = 12.0;
-        let widgets = &mut ui.visuals_mut().widgets;
-        for widget in [
-            &mut widgets.inactive,
-            &mut widgets.hovered,
-            &mut widgets.active,
-        ] {
-            widget.bg_stroke = Stroke::new(1.5, colours.stone_dark);
-            widget.fg_stroke = Stroke::new(2.0, colours.ink);
-            widget.corner_radius = CornerRadius::same(5);
-        }
-        ui.checkbox(on, RichText::new(text).color(colours.ink))
-            .changed()
+    let width = ui.available_width();
+    let font = |size| egui::FontId::proportional(size);
+    let room = width - TRACK.x - 16.0;
+    let title = (ui.painter()).layout(text.into(), font(15.0), colours.ink, room);
+    let below = below.map(|below| {
+        ui.painter()
+            .layout(below.into(), font(14.0), colours.ink_2, room)
     });
-    changed.inner
+    let height = title.size().y + below.as_ref().map_or(0.0, |below| below.size().y + 2.0);
+    let size = vec2(width, (height + 14.0).max(BUTTON));
+    let (place, mut response) = ui.allocate_exact_size(size, Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, ui.is_enabled(), *on, text));
+    let painter = ui.painter();
+    let mut at = egui::pos2(place.left(), place.center().y - height / 2.0);
+    let next = title.size().y + 2.0;
+    painter.galley(at, title, colours.ink);
+    at.y += next;
+    if let Some(below) = below {
+        painter.galley(at, below, colours.ink_2);
+    }
+    let middle = egui::pos2(place.right() - TRACK.x / 2.0, place.center().y);
+    let track = egui::Rect::from_center_size(middle, TRACK);
+    let (fill, knob, side) = if *on {
+        (colours.accent, colours.accent_ink, 1.0)
+    } else {
+        (colours.stone_dark, colours.field, -1.0)
+    };
+    painter.rect_filled(track, CornerRadius::same(12), fill);
+    painter.circle_filled(middle + vec2(side * 9.0, 0.0), 9.0, knob);
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.changed()
+}
+
+/// A frame around what the keyboard is on. To be called at the end of what scrolls, which then also shows it.
+pub fn show_focus(ui: &egui::Ui) {
+    let focused = ui.memory(|memory| memory.focused());
+    let Some(response) = focused.and_then(|id| ui.ctx().read_response(id)) else {
+        return;
+    };
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
+    let all = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("focus"));
+    let line = Stroke::new(2.0, colours(ui).ink);
+    let place = response.rect.expand(3.0);
+    let round = CornerRadius::same(11);
+    (ui.ctx().layer_painter(all)).rect_stroke(place, round, line, egui::StrokeKind::Middle);
+}
+
+/// A dot for something that is on now.
+pub fn live_dot(ui: &mut egui::Ui) {
+    let height = ui.text_style_height(&TextStyle::Body);
+    let (place, _) = ui.allocate_exact_size(vec2(9.0, height), Sense::hover());
+    (ui.painter()).circle_filled(place.center(), 4.5, colours(ui).live);
 }
 
 /// What went wrong and what to do about it.
@@ -192,6 +326,7 @@ pub fn problem(ui: &mut egui::Ui, text: &str) {
     let colours = colours(ui);
     egui::Frame::new()
         .fill(colours.danger_soft)
+        .stroke(Stroke::new(1.0, colours.danger))
         .corner_radius(ROUND)
         .inner_margin(Margin::symmetric(12, 8))
         .show(ui, |ui| {
@@ -248,4 +383,54 @@ fn texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
     let made = ctx.load_texture("moai", image, options);
     ctx.data_mut(|data| data.insert_temp(id, made.clone()));
     Some(made)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// WCAG 2.2: how far apart two colours are, from 1 to 21.
+    fn between(a: Color32, b: Color32) -> f32 {
+        let light = |c: Color32| {
+            let [r, g, b, _] = egui::Rgba::from(c).to_array();
+            0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05
+        };
+        let (a, b) = (light(a), light(b));
+        a.max(b) / a.min(b)
+    }
+
+    #[test]
+    fn everything_can_be_read_in_light_and_dark() {
+        for c in [&LIGHT, &DARK] {
+            for (text, ground) in [
+                (c.ink, c.sky),
+                (c.ink, c.field),
+                (c.ink, c.hover),
+                (c.ink_2, c.sky),
+                (c.accent_ink, c.accent),
+                (c.chosen_ink, c.chosen),
+                (c.danger, c.danger_soft),
+            ] {
+                assert!(between(text, ground) >= 4.5, "{text:?} on {ground:?}");
+            }
+            for part in [c.live, c.accent, c.stone_dark] {
+                assert!(between(part, c.sky) >= 2.6, "{part:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_contrast_theme_is_used_as_windows_means_it() {
+        // Blue, green, red.
+        let theme = |which| match which {
+            COLOR_WINDOW => COLORREF(0x00_00_00),
+            COLOR_HIGHLIGHT => COLORREF(0xff_eb_1a),
+            COLOR_HIGHLIGHTTEXT => COLORREF(0x00_00_00),
+            _ => COLORREF(0xff_ff_ff),
+        };
+        let c = contrast_colours(theme);
+        assert_eq!(c.accent, hex(0x1aebff));
+        assert_eq!((c.sky, c.ink), (Color32::BLACK, Color32::WHITE));
+        assert!(between(c.accent, c.sky) > 7.0 && between(c.line, c.sky) > 7.0);
+    }
 }

@@ -19,10 +19,12 @@ use castnoah_host::driver;
 use castnoah_host::fit::{self, FitError, Remedy};
 use castnoah_host::platform_tools;
 use castnoah_host::ports::{Door, is_listened_on};
+use castnoah_host::say;
 use castnoah_host::session::{ScreenMode, Session, SessionState, apk_dir};
 use castnoah_host::settings::Settings;
 use castnoah_host::stats::StatsSnapshot;
 use castnoah_host::vdd;
+use castnoah_host::words::{Language, Words, language, use_language};
 use eframe::egui::{self, Align, Button, Label, Layout, TextStyle, ViewportCommand, vec2};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -37,13 +39,13 @@ use windows::core::{HSTRING, PCWSTR, w};
 use crate::alone::{Alone, Step};
 use crate::startup;
 use crate::theme::{self, Stone};
-use crate::tray::{self, Mood, Order, Tray};
+use crate::tray::{self, Mood, OPEN_WINDOW, Order, Tray};
 
 const TITLE: &str = "Cast";
 /// Between the edge of the window and what is in it.
 const MARGIN: i8 = 20;
-const START: &str = "เริ่ม";
-const STOP: &str = "หยุด";
+const START: Words = Words("เริ่ม", "Start");
+const STOP: Words = Words("หยุด", "Stop");
 /// After this, `adb` is downloaded again if that did not work.
 const FETCH_AGAIN: Duration = Duration::from_secs(60);
 const SCAN_EVERY: Duration = Duration::from_secs(2);
@@ -54,44 +56,169 @@ const LOOK_EVERY: Duration = Duration::from_millis(500);
 /// After this, a device that ends its session and is still listed has been plugged in again
 /// between two scans.
 const UNNOTICED: Duration = Duration::from_secs(5);
-const INSTALL_DRIVER: &str = "ติดตั้งไดรเวอร์";
-const NO_DEVICE: &str = "เสียบสาย USB และเปิด USB debugging บนอุปกรณ์";
+const INSTALL_DRIVER: Words = Words("ติดตั้งไดรเวอร์", "Install the driver");
+const DEVICES: Words = Words("อุปกรณ์", "Devices");
+const SETTINGS: Words = Words("ตั้งค่า", "Settings");
+const CLOSE_SETTINGS: Words = Words("ปิดตั้งค่า", "Close settings");
+const DISMISS: Words = Words("ปิดข้อความนี้", "Close this message");
+const LOOKING: Words = Words("กำลังค้นหาอุปกรณ์…", "Looking for devices…");
+const NO_DEVICE: Words = Words("ยังไม่มีอุปกรณ์", "No device yet");
+/// What to do, in this order, until a device is listed.
+const HOW_TO: [Words; 4] = [
+    Words(
+        "เสียบมือถือหรือแท็บเล็ต Android เข้าคอมด้วยสาย USB ที่ส่งข้อมูลได้ ไม่ใช่สายชาร์จอย่างเดียว",
+        "Plug an Android phone or tablet into the PC with a USB cable that carries data, not only power",
+    ),
+    Words(
+        "ครั้งแรก: บนเครื่องนั้นไปที่ ตั้งค่า > เกี่ยวกับโทรศัพท์ แล้วแตะ หมายเลขบิลด์ 7 ครั้ง",
+        "The first time: on that device, open Settings > About phone and tap Build number 7 times",
+    ),
+    Words(
+        "กลับไปที่ ตั้งค่า > ตัวเลือกสำหรับนักพัฒนา แล้วเปิด USB debugging",
+        "Go back to Settings > Developer options and turn on USB debugging",
+    ),
+    Words(
+        "กดอนุญาตบนหน้าจอเครื่องนั้น แล้วชื่อเครื่องจะขึ้นตรงนี้เอง",
+        "Allow it on the device's screen, and the device shows up here by itself",
+    ),
+];
 /// Installing the app and adding the display take 3 to 9 s, unless Windows takes long to allow
 /// capturing it.
-const OPENING_EXTENDED: &str = "กำลังเชื่อมต่อและเปิดจอเสริม ปกติไม่เกิน 10 วินาที บางครั้งอาจถึง 1 นาที…";
-const BLACK_BARS: &str = "มีแถบดำ เพราะยังไม่มีขนาดจอที่พอดี";
-const TOO_SLOW: &str = "จอเสมือนยังช้ากว่าจออุปกรณ์ ปรับแล้วภาพจะลื่นเท่าที่อุปกรณ์แสดงได้";
+const OPENING_EXTENDED: Words = Words(
+    "กำลังเชื่อมต่อและเปิดจอเสริม ปกติไม่เกิน 10 วินาที บางครั้งอาจถึง 1 นาที…",
+    "Connecting and adding the screen. This takes up to 10 seconds, once in a while a minute…",
+);
+const BLACK_BARS: Words = Words(
+    "มีแถบดำ เพราะยังไม่มีขนาดจอที่พอดี",
+    "There are black bars, because no screen size fits yet",
+);
+const TOO_SLOW: Words = Words(
+    "จอเสมือนยังช้ากว่าจออุปกรณ์ ปรับแล้วภาพจะลื่นเท่าที่อุปกรณ์แสดงได้",
+    "The PC's side is slower than the device's screen. Fitting it makes the picture as smooth as the device can show",
+);
 /// The driver was given the size before.
-const REGISTERED: &str = "เพิ่มขนาดไว้แล้ว แต่ไดรเวอร์ยังไม่ใช้ รีสตาร์ตคอมหนึ่งครั้ง \
-    (เลือก Restart ไม่ใช่ปิดแล้วเปิด) ถ้ายังมีแถบดำ แปลว่าไดรเวอร์ไม่รับขนาดนี้ ใช้ต่อได้ตามปกติ";
-const NO_REMEDY: &str = "มีแถบดำ เพราะไดรเวอร์ไม่มีขนาดที่พอดี ใช้ต่อได้ตามปกติ";
-const ONE_EXTENDS: &str = "จอเสริมและจอหลักใช้ได้ทีละเครื่อง เลือก \"แสดงซ้ำ\" หรือหยุดอีกเครื่องก่อน";
-const OFFLINE: &str = "อุปกรณ์ไม่ตอบสนอง กำลังเชื่อมใหม่ให้เอง ถ้านานเกินครึ่งนาทีให้ถอดสายแล้วเสียบใหม่";
-const UNPLUGGED: &str = "สายหลุด เสียบกลับแล้วจะแสดงต่อเอง";
-const WHEN_ALONE: &str = "เมื่อคอมไม่มีจอ หรือเสียบเครื่องที่เลือก \"จอหลัก\" ไว้ ให้แสดงบนอุปกรณ์เอง";
-/// Below the row of a device that is to be the only display.
-const MAIN_MEANS: &str = "ย้ายทุกหน้าต่างมาที่อุปกรณ์นี้ และปิดจออื่นไว้จนกว่าจะหยุดหรือถอดสาย";
-const KEEP_RUNNING: &str = "ปิดหน้าต่างแล้วยังทำงานต่อที่ไอคอนข้างนาฬิกา";
-const STARTUP: &str = "เปิด Cast เองเมื่อเข้า Windows";
-const MOVED: &str = "การใช้เมาส์และคีย์บอร์ดกับคอมเครื่องอื่นย้ายไปอยู่ในโปรแกรม Multi-Desk แล้ว ติดตั้งแล้วเปิดครั้งแรก \
-    Key และผังเดิมจะตามไปเอง";
-const GET_MULTI_DESK: &str = "ไปหน้าดาวน์โหลด Multi-Desk";
+const REGISTERED: Words = Words(
+    "เพิ่มขนาดไว้แล้ว แต่ไดรเวอร์ยังไม่ใช้ รีสตาร์ตคอมหนึ่งครั้ง \
+    (เลือก Restart ไม่ใช่ปิดแล้วเปิด) ถ้ายังมีแถบดำ แปลว่าไดรเวอร์ไม่รับขนาดนี้ ใช้ต่อได้ตามปกติ",
+    "The size was added, but the driver does not use it yet. Restart the PC once \
+    (choose Restart, not off and on). If the black bars stay, the driver refuses this size, and everything still works",
+);
+const NO_REMEDY: Words = Words(
+    "มีแถบดำ เพราะไดรเวอร์ไม่มีขนาดที่พอดี ใช้ต่อได้ตามปกติ",
+    "There are black bars, because the driver has no size that fits. Everything still works",
+);
+const ONE_EXTENDS: Words = Words(
+    "จอเสริมและจอหลักใช้ได้ทีละเครื่อง เลือก \"แสดงซ้ำ\" หรือหยุดอีกเครื่องก่อน",
+    "Only one device at a time can be an extra or the main screen. Choose \"Duplicate\", or stop the other one first",
+);
+const READY: Words = Words("พร้อม", "Ready");
+const SHOWING: Words = Words("กำลังแสดง", "Showing");
+const CONNECTING: Words = Words("กำลังเชื่อมต่อ…", "Connecting…");
+const STOPPING: Words = Words("กำลังหยุด…", "Stopping…");
+const PAUSED: Words = Words(
+    "พักอยู่ เปิด Cast จากหน้าแอปล่าสุดบนอุปกรณ์เพื่อแสดงต่อ",
+    "Paused. Open Cast from the device's recent apps to go on",
+);
+const UNAUTHORIZED: Words = Words(
+    "ปลดล็อกเครื่องนั้น แล้วกดอนุญาต USB debugging ถ้าไม่มีคำถามขึ้นมา ให้ถอดสายแล้วเสียบใหม่",
+    "Unlock the device and allow USB debugging on it. If it does not ask, unplug the cable and plug it in again",
+);
+const OFFLINE: Words = Words(
+    "อุปกรณ์ไม่ตอบสนอง กำลังเชื่อมใหม่ให้เอง ถ้านานเกินครึ่งนาทีให้ถอดสายแล้วเสียบใหม่",
+    "The device does not answer. Cast is connecting again. If that takes over half a minute, unplug the cable and plug it in again",
+);
+const UNPLUGGED: Words = Words(
+    "สายหลุด เสียบกลับแล้วจะแสดงต่อเอง",
+    "The cable came out. Plug it in again, and it goes on by itself",
+);
+const FIGURES: Words = Words(
+    "จำนวนภาพต่อวินาที และเวลาตั้งแต่จับภาพบนคอมจนขึ้นจออุปกรณ์ ยิ่งน้อยยิ่งไว",
+    "Pictures per second, and the time from the PC to the device's screen: the less, the quicker",
+);
+const WHEN_ALONE: Words = Words(
+    "แสดงบนอุปกรณ์เองเมื่อคอมไม่มีจอ",
+    "Show on a device by itself when the PC has no screen",
+);
+const ALONE_MEANS: Words = Words(
+    "เช่น จอเสียหรือถอดสายจอ และเมื่อเสียบเครื่องที่เลือก \"จอหลัก\" ไว้ ต้องเปิด Cast ไว้ และเครื่องนั้นเคยกดอนุญาตแล้ว",
+    "For example when it is broken or unplugged, and whenever a device set to \"Main screen\" is plugged in. Cast has to be open, and the device must have allowed this PC before",
+);
+const ALONE_NEEDS: Words = Words(
+    "ยังใช้ไม่ได้ ต้องติดตั้งไดรเวอร์จอเสมือนของ Parsec ก่อน",
+    "Not possible yet: the Parsec display driver has to be installed first",
+);
+const KEEP_RUNNING: Words = Words(
+    "ปิดหน้าต่างแล้วยังทำงานต่อ",
+    "Keep running when the window is closed",
+);
+const KEEP_MEANS: Words = Words(
+    "อยู่ที่ไอคอนข้างนาฬิกา คลิกขวาที่ไอคอนเพื่อออก",
+    "At the icon beside the clock. Right-click it to quit",
+);
+const STARTUP: Words = Words("เปิด Cast เองเมื่อเข้า Windows", "Start with Windows");
+const LANGUAGE: Words = Words("ภาษา", "Language");
+const ZOOM: Words = Words(
+    "ขยายหรือย่อทั้งหน้าต่างได้ด้วย Ctrl และ + หรือ - กลับเท่าเดิมด้วย Ctrl และ 0",
+    "Ctrl and + or - make everything larger or smaller, Ctrl and 0 puts it back",
+);
+const NOT_SAVED: Words = Words("บันทึกการตั้งค่าไม่ได้", "The setting could not be saved");
+const MOVED: Words = Words(
+    "การใช้เมาส์และคีย์บอร์ดกับคอมเครื่องอื่นย้ายไปอยู่ในโปรแกรม Multi-Desk แล้ว ติดตั้งแล้วเปิดครั้งแรก \
+    Key และผังเดิมจะตามไปเอง",
+    "Sharing the mouse and keyboard with other PCs has moved to the program Multi-Desk. \
+    When you open it the first time, it takes over your Key and arrangement",
+);
+const GET_MULTI_DESK: Words = Words("ไปหน้าดาวน์โหลด Multi-Desk", "Get Multi-Desk");
 const MULTI_DESK: PCWSTR = w!("https://github.com/thanakorn-official/Multi-Desk/releases/latest");
 /// What the installer also puts beside the program.
 const LICENCES: &str = include_str!("../../../installer/THIRD-PARTY-LICENSES.txt");
-const WINDOW: egui::Vec2 = vec2(720.0, 380.0);
+const WINDOW: egui::Vec2 = vec2(720.0, 420.0);
 /// The width of the card beside the clock, and its height at most.
 const CARD: egui::Vec2 = vec2(660.0, 460.0);
 /// The click on the icon that takes the focus from the card also arrives as a click.
 const SAME_CLICK: Duration = Duration::from_millis(350);
-const FIT: &str = "ปรับให้พอดีจอ";
-const FITTING: &str =
-    "กำลังปรับขนาดจอ ถ้า Windows ถามว่าจะอนุญาตหรือไม่ ให้กด \"ใช่\" ภาพจะหายไปครู่เดียวแล้วกลับมาเอง";
-const MODES: [(ScreenMode, &str); 3] = [
-    (ScreenMode::Mirror, "แสดงซ้ำ"),
-    (ScreenMode::Extend, "จอเสริม"),
-    (ScreenMode::Main, "จอหลัก"),
+const FIT: Words = Words("ปรับให้พอดีจอ", "Fit to the screen");
+const FITTING: Words = Words(
+    "กำลังปรับขนาดจอ ถ้า Windows ถามว่าจะอนุญาตหรือไม่ ให้กด \"ใช่\" ภาพจะหายไปครู่เดียวแล้วกลับมาเอง",
+    "Changing the screen size. If Windows asks for permission, press \"Yes\". The picture goes away for a moment and comes back",
+);
+/// The ways to use a device: name, and what it means.
+const MODES: [(ScreenMode, Words, Words); 3] = [
+    (
+        ScreenMode::Mirror,
+        Words("แสดงซ้ำ", "Duplicate"),
+        Words(
+            "อุปกรณ์แสดงภาพเดียวกับจอคอม",
+            "The device shows the same picture as the PC's screen",
+        ),
+    ),
+    (
+        ScreenMode::Extend,
+        Words("จอเสริม", "Extra screen"),
+        Words(
+            "อุปกรณ์เป็นอีกจอข้างจอคอม ลากหน้าต่างไปวางได้",
+            "The device is one more screen beside the PC's. Drag windows onto it",
+        ),
+    ),
+    (
+        ScreenMode::Main,
+        Words("จอหลัก", "Main screen"),
+        Words(
+            "ย้ายทุกหน้าต่างมาที่อุปกรณ์นี้ และปิดจออื่นไว้จนกว่าจะหยุดหรือถอดสาย",
+            "Every window moves to this device, and the other screens stay off until you stop or unplug it",
+        ),
+    ),
 ];
+const BY_ITSELF: Words = Words(
+    "ครั้งต่อไปที่เสียบเครื่องนี้ จะเริ่มเอง ปิดได้ในตั้งค่า",
+    "The next time you plug it in, this starts by itself. You can turn that off in Settings",
+);
+
+fn mode_words(mode: ScreenMode) -> (Words, Words) {
+    let [(_, name, means), others @ ..] = MODES;
+    let found = others.into_iter().find(|(other, ..)| *other == mode);
+    found.map_or((name, means), |(_, name, means)| (name, means))
+}
 
 /// Opens the window, and returns when it has closed.
 /// `quiet`: only the icon beside the clock, if there can be one.
@@ -100,7 +227,7 @@ pub fn run(quiet: bool) -> eframe::Result {
         .with_title(TITLE)
         .with_icon(theme::icon().unwrap_or_default())
         .with_inner_size(WINDOW)
-        .with_min_inner_size([640.0, 160.0]);
+        .with_min_inner_size([360.0, 240.0]);
     if quiet {
         // eframe shows every window once it is drawn. This one is hidden again at once, and until then
         // it is where nobody sees it. Opening it gives it a place.
@@ -161,13 +288,13 @@ pub fn show_existing(order: Order) -> bool {
 /// What the line beside a device says.
 pub fn status_text(d: &Device, s: Option<&SessionState>) -> String {
     let text = match s {
-        Some(SessionState::Connecting) => "กำลังเชื่อมต่อ…",
-        Some(SessionState::Streaming) => "กำลังแสดง",
-        Some(SessionState::Paused) => "พักอยู่ เปิด Cast จากหน้าแอปล่าสุดบนอุปกรณ์เพื่อแสดงต่อ",
-        Some(SessionState::Ended(Some(message))) => message,
+        Some(SessionState::Connecting) => CONNECTING,
+        Some(SessionState::Streaming) => SHOWING,
+        Some(SessionState::Paused) => PAUSED,
+        Some(SessionState::Ended(Some(message))) => return message.clone(),
         Some(SessionState::Ended(None)) | None => match d.state {
-            DeviceState::Ready => "พร้อม",
-            DeviceState::Unauthorized => "กดอนุญาต USB debugging บนหน้าจออุปกรณ์",
+            DeviceState::Ready => READY,
+            DeviceState::Unauthorized => UNAUTHORIZED,
             DeviceState::Offline => OFFLINE,
         },
     };
@@ -176,7 +303,7 @@ pub fn status_text(d: &Device, s: Option<&SessionState>) -> String {
 
 /// `status_text` for a session that is streaming, with what has been measured.
 fn streaming_text(stats: StatsSnapshot) -> String {
-    let mut text = String::from("กำลังแสดง");
+    let mut text = String::from(SHOWING);
     // Zero means that there was nothing to measure.
     if stats.fps > 0.0 {
         text += &format!(" · {:.0} fps", stats.fps);
@@ -191,6 +318,8 @@ fn streaming_text(stats: StatsSnapshot) -> String {
 #[derive(Debug, PartialEq)]
 struct View {
     status: String,
+    /// The device shows the screen right now.
+    live: bool,
     /// About black bars, below the status.
     bars: Option<String>,
     /// The size that the button below that adds. Without one, there is no button.
@@ -198,7 +327,7 @@ struct View {
     mode: ScreenMode,
     can_choose: bool,
     /// What the main button says, and whether it can be pressed.
-    button: &'static str,
+    button: Words,
     enabled: bool,
 }
 
@@ -248,7 +377,7 @@ fn running_view(
                 _ if bars => BLACK_BARS,
                 _ => TOO_SLOW,
             };
-            Some(note.unwrap_or(text).into())
+            Some(note.map_or_else(|| text.into(), String::from))
         }
         None => note
             .filter(|_| *state == SessionState::Connecting)
@@ -256,6 +385,7 @@ fn running_view(
     };
     View {
         status,
+        live: *state == SessionState::Streaming,
         bars,
         fit: match remedy {
             Some((Remedy::Add(size), _)) => Some(size),
@@ -277,6 +407,7 @@ fn waiting_view(row: &Row, mode: ScreenMode) -> View {
     };
     View {
         status,
+        live: false,
         bars: None,
         fit: None,
         mode,
@@ -314,24 +445,13 @@ fn after_fit(result: Result<(), FitError>, closing: bool) -> AfterFit {
     }
 }
 
-/// What is said below the switch for a PC without a monitor. `showing` is the name of the device
-/// that shows the desktop for this reason.
-fn alone_text(on: bool, pc: Pc, showing: Option<&str>) -> Option<String> {
-    if let Some(name) = showing {
-        let name = readable(name);
-        return Some(format!(
-            "ไม่พบจอคอม จึงแสดงบน {name} ให้เอง ต่อจอกลับมาแล้วจะหยุดเอง"
-        ));
-    }
-    if !on {
-        return None;
-    }
-    let text = if pc.has_driver {
-        "เช่น จอเสียหรือถอดสายจอ ต้องเปิดโปรแกรมนี้ไว้ และเสียบสายอุปกรณ์ที่เคยกดอนุญาตแล้ว"
+/// What is said below the switch for a PC without a monitor.
+fn alone_text(on: bool, pc: Pc) -> Words {
+    if on && !pc.has_driver {
+        ALONE_NEEDS
     } else {
-        "ยังใช้ไม่ได้ ต้องติดตั้งไดรเวอร์ Parsec Virtual Display Driver ก่อน"
-    };
-    Some(text.into())
+        ALONE_MEANS
+    }
 }
 
 /// The driver for virtual displays, as far as the user has asked for it.
@@ -396,18 +516,32 @@ impl Setup {
             Setup::Running {
                 step: driver::Step::Downloading(percent),
                 ..
-            } => format!("กำลังโหลดไดรเวอร์จากเว็บของ Parsec ({percent}%)"),
+            } => say!(
+                "กำลังโหลดไดรเวอร์จากเว็บของ Parsec ({percent}%)",
+                "Downloading the driver from Parsec ({percent}%)"
+            ),
             Setup::Running { .. } => {
-                "ตัวติดตั้งของ Parsec เปิดอยู่ กด \"ใช่\" เมื่อ Windows ถาม แล้วทำตามขั้นตอนในหน้าต่างนั้น".into()
+                Words(
+                    "ตัวติดตั้งของ Parsec เปิดอยู่ กด \"ใช่\" เมื่อ Windows ถาม แล้วทำตามขั้นตอนในหน้าต่างนั้น",
+                    "Parsec's installer is open. Press \"Yes\" when Windows asks, then follow the steps in that window",
+                )
+                .into()
             }
             Setup::Installed if has_driver => {
-                "ติดตั้งไดรเวอร์แล้ว รีสตาร์ตคอมก่อนใช้ครั้งแรก (เลือก Restart ไม่ใช่ปิดแล้วเปิด)".into()
+                Words(
+                    "ติดตั้งไดรเวอร์แล้ว รีสตาร์ตคอมก่อนใช้ครั้งแรก (เลือก Restart ไม่ใช่ปิดแล้วเปิด)",
+                    "The driver is installed. Restart the PC before you use it the first time (choose Restart, not off and on)",
+                )
+                .into()
             }
             _ if has_driver => return None,
             Setup::Failed(e) => e.clone(),
             _ if wanted => {
-                "จอเสริมและจอหลักต้องใช้ไดรเวอร์จอเสมือนของ Parsec (0.5 MB) โหลดจากเว็บของ Parsec ให้ได้เลย"
-                    .into()
+                Words(
+                    "จอเสริมและจอหลักต้องใช้ไดรเวอร์จอเสมือนของ Parsec (0.5 MB) โหลดจากเว็บของ Parsec ให้ได้เลย",
+                    "An extra or a main screen needs Parsec's display driver (0.5 MB). Cast can get it from Parsec's site",
+                )
+                .into()
             }
             _ => return None,
         })
@@ -444,9 +578,14 @@ fn counted(monitor: Option<bool>, has_main: bool) -> Option<bool> {
     monitor.map(|there| there && !has_main)
 }
 
-/// `adb` writes the spaces of a name as underscores.
-fn readable(model: &str) -> String {
-    model.replace('_', " ")
+/// `adb` writes the spaces of a name as underscores. It gives a device whose name it does not know yet its
+/// serial number.
+fn readable(device: &Device) -> String {
+    if device.model == device.serial {
+        let serial = &device.serial;
+        return say!("อุปกรณ์ใหม่ ({serial})", "New device ({serial})");
+    }
+    device.model.replace('_', " ")
 }
 
 // ---- What is listed ----
@@ -679,11 +818,15 @@ fn scan(ctx: egui::Context) -> Receiver<Scan> {
                     });
                     fetched = Some(Instant::now());
                     let Err(e) = result else { continue };
-                    Scan::Failed(format!(
-                        "คอมนี้ยังไม่มี adb ซึ่งใช้คุยกับอุปกรณ์ และโหลดจาก Google ไม่ได้ จะลองใหม่เอง ({e})"
+                    Scan::Failed(say!(
+                        "คอมนี้ยังไม่มี adb ซึ่งใช้คุยกับอุปกรณ์ และโหลดจาก Google ไม่ได้ จะลองใหม่เอง ({e})",
+                        "This PC has no adb, which talks to the devices, and it could not be downloaded from Google. Cast will try again by itself ({e})"
                     ))
                 }
-                Err(e) => Scan::Failed(e.to_string()),
+                Err(e) => Scan::Failed(say!(
+                    "คุยกับอุปกรณ์ไม่ได้ จะลองใหม่เอง ถ้ายังขึ้นอยู่ ให้ถอดสายแล้วเสียบใหม่ หรือปิดแล้วเปิด Cast ({e})",
+                    "Cast cannot talk to the devices and will try again by itself. If this stays, plug the cable in again, or close and reopen Cast ({e})"
+                )),
             };
             settled = is_dead && matches!(found, Scan::Devices(_));
             drop(door);
@@ -835,6 +978,12 @@ enum Shape {
     Hidden,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Devices,
+    Settings,
+}
+
 /// Where a card of `size` goes: above the middle of `icon`, inside `work`, the part of the screen that
 /// the taskbar leaves free. All in pixels.
 fn card_place(icon: RECT, work: RECT, size: (i32, i32), gap: i32) -> (i32, i32) {
@@ -851,6 +1000,16 @@ fn card_place(icon: RECT, work: RECT, size: (i32, i32), gap: i32) -> (i32, i32) 
         ),
         fit(above, work.top, work.bottom, size.1),
     )
+}
+
+/// The largest window that leaves some of `work` free around it, in points.
+fn room(work: RECT, scale: f32) -> egui::Vec2 {
+    let size = vec2(
+        (work.right - work.left) as f32,
+        (work.bottom - work.top) as f32,
+    );
+    // The title bar comes on top of that.
+    size / scale - vec2(24.0, 56.0)
 }
 
 fn work_area(icon: RECT) -> RECT {
@@ -872,6 +1031,13 @@ struct App {
     /// What the icon says now.
     said: (Mood, String),
     shape: Shape,
+    page: Page,
+    /// The user goes from one thing to the next with the keyboard, not with the mouse.
+    by_keyboard: bool,
+    /// Whether the zoom from the settings has been taken over.
+    zoomed: bool,
+    /// What could not be done in the window itself.
+    trouble: Option<String>,
     /// For how many more frames eframe may show a window that is to begin hidden.
     unseen: u8,
     /// Whether Windows opens Cast.
@@ -909,6 +1075,8 @@ impl App {
         let tray = Tray::start(events, ctx.clone());
         let is_hidden = quiet && tray.is_some();
         let settings = Settings::load(&settings_path());
+        use_language(settings.language());
+        ctx.set_zoom_factor(settings.zoom());
         App {
             tray,
             clicks,
@@ -918,6 +1086,10 @@ impl App {
             } else {
                 Shape::Window
             },
+            page: Page::Devices,
+            by_keyboard: false,
+            zoomed: false,
+            trouble: None,
             unseen: if quiet { 3 } else { 0 },
             starts_itself: startup::is_on(),
             hidden_at: None,
@@ -1007,9 +1179,8 @@ impl App {
                 self.start(device, how, None);
             }
             Action::Choose(mode) => {
-                if let Err(e) = self.settings.set_mode(serial, mode) {
-                    eprintln!("cannot save the settings: {e}");
-                }
+                let saved = self.settings.set_mode(serial, mode);
+                self.saved(saved);
                 // The user presses the button when they are ready. By itself this begins only
                 // when the device is plugged in the next time.
                 if self.pc.monitor != Some(false) {
@@ -1136,6 +1307,30 @@ impl App {
         }
     }
 
+    /// Escape leaves the settings, or the card. Also keeps the zoom, which egui changes by itself.
+    fn watch_keys(&mut self, ctx: &egui::Context) {
+        let (tab, pointer, escape) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::Tab),
+                i.pointer.any_pressed(),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
+        self.by_keyboard = tab || self.by_keyboard && !pointer;
+        if escape && self.page == Page::Settings {
+            self.page = Page::Devices;
+        } else if escape && matches!(self.shape, Shape::Card { .. }) {
+            self.hide(ctx);
+        }
+        let zoom = ctx.zoom_factor();
+        let is_known = zoom == self.settings.zoom();
+        if !is_known && self.zoomed {
+            let saved = self.settings.set_zoom(zoom);
+            self.saved(saved);
+        }
+        self.zoomed |= is_known;
+    }
+
     fn hide(&mut self, ctx: &egui::Context) {
         self.shape = Shape::Hidden;
         self.hidden_at = Some(Instant::now());
@@ -1146,15 +1341,17 @@ impl App {
         if matches!(self.shape, Shape::Card { .. }) || self.shape == Shape::Hidden {
             ctx.send_viewport_cmd(ViewportCommand::Decorations(true));
             ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(WINDOW));
             let place = work_area(RECT::default());
             let scale = ctx.pixels_per_point();
+            // With everything enlarged, a small screen has no room for the usual size.
+            let window = WINDOW.min(room(place, scale));
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(window));
             let middle = |from: i32, to: i32, length: f32| {
                 (((from + to) as f32 / scale - length) / 2.0).max(from as f32 / scale)
             };
             ctx.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(
-                middle(place.left, place.right, WINDOW.x),
-                middle(place.top, place.bottom, WINDOW.y),
+                middle(place.left, place.right, window.x),
+                middle(place.top, place.bottom, window.y),
             )));
         }
         self.shape = Shape::Window;
@@ -1164,19 +1361,25 @@ impl App {
         ctx.request_repaint();
     }
 
+    fn card_size(&self, ctx: &egui::Context, icon: RECT) -> egui::Vec2 {
+        let most = CARD.min(room(work_area(icon), ctx.pixels_per_point()));
+        vec2(most.x, self.height.clamp(120.0, most.y.max(120.0)))
+    }
+
     /// Puts the card above the icon, as high as what is in it.
     fn place_card(&self, ctx: &egui::Context, icon: RECT) {
         let scale = ctx.pixels_per_point();
-        let size = vec2(CARD.x, self.height.clamp(120.0, CARD.y));
+        let size = self.card_size(ctx, icon);
         let pixels = ((size.x * scale) as i32, (size.y * scale) as i32);
         let (x, y) = card_place(icon, work_area(icon), pixels, (12.0 * scale) as i32);
-        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(vec2(640.0, 120.0)));
+        ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(vec2(360.0, 120.0)));
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
         let place = egui::pos2(x as f32 / scale, y as f32 / scale);
         ctx.send_viewport_cmd(ViewportCommand::OuterPosition(place));
     }
 
     fn open_card(&mut self, ctx: &egui::Context, icon: RECT) {
+        self.page = Page::Devices;
         self.shape = Shape::Card {
             icon,
             focused: false,
@@ -1232,96 +1435,157 @@ impl App {
     fn says(&self) -> (Mood, String) {
         let names: Vec<_> = (self.active.iter())
             .filter(|a| matches!(a.phase, Phase::Running { .. }))
-            .map(|a| readable(&a.device.model))
+            .map(|a| readable(&a.device))
             .collect();
         if !names.is_empty() {
-            (Mood::Showing, format!("กำลังแสดงบน {}", names.join(", ")))
+            (
+                Mood::Showing,
+                say!("กำลังแสดงบน {}", "Showing on {}", names.join(", ")),
+            )
         } else if self.adb_error.is_some() {
-            (Mood::Problem, "Cast: มีปัญหา คลิกเพื่อดู".into())
+            (
+                Mood::Problem,
+                Words(
+                    "Cast: มีปัญหา คลิกเพื่อดู",
+                    "Cast: something is wrong, click to see",
+                )
+                .into(),
+            )
         } else {
             (Mood::Quiet, TITLE.into())
         }
     }
 
-    /// The switch for a PC without a monitor, and what it means now.
-    fn show_alone(&mut self, ui: &mut egui::Ui) {
+    /// Tells the user if a setting will be forgotten.
+    fn saved(&mut self, result: std::io::Result<()>) {
+        if let Err(e) = result {
+            self.trouble = Some(format!("{NOT_SAVED}: {e}"));
+        }
+    }
+
+    /// What the page is, and the way to the other one.
+    fn show_top(&mut self, ui: &mut egui::Ui) {
+        let is_card = self.shape != Shape::Window;
+        ui.horizontal(|ui| {
+            theme::title(ui, if is_card { TITLE } else { DEVICES.get() });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if is_card && ui.button(OPEN_WINDOW.get()).clicked() {
+                    self.open_window(ui.ctx());
+                } else if !is_card && ui.button(SETTINGS.get()).clicked() {
+                    self.page = Page::Settings;
+                }
+            });
+        });
+        ui.add_space(10.0);
+    }
+
+    fn show_settings(&mut self, ui: &mut egui::Ui, rows: &[Row]) {
+        ui.horizontal(|ui| {
+            theme::title(ui, SETTINGS.get());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let (place, _) =
+                    ui.allocate_exact_size(egui::Vec2::splat(theme::BUTTON), egui::Sense::hover());
+                if theme::close(ui, place, CLOSE_SETTINGS.get()).clicked() {
+                    self.page = Page::Devices;
+                }
+            });
+        });
+        ui.add_space(6.0);
+        self.show_trouble(ui);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(LANGUAGE.get());
+            ui.add_space(8.0);
+            for (which, name) in [(Language::Thai, "ไทย"), (Language::English, "English")] {
+                let is_chosen = which == language();
+                let button = Button::new(name).selected(is_chosen);
+                if ui.add(button.min_size(vec2(78.0, theme::BUTTON))).clicked() && !is_chosen {
+                    use_language(which);
+                    let saved = self.settings.set_language(which);
+                    self.saved(saved);
+                }
+            }
+        });
+        ui.add_space(6.0);
+        ui.separator();
         let mut on = self.settings.when_alone();
-        if theme::check(ui, &mut on, WHEN_ALONE)
-            && let Err(e) = self.settings.set_when_alone(on)
-        {
-            eprintln!("cannot save the settings: {e}");
+        let below = alone_text(on, self.pc).get();
+        if theme::switch(ui, &mut on, WHEN_ALONE.get(), Some(below)) {
+            let saved = self.settings.set_when_alone(on);
+            self.saved(saved);
         }
-        let showing = self.active.iter().find(|a| a.how.alone);
-        let showing = showing.map(|a| &*a.device.model);
-        if let Some(text) = alone_text(on, self.pc, showing) {
-            let hint = egui::RichText::new(text).color(theme::colours(ui).ink_2);
-            ui.add(Label::new(hint).wrap());
+        self.show_driver(ui, rows);
+        if self.tray.is_some() {
+            let mut on = self.settings.keep_running();
+            if theme::switch(ui, &mut on, KEEP_RUNNING.get(), Some(KEEP_MEANS.get())) {
+                let saved = self.settings.set_keep_running(on);
+                self.saved(saved);
+            }
         }
+        let mut on = self.starts_itself;
+        if theme::switch(ui, &mut on, STARTUP.get(), None) {
+            let set = startup::set(on);
+            self.saved(set.map_err(std::io::Error::from));
+            self.starts_itself = startup::is_on();
+        }
+        ui.separator();
+        theme::hint(ui, ZOOM.get());
+        self.show_about(ui);
+    }
+
+    fn show_trouble(&mut self, ui: &mut egui::Ui) {
+        let Some(text) = &self.trouble else { return };
+        if show_message(ui, |ui| theme::problem(ui, text)) {
+            self.trouble = None;
+        }
+        ui.add_space(8.0);
     }
 
     /// Offers the driver to those who have chosen something that needs it.
     fn show_driver(&mut self, ui: &mut egui::Ui, rows: &[Row]) {
         let is_virtual = |row: &Row| self.settings.mode(&row.device.serial) != ScreenMode::Mirror;
-        let wanted = self.settings.when_alone() || rows.iter().any(is_virtual);
+        let for_alone = self.page == Page::Settings && self.settings.when_alone();
+        let wanted = for_alone || rows.iter().any(is_virtual);
         let Some(text) = self.setup.text(self.pc.has_driver, wanted) else {
             return;
         };
         let offers = self.setup.offers(self.pc.has_driver);
         ui.add(Label::new(text).wrap());
         ui.add_space(4.0);
-        if offers && ui.add(theme::primary(ui, INSTALL_DRIVER)).clicked() {
+        if offers && ui.add(theme::primary(ui, INSTALL_DRIVER.get())).clicked() {
             self.setup = Setup::start(ui.ctx());
         }
         ui.add_space(8.0);
     }
 
-    fn show_keep_running(&mut self, ui: &mut egui::Ui) {
-        let mut on = self.settings.keep_running();
-        if self.tray.is_some()
-            && self.shape == Shape::Window
-            && theme::check(ui, &mut on, KEEP_RUNNING)
-            && let Err(e) = self.settings.set_keep_running(on)
-        {
-            eprintln!("cannot save the settings: {e}");
-        }
-    }
-
-    fn show_startup(&mut self, ui: &mut egui::Ui) {
-        let mut on = self.starts_itself;
-        if self.shape == Shape::Window && theme::check(ui, &mut on, STARTUP) {
-            if let Err(e) = startup::set(on) {
-                eprintln!("cannot change what Windows opens: {e}");
-            }
-            self.starts_itself = startup::is_on();
-        }
-    }
-
     /// Who made it, and whose work is in it.
     fn show_about(&self, ui: &mut egui::Ui) {
-        if self.shape != Shape::Window {
-            return;
-        }
-        ui.add_space(8.0);
-        ui.collapsing("เกี่ยวกับ Cast", |ui| {
+        ui.add_space(6.0);
+        let name = Words("เกี่ยวกับ Cast", "About Cast");
+        ui.collapsing(name.get(), |ui| {
             ui.label(theme::strong(concat!("Cast ", env!("CARGO_PKG_VERSION"))));
-            ui.label("© 2026 Thanakorn Ruenayu เป็นผู้ออกแบบและพัฒนา");
-            ui.label("github.com/thanakorn-official");
-            ui.collapsing(
-                "ซอฟต์แวร์ของผู้อื่นที่ใช้ในโปรแกรมนี้",
-                |ui| {
-                    let lines: Vec<&str> = LICENCES.lines().collect();
-                    let height = ui.text_style_height(&egui::TextStyle::Small);
-                    // Only the lines in view are laid out: there are thousands.
-                    egui::ScrollArea::both()
-                        .max_height(260.0)
-                        .auto_shrink(false)
-                        .show_rows(ui, height, lines.len(), |ui, shown| {
-                            for line in &lines[shown] {
-                                ui.add(Label::new(egui::RichText::new(*line).small()).extend());
-                            }
-                        });
-                },
+            let made = Words(
+                "© 2026 Thanakorn Ruenayu เป็นผู้ออกแบบและพัฒนา",
+                "© 2026 Thanakorn Ruenayu, who designed and built it",
             );
+            ui.label(made.get());
+            ui.label("github.com/thanakorn-official");
+            let parts = Words(
+                "ซอฟต์แวร์ของผู้อื่นที่ใช้ในโปรแกรมนี้",
+                "Other people's software in this program",
+            );
+            ui.collapsing(parts.get(), |ui| {
+                let lines: Vec<&str> = LICENCES.lines().collect();
+                let height = ui.text_style_height(&egui::TextStyle::Small);
+                // Only the lines in view are laid out: there are thousands.
+                egui::ScrollArea::both()
+                    .max_height(260.0)
+                    .auto_shrink(false)
+                    .show_rows(ui, height, lines.len(), |ui, shown| {
+                        for line in &lines[shown] {
+                            ui.add(Label::new(egui::RichText::new(*line).small()).extend());
+                        }
+                    });
+            });
         });
     }
 
@@ -1330,51 +1594,69 @@ impl App {
         if self.shape != Shape::Window || !self.settings.shared_pcs() || multi_desk_is_set_up() {
             return;
         }
-        let shown = ui.horizontal_top(|ui| {
-            ui.set_max_width(ui.available_width() - 40.0);
-            ui.add(Label::new(MOVED).wrap());
+        let is_closed = show_message(ui, |ui| {
+            ui.add(Label::new(MOVED.get()).wrap());
         });
-        let corner = egui::pos2(ui.max_rect().right() - 28.0, shown.response.rect.top());
-        let place = egui::Rect::from_min_size(corner, egui::Vec2::splat(28.0));
-        if theme::close(ui, place, "ปิดข้อความนี้").clicked()
-            && let Err(e) = self.settings.forget_shared_pcs()
-        {
-            eprintln!("cannot save the settings: {e}");
+        if is_closed {
+            let saved = self.settings.forget_shared_pcs();
+            self.saved(saved);
         }
         ui.add_space(4.0);
-        if ui.button(GET_MULTI_DESK).clicked() {
+        if ui.button(GET_MULTI_DESK.get()).clicked() {
             unsafe { ShellExecuteW(None, w!("open"), MULTI_DESK, None, None, SW_SHOWNORMAL) };
         }
         ui.add_space(10.0);
     }
 
+    /// What to say while no device is listed.
+    fn show_none(&self, ui: &mut egui::Ui) {
+        let text = match self.fetching {
+            Some(percent) => say!(
+                "กำลังโหลด adb จาก Google ครั้งเดียว ({percent}%) ใช้คุยกับอุปกรณ์ผ่านสาย USB",
+                "Getting adb from Google, this once ({percent}%). It talks to devices over USB"
+            ),
+            None if self.scanned => NO_DEVICE.into(),
+            None => LOOKING.into(),
+        };
+        ui.horizontal_top(|ui| {
+            theme::stone(ui, Stone::Outline);
+            ui.add_space(2.0);
+            ui.vertical(|ui| {
+                let top = (theme::BUTTON - ui.text_style_height(&TextStyle::Body)) / 2.0;
+                ui.add_space(top);
+                ui.add(Label::new(theme::strong(&text)).wrap());
+                for (i, step) in HOW_TO.iter().enumerate() {
+                    ui.add_space(2.0);
+                    ui.horizontal_top(|ui| {
+                        ui.label(format!("{}.", i + 1));
+                        ui.add(Label::new(step.get()).wrap());
+                    });
+                }
+            });
+        });
+        ui.add_space(8.0);
+    }
+
     /// Returns what was pressed, and in the row of which device.
     fn show_devices(&mut self, ui: &mut egui::Ui, rows: &[Row]) -> Option<(Device, Action)> {
+        self.show_top(ui);
+        self.show_trouble(ui);
         self.show_moved(ui);
         if let Some(error) = &self.adb_error {
             theme::problem(ui, error);
             ui.add_space(8.0);
         } else if rows.is_empty() {
-            let text = match self.fetching {
-                Some(percent) => {
-                    &*format!("กำลังโหลด adb จาก Google ครั้งเดียว ({percent}%) ใช้คุยกับอุปกรณ์ผ่านสาย USB")
-                }
-                None if self.scanned => NO_DEVICE,
-                None => "กำลังค้นหาอุปกรณ์…",
-            };
-            ui.horizontal_top(|ui| {
-                theme::stone(ui, Stone::Outline);
-                ui.add_space(6.0);
-                ui.add(Label::new(text).wrap());
-            });
+            self.show_none(ui);
         }
         let clicked = show_rows(ui, rows, |row| self.view(row));
-        ui.add_space(8.0);
+        if self.active.iter().any(|a| a.how.alone) {
+            let why = Words(
+                "ไม่พบจอคอม จึงแสดงบนอุปกรณ์ให้เอง ต่อจอกลับมาแล้วจะหยุดเอง",
+                "The PC has no screen, so this began by itself. It stops when a screen is back",
+            );
+            theme::hint(ui, why.get());
+        }
         self.show_driver(ui, rows);
-        self.show_alone(ui);
-        self.show_keep_running(ui);
-        self.show_startup(ui);
-        self.show_about(ui);
         clicked
     }
 
@@ -1432,10 +1714,10 @@ impl App {
         let why_not = self.why_not(serial, mode);
         let is_ready = row.attached && row.device.state == DeviceState::Ready;
         let (status, button) = match phase {
-            Some(Phase::Fitting { .. }) => (FITTING.into(), "กำลังปรับ…"),
+            Some(Phase::Fitting { .. }) => (FITTING.into(), Words("กำลังปรับ…", "Fitting…")),
             Some(_) => {
                 let text = row.note.clone();
-                (text.unwrap_or_else(|| "กำลังหยุด…".into()), "กำลังหยุด…")
+                (text.unwrap_or_else(|| STOPPING.into()), STOPPING)
             }
             None if row.note.is_none() && is_ready && why_not.is_some() => {
                 (ONE_EXTENDS.into(), START)
@@ -1445,10 +1727,15 @@ impl App {
                 (status_text(&row.device, ended.as_ref()), START)
             }
         };
-        let explains = mode == ScreenMode::Main && phase.is_none() && is_ready;
+        let explains = phase.is_none() && is_ready;
+        let mut means = String::from(mode_words(mode).1);
+        if mode == ScreenMode::Main && self.settings.when_alone() && self.pc.has_driver {
+            means += &format!("\n{BY_ITSELF}");
+        }
         View {
             status,
-            bars: explains.then(|| MAIN_MEANS.into()),
+            live: false,
+            bars: explains.then_some(means),
             fit: None,
             mode,
             can_choose: phase.is_none(),
@@ -1491,6 +1778,7 @@ impl eframe::App for App {
             }
             self.fetching = None;
         }
+        self.watch_keys(ctx);
         if self.unseen > 0 {
             self.unseen -= 1;
             if self.shape == Shape::Hidden {
@@ -1536,6 +1824,7 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        theme::follow_contrast(ui.ctx());
         let active = self.active.iter().map(|a| &a.device);
         let waiting = self.waiting.iter().map(|resume| &resume.device);
         let rows = self.roster.rows(&active.chain(waiting).collect::<Vec<_>>());
@@ -1545,13 +1834,20 @@ impl eframe::App for App {
             let shown = egui::ScrollArea::vertical()
                 .auto_shrink(false)
                 .show(ui, |ui| {
-                    clicked = self.show_devices(ui, &rows);
+                    // The usual text wraps at the edge, and the bar for scrolling lies above it.
+                    match self.page {
+                        Page::Devices => clicked = self.show_devices(ui, &rows),
+                        Page::Settings => self.show_settings(ui, &rows),
+                    }
+                    if self.by_keyboard {
+                        theme::show_focus(ui);
+                    }
                 });
             self.height = shown.content_size.y + 2.0 * f32::from(MARGIN);
         });
         if let Shape::Card { icon, .. } = self.shape {
             let there = ui.ctx().content_rect().height();
-            if (there - self.height.clamp(120.0, CARD.y)).abs() > 1.0 {
+            if (there - self.card_size(ui.ctx(), icon).y).abs() > 1.0 {
                 self.place_card(ui.ctx(), icon);
             }
         }
@@ -1574,7 +1870,7 @@ fn show_rows(
         // Without an id of its own, a button would take over the press on the one that was in
         // its place before.
         let pressed = ui.push_id(&row.device.serial, |ui| {
-            show_row(ui, &readable(&row.device.model), &view)
+            show_row(ui, &readable(&row.device), &view)
         });
         if let Some(action) = pressed.inner {
             clicked = Some((row.device.clone(), action));
@@ -1586,70 +1882,110 @@ fn show_rows(
     clicked
 }
 
-/// Name, status, mode and button. Texts that are too long for the space between go below, over the whole
-/// width: Thai has no spaces between words, and a narrow column would break them anywhere.
+/// A message with an X. Returns whether that was pressed.
+fn show_message(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) -> bool {
+    const SIDE: f32 = 32.0;
+    let shown = ui.horizontal_top(|ui| {
+        show_column(ui, ui.available_width() - SIDE - 12.0, add);
+    });
+    let corner = egui::pos2(
+        ui.max_rect().right() - SIDE,
+        shown.response.rect.top() + 2.0,
+    );
+    let place = egui::Rect::from_min_size(corner, egui::Vec2::splat(SIDE));
+    theme::close(ui, place, DISMISS.get()).clicked()
+}
+
+fn text_width(ui: &egui::Ui, text: &str) -> f32 {
+    let font = TextStyle::Body.resolve(ui.style());
+    let color = egui::Color32::PLACEHOLDER;
+    let laid = ui.painter().layout_no_wrap(text.into(), font, color);
+    laid.size().x
+}
+
+/// Name with status below, modes and button. In a narrow window the modes get a line of their own. A status
+/// that is too long for the space also goes below, over the whole width: Thai has no spaces between words,
+/// and a narrow column would break them anywhere.
 fn show_row(ui: &mut egui::Ui, name: &str, view: &View) -> Option<Action> {
-    const BUTTON: egui::Vec2 = vec2(104.0, theme::BUTTON);
+    const BUTTON: egui::Vec2 = vec2(96.0, theme::BUTTON);
+    /// What a name needs beside the buttons.
+    const NAME: f32 = 170.0;
     let mut action = None;
     let mut below = false;
     let mut indent = 0.0;
-    ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-        // Puts the first line of text level with the middle of the button.
-        let top = (BUTTON.y - ui.text_style_height(&TextStyle::Body)).max(0.0) / 2.0;
+    let gap = ui.spacing().item_spacing.x;
+    let padding = 2.0 * ui.spacing().button_padding.x;
+    let modes = MODES.map(|(_, name, _)| text_width(ui, name.get()) + padding + gap);
+    let modes = modes.iter().sum::<f32>();
+    let all = ui.available_width() - theme::BUTTON - gap - BUTTON.x - gap;
+    let wide = modes + NAME <= all;
+    // From left to right, which is also the way of the keyboard: the name, the modes, the button.
+    ui.horizontal_top(|ui| {
         // This layout would put a button's own text at its top.
+        let top = (BUTTON.y - ui.text_style_height(&TextStyle::Button)).max(0.0) / 2.0;
         ui.spacing_mut().button_padding.y = top;
-        let button = if view.button == START && view.enabled {
-            theme::primary(ui, view.button)
+        let left = ui.cursor().left();
+        theme::stone(ui, view.stone());
+        indent = ui.cursor().left() - left;
+        // The last one takes up what rounding leaves.
+        let width = if wide && view.can_choose {
+            all - modes - 1.0
         } else {
-            Button::new(view.button)
+            all - 1.0
         };
-        if ui
-            .add_enabled(view.enabled, button.min_size(BUTTON))
-            .clicked()
-        {
-            action = Some(Action::StartOrStop);
-        }
-        if let Some(mode) = show_mode(ui, view, vec2(78.0, BUTTON.y), top) {
-            action = Some(Action::Choose(mode));
-        }
-        ui.with_layout(Layout::left_to_right(Align::TOP), |ui| {
-            let left = ui.cursor().left();
-            theme::stone(ui, view.stone());
-            ui.add_space(2.0);
-            indent = ui.cursor().left() - left;
-            // Narrower in a narrow window, which leaves room for the status.
-            let name_width = (ui.available_width() * 0.35).min(140.0);
-            show_column(ui, name_width, |ui| {
-                ui.add_space(top);
+        let dot = if view.live { 17.0 } else { 0.0 };
+        below = text_width(ui, &view.status) + dot > width;
+        show_column(ui, width, |ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.horizontal_wrapped(|ui| {
                 ui.add(Label::new(theme::strong(name)).wrap());
+                if !view.can_choose {
+                    let mode = mode_words(view.mode).0;
+                    let mode = egui::RichText::new(mode.get());
+                    ui.label(mode.color(theme::colours(ui).ink_2));
+                }
             });
-            let width = ui.available_width();
-            let font = TextStyle::Body.resolve(ui.style());
-            let status =
-                ui.painter()
-                    .layout_no_wrap(view.status.clone(), font, egui::Color32::PLACEHOLDER);
-            below = status.size().x > width;
             if !below {
-                show_column(ui, width, |ui| {
-                    ui.add_space(top);
-                    ui.add(Label::new(&view.status).wrap());
-                });
+                show_status(ui, view);
             }
         });
+        if wide
+            && view.can_choose
+            && let Some(mode) = show_modes(ui, name, view)
+        {
+            action = Some(Action::Choose(mode));
+        }
+        let text = view.button.get();
+        let button = if view.button == START && view.enabled {
+            theme::primary(ui, text)
+        } else {
+            Button::new(text)
+        };
+        let button = ui.add_enabled(view.enabled, button.min_size(BUTTON));
+        belongs_to(ui, &button, name);
+        if button.clicked() {
+            action = Some(Action::StartOrStop);
+        }
     });
+    if !wide && view.can_choose {
+        ui.add_space(4.0);
+        let modes = ui.horizontal_wrapped(|ui| show_modes(ui, name, view));
+        if let Some(mode) = modes.inner {
+            action = Some(Action::Choose(mode));
+        }
+    }
     if below || view.bars.is_some() || view.fit.is_some() {
         ui.horizontal_top(|ui| {
-            ui.add_space(indent);
+            ui.add_space(if wide { indent } else { 0.0 });
             show_column(ui, ui.available_width(), |ui| {
                 if below {
-                    ui.add(Label::new(&view.status).wrap());
+                    show_status(ui, view);
                 }
                 if let Some(bars) = &view.bars {
-                    let hint = egui::RichText::new(bars).color(theme::colours(ui).ink_2);
-                    ui.add(Label::new(hint).wrap());
+                    theme::hint(ui, bars);
                 }
                 if let Some(size) = view.fit
-                    && ui.button(FIT).clicked()
+                    && ui.button(FIT.get()).clicked()
                 {
                     action = Some(Action::Fit(size));
                 }
@@ -1659,24 +1995,35 @@ fn show_row(ui: &mut egui::Ui, name: &str, view: &View) -> Option<Action> {
     action
 }
 
-/// The choice of the mode, or only its name while that cannot change. Returns a new choice.
-/// To be called in a layout from right to left.
-fn show_mode(ui: &mut egui::Ui, view: &View, size: egui::Vec2, top: f32) -> Option<ScreenMode> {
+fn show_status(ui: &mut egui::Ui, view: &View) {
+    if !view.live {
+        ui.add(Label::new(&view.status).wrap());
+        return;
+    }
+    ui.horizontal(|ui| {
+        // Not as high as a line with a button.
+        ui.set_height(ui.text_style_height(&TextStyle::Body));
+        theme::live_dot(ui);
+        ui.label(&view.status).on_hover_text(FIGURES.get());
+    });
+}
+
+/// For those who hear the window: every row has the same buttons.
+fn belongs_to(ui: &egui::Ui, button: &egui::Response, name: &str) {
+    ui.ctx()
+        .accesskit_node_builder(button.id, |node| node.set_description(name));
+}
+
+/// The choice of the mode. Returns a new one.
+fn show_modes(ui: &mut egui::Ui, name: &str, view: &View) -> Option<ScreenMode> {
     let mut chosen = None;
-    if view.can_choose {
-        for (mode, name) in MODES.into_iter().rev() {
-            let button = Button::new(name).selected(mode == view.mode).min_size(size);
-            if ui.add(button).clicked() && mode != view.mode {
-                chosen = Some(mode);
-            }
+    for (mode, text, means) in MODES {
+        let button = Button::new(text.get()).selected(mode == view.mode);
+        let button = ui.add(button.min_size(vec2(0.0, theme::BUTTON)));
+        belongs_to(ui, &button, name);
+        if button.on_hover_text(means.get()).clicked() && mode != view.mode {
+            chosen = Some(mode);
         }
-    } else {
-        show_column(ui, size.x, |ui| {
-            ui.add_space(top);
-            for (_, name) in MODES.iter().filter(|(mode, _)| *mode == view.mode) {
-                ui.vertical_centered(|ui| ui.label(*name));
-            }
-        });
     }
     chosen
 }
@@ -1737,10 +2084,7 @@ mod tests {
     #[test]
     fn says_what_is_wrong_with_a_device() {
         let text = |state| status_text(&device("a", state), None);
-        assert_eq!(
-            text(DeviceState::Unauthorized),
-            "กดอนุญาต USB debugging บนหน้าจออุปกรณ์"
-        );
+        assert_eq!(text(DeviceState::Unauthorized), UNAUTHORIZED);
         assert_eq!(text(DeviceState::Offline), OFFLINE);
         assert_eq!(text(DeviceState::Ready), "พร้อม");
     }
@@ -1859,12 +2203,9 @@ mod tests {
             monitor: Some(true),
             has_driver,
         };
-        assert_eq!(alone_text(false, pc(false), None), None);
-        let text = |has_driver| alone_text(true, pc(has_driver), None).unwrap();
-        assert!(text(true).contains("เคยกดอนุญาต"));
-        assert!(text(false).contains("Parsec"));
-        let showing = alone_text(true, pc(true), Some("Tab_7")).unwrap();
-        assert!(showing.contains("แสดงบน Tab 7 ให้เอง"));
+        assert_eq!(alone_text(false, pc(false)), ALONE_MEANS);
+        assert_eq!(alone_text(true, pc(true)), ALONE_MEANS);
+        assert_eq!(alone_text(true, pc(false)), ALONE_NEEDS);
     }
 
     #[test]
@@ -1929,7 +2270,7 @@ mod tests {
     #[test]
     fn waiting_for_the_cable_can_be_stopped() {
         let view = waiting_view(&row("a", false, None), Extend);
-        assert_eq!((view.button, view.enabled), ("หยุด", true));
+        assert_eq!((view.button, view.enabled), (STOP, true));
         assert_eq!((view.mode, view.can_choose), (Extend, false));
         assert_eq!(view.status, UNPLUGGED);
         // Then the user has to do something else.
@@ -1938,7 +2279,7 @@ mod tests {
             ..row("a", true, None)
         };
         let view = waiting_view(&asks, Extend);
-        assert_eq!(view.status, "กดอนุญาต USB debugging บนหน้าจออุปกรณ์");
+        assert_eq!(view.status, UNAUTHORIZED);
         assert!(view.enabled);
     }
 
@@ -2002,7 +2343,7 @@ mod tests {
             FIGURES,
             remedy.map(|remedy| (remedy, true)),
         );
-        assert_eq!((view.button, view.enabled), ("หยุด", true));
+        assert_eq!((view.button, view.enabled), (STOP, true));
         assert_eq!((view.mode, view.can_choose), (ScreenMode::Extend, false));
         (view.bars, view.fit)
     }
@@ -2142,11 +2483,12 @@ mod tests {
     fn idle() -> View {
         View {
             status: "พร้อม".into(),
+            live: false,
             bars: None,
             fit: None,
             mode: ScreenMode::Mirror,
             can_choose: true,
-            button: "เริ่ม",
+            button: START,
             enabled: true,
         }
     }
@@ -2236,7 +2578,7 @@ mod tests {
             bars: Some(LONG.into()),
             fit: Some((1528, 720, 60)),
             can_choose: false,
-            button: "หยุด",
+            button: STOP,
             ..self::idle()
         };
         // The narrowest window and the first one, without their margins.
@@ -2319,6 +2661,54 @@ mod tests {
         // `a` is plugged in at that moment, and takes the place of `b`.
         let both = [row("a", true, None), row("b", true, None)];
         assert_eq!(click(&only_b, &both), None);
+    }
+
+    #[test]
+    fn a_device_without_a_name_is_called_new() {
+        let mut new = device("R5CT", DeviceState::Unauthorized);
+        new.model = "R5CT".into();
+        assert_eq!(readable(&new), "อุปกรณ์ใหม่ (R5CT)");
+        new.model = "Galaxy_Tab_S9".into();
+        assert_eq!(readable(&new), "Galaxy Tab S9");
+    }
+
+    /// At 200 % the first window is half as wide in points.
+    #[test]
+    fn a_narrow_window_keeps_every_button() {
+        for width in [320.0, 440.0] {
+            let found = buttons(idle, width);
+            assert_eq!(found.len(), 4, "{width}");
+            for (i, (place, name, action)) in found.iter().enumerate() {
+                assert!(place.left() >= 0.0 && place.right() <= width, "{name}");
+                assert!(place.height() >= 32.0, "{name} is {}", place.height());
+                assert!(action.is_some() || *name == "แสดงซ้ำ", "{name}");
+                for (other, ..) in &found[i + 1..] {
+                    assert!(!place.shrink(0.5).intersects(*other), "{name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_keyboard_goes_from_the_modes_to_the_button() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let rows = [row("a", true, None)];
+        show(&ctx, 680.0, vec![], &rows, |_| idle());
+        let mut places = Vec::new();
+        for _ in 0..4 {
+            let tab = |pressed| egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            };
+            show(&ctx, 680.0, vec![tab(true), tab(false)], &rows, |_| idle());
+            let focused = ctx.memory(|memory| memory.focused()).unwrap();
+            places.push(ctx.read_response(focused).unwrap().rect.left());
+        }
+        assert!(places.is_sorted_by(|a, b| a < b), "{places:?}");
     }
 
     #[test]

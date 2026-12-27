@@ -13,6 +13,9 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::say;
+use crate::words::Words;
+
 const PACKAGE: &str = "dev.castnoah.app";
 const TIMEOUT: Duration = Duration::from_secs(10);
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(60);
@@ -44,18 +47,24 @@ pub enum AdbError {
 impl fmt::Display for AdbError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            AdbError::NotFound => {
-                f.write_str("ไม่พบโปรแกรม adb: เปิด Cast ตอนที่ต่อเน็ต แล้วโปรแกรมจะโหลดให้เอง")
-            }
-            AdbError::InstallBlocked => f.write_str(
+            AdbError::NotFound => Words(
+                "ไม่พบโปรแกรม adb: เปิด Cast ตอนที่ต่อเน็ต แล้วโปรแกรมจะโหลดให้เอง",
+                "The adb program is missing: open Cast while online, and it downloads it by itself",
+            )
+            .fmt(f),
+            AdbError::InstallBlocked => Words(
                 "อุปกรณ์ไม่ยอมให้ติดตั้งแอป: กดอนุญาตบนหน้าจออุปกรณ์ แล้วลองอีกครั้ง \
                  (บางรุ่นต้องเปิด \"ติดตั้งผ่าน USB\" ในตัวเลือกสำหรับนักพัฒนาก่อน)",
-            ),
-            AdbError::NotOnUsb(serial) => write!(
-                f,
+                "The device refused the app: allow it on its screen and try again \
+                 (some models first need \"Install via USB\" turned on in Developer options)",
+            )
+            .fmt(f),
+            AdbError::NotOnUsb(serial) => f.write_str(&say!(
                 "ไม่พบอุปกรณ์ {serial} ที่สาย USB: Cast ส่งภาพผ่านสาย USB เท่านั้น \
-                 ใช้กับอุปกรณ์ที่ต่อ adb ผ่านเครือข่ายหรืออีมูเลเตอร์ไม่ได้ เสียบสาย USB แล้วลองอีกครั้ง"
-            ),
+                 ใช้กับอุปกรณ์ที่ต่อ adb ผ่านเครือข่ายหรืออีมูเลเตอร์ไม่ได้ เสียบสาย USB แล้วลองอีกครั้ง",
+                "Device {serial} is not on a USB cable: Cast only sends the picture over USB, \
+                 not to devices linked over the network or to emulators. Plug in the cable and try again"
+            )),
             AdbError::Failed(message) => f.write_str(message),
         }
     }
@@ -254,7 +263,7 @@ struct Output {
 
 impl Output {
     /// An error carrying `what` and the end of what the command printed.
-    fn failure(&self, what: &str) -> AdbError {
+    fn failure(&self, what: Words) -> AdbError {
         let all = format!("{}\n{}", self.stdout.trim(), self.stderr.trim());
         let all = all.trim();
         let start = all.char_indices().rev().nth(299).map_or(0, |(i, _)| i);
@@ -266,7 +275,7 @@ fn checked(out: Output) -> Result<Output, AdbError> {
     if out.success {
         Ok(out)
     } else {
-        Err(out.failure("สั่ง adb ไม่สำเร็จ"))
+        Err(out.failure(Words("สั่ง adb ไม่สำเร็จ", "adb failed")))
     }
 }
 
@@ -277,7 +286,7 @@ fn check_install(out: &Output) -> Result<(), AdbError> {
     } else if out.success && printed("Success") {
         Ok(())
     } else {
-        Err(out.failure("ติดตั้งแอปไม่สำเร็จ"))
+        Err(out.failure(Words("ติดตั้งแอปไม่สำเร็จ", "Installing the app failed")))
     }
 }
 
@@ -287,7 +296,10 @@ fn check_launch(out: &Output) -> Result<(), AdbError> {
     if out.success && !lines.any(|line| line.starts_with("Error")) {
         Ok(())
     } else {
-        Err(out.failure("เปิดแอปบนอุปกรณ์ไม่สำเร็จ"))
+        Err(out.failure(Words(
+            "เปิดแอปบนอุปกรณ์ไม่สำเร็จ",
+            "Opening the app on the device failed",
+        )))
     }
 }
 
@@ -303,7 +315,10 @@ fn run<S: AsRef<OsStr>>(program: &Path, args: &[S], timeout: Duration) -> Result
 
     let cannot_run = |error: std::io::Error| match error.kind() {
         std::io::ErrorKind::NotFound => AdbError::NotFound,
-        _ => AdbError::Failed(format!("เรียกใช้ adb ไม่ได้: {error}")),
+        _ => AdbError::Failed(say!(
+            "เรียกใช้ adb ไม่ได้: {error}",
+            "adb cannot be run: {error}"
+        )),
     };
     let mut child = Command::new(program)
         .args(args)
@@ -344,8 +359,9 @@ fn run<S: AsRef<OsStr>>(program: &Path, args: &[S], timeout: Duration) -> Result
             // Both fail only if the process has just exited by itself.
             let _ = child.kill();
             let _ = child.wait();
-            return Err(AdbError::Failed(format!(
+            return Err(AdbError::Failed(say!(
                 "adb ไม่ตอบภายใน {} วินาที",
+                "adb did not answer within {} seconds",
                 timeout.as_secs()
             )));
         }

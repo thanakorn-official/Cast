@@ -13,6 +13,8 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
+use castnoah_host::words::Words;
+
 use crate::together;
 
 /// The installer looks for this name, and closes the program by closing the window.
@@ -26,6 +28,7 @@ const LOOK_EVERY: u32 = 1000;
 const ID: u32 = 1;
 const MENU_OPEN: usize = 1;
 const MENU_QUIT: usize = 2;
+pub const OPEN_WINDOW: Words = Words("เปิดหน้าต่าง", "Open the window");
 const CREDIT: &str = concat!(
     "Cast ",
     env!("CARGO_PKG_VERSION"),
@@ -365,8 +368,18 @@ unsafe extern "system" fn on_message(
 fn show_menu(window: HWND) {
     let chosen = unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
-        _ = AppendMenuW(menu, MF_STRING, MENU_OPEN, &HSTRING::from("เปิดหน้าต่าง"));
-        _ = AppendMenuW(menu, MF_STRING, MENU_QUIT, &HSTRING::from("ออก"));
+        _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            MENU_OPEN,
+            &HSTRING::from(OPEN_WINDOW.get()),
+        );
+        _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            MENU_QUIT,
+            &HSTRING::from(Words("ออก", "Quit").get()),
+        );
         _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &HSTRING::from(CREDIT));
         let mut mouse = POINT::default();

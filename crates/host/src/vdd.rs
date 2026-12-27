@@ -24,6 +24,8 @@ use windows::core::{GUID, HSTRING};
 use crate::capture;
 use crate::displays::{self, Arrangement, Display, Mode, Target, Turn, attached, best_mode};
 use crate::patience::Patience;
+use crate::say;
+use crate::words::Words;
 
 const INTERFACE: GUID = GUID::from_u128(0x00b41627_04c4_429e_a26e_0265cf50c8fa);
 const HARDWARE_ID: &str = r"Root\Parsec\VDA";
@@ -70,13 +72,26 @@ const RESTART_TIMEOUT: Duration = Duration::from_secs(8);
 /// Between attempts at such a step. Each one asks the whole system.
 const RESTART_INTERVAL: Duration = Duration::from_millis(400);
 
-pub(crate) const GONE: &str = "จอเสริมหายไป (ถูกปิดใน Windows หรือไดรเวอร์เอาออก) กด \"เริ่ม\" อีกครั้ง";
-const NOT_EXTENDED: &str =
-    "Windows ไม่ยอมขยายหน้าจอไปที่จอเสริม ถ้าล็อกหน้าจออยู่ให้ปลดล็อก แล้วกด \"เริ่ม\" อีกครั้ง";
-const NOT_ALL_ON: &str =
-    "จอจริงบางจอปิดอยู่หรือแสดงภาพซ้ำกัน กด Win+P แล้วเลือก \"ขยาย\" จากนั้นกด \"เริ่ม\" อีกครั้ง";
-const NOT_SOLE: &str = "Windows ไม่ยอมให้อุปกรณ์เป็นจอเดียวของคอม กด \"เริ่ม\" อีกครั้ง หรือใช้แบบจอเสริมแทน";
-const NOT_FITTED: &str = "ตั้งขนาดจอเสริมไม่ได้ กด \"เริ่ม\" อีกครั้ง";
+pub(crate) const GONE: Words = Words(
+    "จอเสริมหายไป (ถูกปิดใน Windows หรือไดรเวอร์เอาออก) กด \"เริ่ม\" อีกครั้ง",
+    "The extra screen is gone (switched off in Windows, or removed by the driver). Press \"Start\" again",
+);
+const NOT_EXTENDED: Words = Words(
+    "Windows ไม่ยอมขยายหน้าจอไปที่จอเสริม ถ้าล็อกหน้าจออยู่ให้ปลดล็อก แล้วกด \"เริ่ม\" อีกครั้ง",
+    "Windows did not extend the desktop to the extra screen. If the PC is locked, unlock it, then press \"Start\" again",
+);
+const NOT_ALL_ON: Words = Words(
+    "จอจริงบางจอปิดอยู่หรือแสดงภาพซ้ำกัน กด Win+P แล้วเลือก \"ขยาย\" จากนั้นกด \"เริ่ม\" อีกครั้ง",
+    "Some of the PC's screens are off or show the same picture. Press Win+P, choose \"Extend\", then press \"Start\" again",
+);
+const NOT_SOLE: Words = Words(
+    "Windows ไม่ยอมให้อุปกรณ์เป็นจอเดียวของคอม กด \"เริ่ม\" อีกครั้ง หรือใช้แบบจอเสริมแทน",
+    "Windows did not let the device be the PC's only screen. Press \"Start\" again, or use it as an extra screen instead",
+);
+const NOT_FITTED: Words = Words(
+    "ตั้งขนาดจอเสริมไม่ได้ กด \"เริ่ม\" อีกครั้ง",
+    "The size of the extra screen could not be set. Press \"Start\" again",
+);
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum VddError {
@@ -87,15 +102,19 @@ pub enum VddError {
 impl fmt::Display for VddError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            VddError::NotInstalled => f.write_str(
+            VddError::NotInstalled => Words(
                 "จอเสริมต้องใช้ไดรเวอร์ Parsec Virtual Display Driver กด \"ติดตั้งไดรเวอร์\" ในหน้าต่าง Cast",
-            ),
-            VddError::NotWorking(reason) => write!(
-                f,
+                "An extra screen needs the Parsec Virtual Display Driver. Press \"Install the driver\" in Cast's window",
+            )
+            .fmt(f),
+            VddError::NotWorking(reason) => f.write_str(&say!(
                 "ไดรเวอร์จอเสมือน Parsec ไม่ทำงาน ({reason}) \
                 รีสตาร์ตคอม (เลือก Restart ไม่ใช่ปิดแล้วเปิด) แล้วลองอีกครั้ง \
-                ถ้ายังไม่ได้ให้ติดตั้งไดรเวอร์ใหม่ หรือใช้แบบแสดงซ้ำจอหลักแทน"
-            ),
+                ถ้ายังไม่ได้ให้ติดตั้งไดรเวอร์ใหม่ หรือใช้แบบแสดงซ้ำจอหลักแทน",
+                "The Parsec display driver does not work ({reason}). \
+                Restart the PC (choose Restart, not off and on) and try again. \
+                If that does not help, install the driver again, or duplicate the main screen instead"
+            )),
         }
     }
 }
@@ -274,7 +293,11 @@ impl VirtualDisplay {
             self.patience.sleep(CHECK_INTERVAL)?;
         }
         match (self.target, refusal) {
-            (None, _) => Err(not_working("สั่งเพิ่มจอแล้ว แต่จอไม่ขึ้น").into()),
+            (None, _) => Err(not_working(Words(
+                "สั่งเพิ่มจอแล้ว แต่จอไม่ขึ้น",
+                "it was told to add a screen, but none appeared",
+            ))
+            .into()),
             (_, Some(e)) => Err(e),
             _ => bail!(NOT_EXTENDED),
         }
@@ -538,9 +561,10 @@ fn own_display(
 ) -> Result<Option<Target>, VddError> {
     let own = connected.iter().find(|target| has_number(target, index));
     match own {
-        Some(target) if others.contains(target) => {
-            Err(not_working("เลขจอจากไดรเวอร์ไม่ตรงกับจอใน Windows"))
-        }
+        Some(target) if others.contains(target) => Err(not_working(Words(
+            "เลขจอจากไดรเวอร์ไม่ตรงกับจอใน Windows",
+            "its number for the screen is not the one in Windows",
+        ))),
         own => Ok(own.copied()),
     }
 }
@@ -640,7 +664,10 @@ impl Driver {
     fn open(interface: &GUID, hardware_id: &str) -> Result<Driver, VddError> {
         let Some(path) = interface_path(interface) else {
             return Err(match installed_problem(hardware_id) {
-                Some(problem) => not_working(format!("Windows แจ้งรหัส {problem}")),
+                Some(problem) => not_working(say!(
+                    "Windows แจ้งรหัส {problem}",
+                    "Windows reports code {problem}"
+                )),
                 None => VddError::NotInstalled,
             });
         };
