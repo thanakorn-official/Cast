@@ -689,7 +689,8 @@ mod tests {
         let key = Key::random().unwrap();
         let (a, seen_by_a) = start(A, &key, 0, &[]);
         let (b, seen_by_b) = start(B, &key, 0, &[a.port()]);
-        (next(&seen_by_a), next(&seen_by_b));
+        next(&seen_by_a);
+        next(&seen_by_b);
         until_visits(&a, B);
         until_visits(&b, A);
         hears_an_echo(a.visit(B, Place::Screen).unwrap());
@@ -714,7 +715,8 @@ mod tests {
         let key = Key::random().unwrap();
         let (a, seen_by_a) = start(A, &key, 0, &[]);
         let (b, seen_by_b) = start(B, &key, 0, &[a.port()]);
-        (next(&seen_by_a), next(&seen_by_b));
+        next(&seen_by_a);
+        next(&seen_by_b);
         until_visits(&a, B);
         until_visits(&b, A);
         // Nobody listens there, as if something kept the connection away.
