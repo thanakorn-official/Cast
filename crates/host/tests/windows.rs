@@ -8,7 +8,7 @@ use std::thread;
 use std::time::Duration;
 
 use castnoah_host::session::{ScreenMode, Session, SessionState};
-use castnoah_host::sign::Sign;
+use castnoah_host::sign::{Says, Sign};
 use castnoah_host::watch::Watch;
 use castnoah_share::wire::Closed;
 
@@ -56,7 +56,20 @@ fn a_window_says_why_there_is_nothing_to_see() {
 #[test]
 #[ignore = "opens a window"]
 fn a_sign_says_who_looks() {
-    let sign = Sign::put_up(&["PC-TWO".into()], || {}).unwrap();
+    let sign = Sign::put_up(Says::who_looks(&["PC-TWO".into()]), |_| {}).unwrap();
+    thread::sleep(seconds());
+    drop(sign);
+}
+
+#[test]
+#[ignore = "opens a window"]
+fn a_sign_warns() {
+    let says = Says {
+        text: "เมาส์จาก PC-TWO ใช้กับโปรแกรมนี้ไม่ได้ เพราะเปิดแบบผู้ดูแลระบบ".into(),
+        button: Some("ให้สิทธิ์ Cast"),
+        warns: true,
+    };
+    let sign = Sign::put_up(says, |_| {}).unwrap();
     thread::sleep(seconds());
     drop(sign);
 }

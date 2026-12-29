@@ -11,6 +11,7 @@ mod admin;
 mod alone;
 mod guests;
 mod instance;
+mod kept;
 mod pcs;
 mod pcs_page;
 mod probe;

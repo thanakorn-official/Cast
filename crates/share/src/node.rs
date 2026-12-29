@@ -21,6 +21,10 @@ pub trait Desk: Send + 'static {
     fn farewell(&mut self);
     /// The edge that the pointer was pushed against, if it was.
     fn step(&mut self, dx: i32, dy: i32) -> Option<Edge>;
+    /// Whether Windows left the pointer where it was, because of the program in front.
+    fn keeps_pointer(&mut self) -> bool;
+    /// Whether that program gets nothing that is pressed.
+    fn keeps_keys(&mut self) -> bool;
     fn button(&mut self, button: u8, down: bool);
     fn wheel(&mut self, sideways: bool, delta: i16);
     fn press(&mut self, key: Key, down: bool);
@@ -47,6 +51,9 @@ pub enum News {
     Phones(Id, Vec<Phone>),
     /// Another PC, which may do that, presses the button of a device here.
     Tap { serial: String, start: bool },
+    /// Windows keeps the mouse and keyboard from a program that was opened as administrator: those of this PC
+    /// from one on that PC, or those of that PC from one here.
+    Kept { there: bool, id: Id },
 }
 
 type Listener = Arc<dyn Fn(News) + Send + Sync>;
@@ -222,15 +229,31 @@ fn work(
             Act::Step(dx, dy) => {
                 if let Some(edge) = desk.step(dx.into(), dy.into()) {
                     handle.with(|steer| steer.pushed_by_guest(edge));
+                } else if desk.keeps_pointer() {
+                    handle.with(Steer::kept_from_guest);
                 }
             }
-            Act::Button(button, down) => desk.button(button, down),
+            Act::Button(button, down) => {
+                desk.button(button, down);
+                hears(&mut desk, handle, down);
+            }
             Act::Wheel(sideways, delta) => desk.wheel(sideways, delta),
-            Act::Press(key, down) => desk.press(key, down),
+            Act::Press(key, down) => {
+                desk.press(key, down);
+                hears(&mut desk, handle, down);
+            }
             Act::ShareText(to) => _ = texts.send(Text::Share(to)),
             Act::TakeText(from, text) => _ = texts.send(Text::Take(from, text)),
+            Act::Kept { there, id } => listener(News::Kept { there, id }),
             Act::Changed => listener(News::Changed),
         }
+    }
+}
+
+/// Without this, somebody would type and nothing would tell them why nothing comes.
+fn hears(desk: &mut impl Desk, handle: &Handle, down: bool) {
+    if down && desk.keeps_keys() {
+        handle.with(Steer::unheard);
     }
 }
 
@@ -321,6 +344,13 @@ pub(crate) mod tests {
             self.at = at;
             self.tell(Did::At(at));
             edge
+        }
+        /// As if a program opened as administrator were in front once the pointer is that far down.
+        fn keeps_pointer(&mut self) -> bool {
+            self.at.1 > 400
+        }
+        fn keeps_keys(&mut self) -> bool {
+            self.keeps_pointer()
         }
         fn button(&mut self, button: u8, down: bool) {
             self.tell(Did::Button(button, down));
@@ -457,6 +487,16 @@ pub(crate) mod tests {
         assert_eq!(next(&seen_by_b), Did::Farewell);
         // B copied nothing since, so nothing comes back.
         assert!(seen_by_a.recv_timeout(Duration::from_millis(300)).is_err());
+
+        // A program there that Windows protects is in front.
+        a.handle().with(|steer| steer.moved(3, 0, Some(half)));
+        a.handle().with(|steer| steer.moved(0, 200, None));
+        assert_eq!(next(&seen_by_a), Did::Hide);
+        assert_eq!(next(&seen_by_a), Did::Show(Some(returns)));
+        let seen = [(); 3].map(|()| next(&seen_by_b));
+        assert_eq!(seen[0], Did::Welcome(comes_in));
+        assert_eq!(seen[2], Did::Farewell);
+        assert_eq!((a.view().there, b.view().guest), (None, None));
 
         // The other PC is switched off while the pointer is on it.
         a.handle().with(|steer| steer.moved(3, 0, Some(half)));
