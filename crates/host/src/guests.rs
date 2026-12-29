@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use anyhow::bail;
 use castnoah_host::say;
 use castnoah_host::session::{ScreenMode, Session, SessionState};
-use castnoah_host::sign::Sign;
+use castnoah_host::sign::{Says, Sign};
 use castnoah_share::wire::{Id, Rights};
 use eframe::egui;
 
@@ -166,7 +166,7 @@ impl Guests {
             return;
         }
         let (stop, ctx) = (self.stop.clone(), ctx.clone());
-        let sign = Sign::put_up(&names, move || {
+        let sign = Sign::put_up(Says::who_looks(&names), move |_| {
             _ = stop.send(());
             ctx.request_repaint();
         });
@@ -179,6 +179,13 @@ impl Guests {
 
     pub fn names(&self) -> Vec<String> {
         self.here.iter().map(|guest| guest.name.clone()).collect()
+    }
+
+    /// The first of those that may use the mouse here.
+    pub fn who_steers(&self) -> Option<&str> {
+        let mut here = self.here.iter();
+        let guest = here.find(|guest| guest.may_steer.load(SeqCst));
+        guest.map(|guest| guest.name.as_str())
     }
 
     /// Whether one of them has a virtual display.

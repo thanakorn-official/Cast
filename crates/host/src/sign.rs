@@ -1,4 +1,5 @@
-//! Says on the screen who looks at it from another PC, with a button that ends it.
+//! Says something on the screen, above all windows: who looks at it from another PC, or why the mouse of one does
+//! not work here. With a button that does something about it.
 
 use std::cell::RefCell;
 use std::sync::mpsc::{Sender, channel};
@@ -26,8 +27,12 @@ const GROUND: COLORREF = rgb(0x252327);
 const INK: COLORREF = rgb(0xf0eef0);
 /// The dot, for something that is on right now.
 const LIVE: COLORREF = rgb(0xff9c93);
-const BUTTON: COLORREF = rgb(0x4a2b2b);
-const PRESSED: COLORREF = rgb(0x6b3a38);
+const STOPS: [COLORREF; 2] = [rgb(0x4a2b2b), rgb(0x6b3a38)];
+/// For something that does not work.
+const WARNS: COLORREF = rgb(0xf0c36a);
+const HELPS: [COLORREF; 2] = [rgb(0x2f4a75), rgb(0x3f6098)];
+/// The X stands on the ground itself until it is pressed.
+const CLOSES: [COLORREF; 2] = [GROUND, rgb(0x3d3a40)];
 
 /// Lengths at 96 dots per inch.
 const HEIGHT: i32 = 44;
@@ -35,11 +40,38 @@ const MARGIN: i32 = 12;
 const DOT: i32 = 10;
 const FROM_THE_TOP: i32 = 12;
 
-const STOP: u16 = 1;
+const MAIN: u16 = 1;
+const CLOSE: u16 = 2;
 
 const fn rgb(value: u32) -> COLORREF {
     let [_, r, g, b] = value.to_be_bytes();
     COLORREF(u32::from_le_bytes([r, g, b, 0]))
+}
+
+/// What is on it.
+pub struct Says {
+    pub text: String,
+    /// What the button is called, if there is one.
+    pub button: Option<&'static str>,
+    /// A warning, which can be closed. The others last as long as what they are about.
+    pub warns: bool,
+}
+
+impl Says {
+    pub fn who_looks(names: &[String]) -> Says {
+        let names = names.join(", ");
+        Says {
+            text: say!("{} กำลังดูจอนี้", "{} is looking at this screen", names),
+            button: Some(Words("หยุด", "Stop").get()),
+            warns: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pressed {
+    Main,
+    Close,
 }
 
 /// The sign, until it is dropped.
@@ -49,11 +81,10 @@ pub struct Sign {
 }
 
 impl Sign {
-    /// `stop` is called on another thread, each time that the button is pressed.
-    pub fn put_up(names: &[String], stop: impl Fn() + Send + 'static) -> anyhow::Result<Sign> {
-        let text = text(names);
+    /// `pressed` is called on another thread, each time that a button is pressed.
+    pub fn put_up(says: Says, pressed: impl Fn(Pressed) + Send + 'static) -> anyhow::Result<Sign> {
         let (ready, is_up) = channel();
-        let thread = thread::spawn(move || run(text, Box::new(stop), &ready));
+        let thread = thread::spawn(move || run(says, Box::new(pressed), &ready));
         let window = is_up.recv().context("the sign did not open")??;
         Ok(Sign {
             window,
@@ -72,17 +103,21 @@ impl Drop for Sign {
     }
 }
 
-fn text(names: &[String]) -> String {
-    let names = names.join(", ");
-    say!("{} กำลังดูจอนี้", "{} is looking at this screen", names)
+struct Button {
+    window: HWND,
+    id: u16,
+    label: Vec<u16>,
+    colours: [COLORREF; 2],
 }
 
 struct Board {
     window: HWND,
-    button: HWND,
+    /// From left to right.
+    buttons: Vec<Button>,
     text: Vec<u16>,
+    dot: COLORREF,
     font: HFONT,
-    stop: Box<dyn Fn()>,
+    pressed: Box<dyn Fn(Pressed)>,
 }
 
 thread_local! {
@@ -93,15 +128,16 @@ fn with_board<T>(work: impl FnOnce(&mut Board) -> T) -> Option<T> {
     BOARD.with(|board| board.try_borrow_mut().ok()?.as_mut().map(work))
 }
 
-fn run(text: String, stop: Box<dyn Fn()>, ready: &Sender<anyhow::Result<isize>>) {
-    match create(&text) {
-        Ok((window, button)) => {
+fn run(says: Says, pressed: Box<dyn Fn(Pressed)>, ready: &Sender<anyhow::Result<isize>>) {
+    match create(&says) {
+        Ok((window, buttons)) => {
             let mut board = Board {
                 window,
-                button,
-                text: text.encode_utf16().collect(),
+                buttons,
+                text: says.text.encode_utf16().collect(),
+                dot: if says.warns { WARNS } else { LIVE },
                 font: HFONT::default(),
-                stop,
+                pressed,
             };
             board.fit(true);
             BOARD.set(Some(board));
@@ -125,7 +161,7 @@ fn run(text: String, stop: Box<dyn Fn()>, ready: &Sender<anyhow::Result<isize>>)
     }
 }
 
-fn create(text: &str) -> anyhow::Result<(HWND, HWND)> {
+fn create(says: &Says) -> anyhow::Result<(HWND, Vec<Button>)> {
     unsafe {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let module: HINSTANCE = GetModuleHandleW(None)?.into();
@@ -142,7 +178,7 @@ fn create(text: &str) -> anyhow::Result<(HWND, HWND)> {
             // It takes no keys away from what the user is doing. Cast's own window can end it too.
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             class.lpszClassName,
-            &HSTRING::from(text),
+            &HSTRING::from(&says.text),
             WS_POPUP | WS_CLIPCHILDREN,
             0,
             0,
@@ -162,21 +198,34 @@ fn create(text: &str) -> anyhow::Result<(HWND, HWND)> {
             value,
             size_of_val(&corners) as u32,
         );
-        let button = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            w!("BUTTON"),
-            &HSTRING::from(Words("หยุด", "Stop").get()),
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_OWNERDRAW as u32),
-            0,
-            0,
-            0,
-            0,
-            Some(window),
-            Some(HMENU(STOP as _)),
-            Some(module),
-            None,
-        )?;
-        Ok((window, button))
+        let colours = if says.warns { HELPS } else { STOPS };
+        let main = says.button.map(|label| (MAIN, label, label, colours));
+        let name = Words("ปิดข้อความนี้", "Close this message").get();
+        let close = says.warns.then_some((CLOSE, name, "✕", CLOSES));
+        let mut buttons = Vec::new();
+        for (id, name, label, colours) in main.into_iter().chain(close) {
+            let button = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("BUTTON"),
+                &HSTRING::from(name),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_OWNERDRAW as u32),
+                0,
+                0,
+                0,
+                0,
+                Some(window),
+                Some(HMENU(id as _)),
+                Some(module),
+                None,
+            )?;
+            buttons.push(Button {
+                window: button,
+                id,
+                label: label.encode_utf16().collect(),
+                colours,
+            });
+        }
+        Ok((window, buttons))
     }
 }
 
@@ -196,9 +245,12 @@ impl Board {
             let old = std::mem::replace(&mut self.font, CreateFontIndirectW(&font));
             _ = DeleteObject(old.into());
             let screen = GetSystemMetrics(SM_CXSCREEN);
-            let label = Words("หยุด", "Stop").get().encode_utf16().collect();
-            let button = self.width_of(label) + px(MARGIN * 2);
-            let beside = px(MARGIN * 4 + DOT) + button;
+            let gap = px(6);
+            let widths = self.buttons.iter();
+            let widths = widths.map(|button| self.width_of(button.label.clone()) + px(MARGIN * 2));
+            let widths: Vec<i32> = widths.collect();
+            let all: i32 = widths.iter().map(|width| width + gap).sum();
+            let beside = px(MARGIN * 3 + DOT) + all;
             let most = (screen - px(MARGIN * 2) - beside).max(0);
             let width = self.width_of(self.text.clone()).min(most) + beside;
             let height = px(HEIGHT);
@@ -209,9 +261,11 @@ impl Board {
             let at = ((screen - width) / 2, px(FROM_THE_TOP));
             let top = Some(HWND_TOPMOST);
             _ = SetWindowPos(self.window, top, at.0, at.1, width, height, how);
-            let inset = px(6);
-            let left = width - inset - button;
-            _ = MoveWindow(self.button, left, inset, button, height - inset * 2, true);
+            let mut left = width - all;
+            for (button, width) in self.buttons.iter().zip(widths) {
+                _ = MoveWindow(button.window, left, gap, width, height - gap * 2, true);
+                left += width + gap;
+            }
             _ = InvalidateRect(Some(self.window), None, true);
         }
     }
@@ -238,26 +292,31 @@ impl Board {
             fill(dc, &area, GROUND);
             let middle = area.bottom / 2;
             let (left, dot) = (px(MARGIN), px(DOT));
-            let brush = CreateSolidBrush(LIVE);
+            let brush = CreateSolidBrush(self.dot);
             let before = SelectObject(dc, brush.into());
             let pen = SelectObject(dc, GetStockObject(NULL_PEN));
             _ = Ellipse(dc, left, middle - dot / 2, left + dot, middle + dot / 2);
             SelectObject(dc, pen);
             SelectObject(dc, before);
             _ = DeleteObject(brush.into());
-            let mut button = RECT::default();
-            _ = GetWindowRect(self.button, &mut button);
             area.left = left + dot + px(MARGIN);
-            area.right -= button.right - button.left + px(MARGIN);
+            for button in &self.buttons {
+                let mut place = RECT::default();
+                _ = GetWindowRect(button.window, &mut place);
+                area.right -= place.right - place.left + px(6);
+            }
+            area.right -= px(MARGIN) / 2;
             write(dc, self.font, &mut self.text, area, DT_LEFT);
         }
     }
 
     fn paint_button(&self, item: &DRAWITEMSTRUCT) {
+        let found = self.buttons.iter().find(|b| u32::from(b.id) == item.CtlID);
+        let Some(button) = found else { return };
         let is_pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
-        let ground = if is_pressed { PRESSED } else { BUTTON };
+        let ground = button.colours[usize::from(is_pressed)];
         fill(item.hDC, &item.rcItem, ground);
-        let mut label: Vec<u16> = Words("หยุด", "Stop").get().encode_utf16().collect();
+        let mut label = button.label.clone();
         write(item.hDC, self.font, &mut label, item.rcItem, DT_CENTER);
     }
 }
@@ -303,8 +362,13 @@ extern "system" fn on_message(window: HWND, message: u32, w: WPARAM, l: LPARAM) 
             with_board(|board| board.paint_button(item));
             return LRESULT(1);
         }
-        WM_COMMAND if w.0 as u16 == STOP => {
-            with_board(|board| (board.stop)());
+        WM_COMMAND if [MAIN, CLOSE].contains(&(w.0 as u16)) => {
+            let pressed = if w.0 as u16 == MAIN {
+                Pressed::Main
+            } else {
+                Pressed::Close
+            };
+            with_board(|board| (board.pressed)(pressed));
             return LRESULT(0);
         }
         // Another screen may be the primary one now, or the old place be gone.

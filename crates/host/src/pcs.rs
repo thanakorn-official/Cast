@@ -322,6 +322,8 @@ pub enum Event {
     },
     /// It presses the button of a device here.
     Tap { serial: String, start: bool },
+    /// Windows keeps its mouse and keyboard from the program in front here, or ours from the one there.
+    Kept { name: String, there: bool },
 }
 
 enum Order {
@@ -665,6 +667,10 @@ impl Shared {
                 (self.changed)();
             }
             News::Tap { serial, start } => self.tell(Event::Tap { serial, start }),
+            News::Kept { there, id } => {
+                let name = self.name_of(id);
+                self.tell(Event::Kept { name, there });
+            }
         }
     }
 

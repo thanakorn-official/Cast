@@ -16,6 +16,7 @@ use windows::Win32::Foundation::HWND;
 
 use crate::admin;
 use crate::guests::{Guests, Screens};
+use crate::kept::Kept;
 use crate::pcs::{self, Answer, Event, Pc, Pcs, Problem, Shown};
 use crate::theme::{self, Stone};
 use crate::ui::{START, STOP, belongs_to, find_window, show_column, show_message};
@@ -233,6 +234,7 @@ pub struct Others {
     pcs: Pcs,
     events: Receiver<Event>,
     guests: Guests,
+    kept: Kept,
     /// The windows with their screens, and whether each lets this PC use its mouse there.
     watches: HashMap<Id, (Watch, Arc<AtomicBool>)>,
     trouble: Option<Words>,
@@ -263,6 +265,7 @@ impl Others {
             local,
             events,
             guests: Guests::default(),
+            kept: Kept::default(),
             watches: HashMap::new(),
             trouble: None,
             typed_key: String::new(),
@@ -285,8 +288,10 @@ impl Others {
                     (self.guests).welcome(id, name, stream, screens, &pc, ctx);
                 }
                 Event::Tap { serial, start } => taps.push((serial, start)),
+                Event::Kept { name, there } => self.kept.say(&name, there, ctx),
             }
         }
+        self.kept.watch(self.guests.who_steers(), ctx);
         let pcs = &self.pcs;
         for id in self.guests.watch(screens, |id| pcs.allowed(id), ctx) {
             pcs.send_away(id);
@@ -325,6 +330,7 @@ impl Others {
 
     pub fn end(&mut self, ctx: &egui::Context) {
         self.guests.end_all(ctx);
+        self.kept = Kept::default();
         self.watches.clear();
     }
 
