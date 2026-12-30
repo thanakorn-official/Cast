@@ -1,43 +1,68 @@
-//! The look that all NOAH programs share. The colours are those of `packages/ui/tokens.css` in the
-//! NOAH repository; change them there first.
+//! The look that all NOAH programs share: its colours, its letters and its measures. They are those of
+//! `packages/ui/tokens.css` in the NOAH repository; change them there first. What is made of them is in `parts.rs`.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, RichText, Stroke, vec2};
-use eframe::egui::{Button, CornerRadius, Margin, Sense, TextStyle, Theme, Visuals};
-use windows::Win32::Foundation::COLORREF;
+use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, FontId, Stroke, vec2};
+use eframe::egui::{CornerRadius, Role, Sense, TextStyle, Theme, Visuals, WidgetInfo};
+use windows::Win32::Foundation::{COLORREF, HWND};
+use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::BOOL;
+
+use crate::lines;
 
 const ANUPHAN: &[u8] = include_bytes!("../assets/Anuphan.ttf");
 /// The logo of this program.
 const ICON: &[u8] = include_bytes!("../assets/icon.png");
-/// Its moai, which stands for a device.
-const MOAI: &[u8] = include_bytes!("../assets/moai.png");
-const STRONG: &str = "strong";
-/// The height of a button.
+
+/// How high a button is, and what is typed in.
 pub const BUTTON: f32 = 36.0;
-const ROUND: CornerRadius = CornerRadius::same(9);
+pub const FIELD: f32 = 40.0;
+/// The larger the thing, the rounder.
+pub const CONTROL: CornerRadius = CornerRadius::same(9);
+pub const CARD: CornerRadius = CornerRadius::same(14);
+pub const SHEET: CornerRadius = CornerRadius::same(18);
+/// How long it takes to answer the mouse, and to show that something has changed.
+pub const QUICK: f32 = 0.11;
+pub const CALM: f32 = 0.2;
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct Colours {
-    pub sky: Color32,
-    pub field: Color32,
-    hover: Color32,
+    /// Grounds, from the lowest up. The window is `ground`, a page lies on `surface`, what can be picked up is `raised`.
+    pub sunken: Color32,
+    pub ground: Color32,
+    pub surface: Color32,
+    pub raised: Color32,
+    /// Washes over whatever is below, under the mouse and while it is pressed.
+    pub hover: Color32,
+    pub press: Color32,
+    /// Lines: between things, around a button, around what is typed in or chosen.
     pub line: Color32,
+    pub line_2: Color32,
+    pub edge: Color32,
     pub ink: Color32,
     pub ink_2: Color32,
-    pub stone_dark: Color32,
+    pub ink_3: Color32,
+    /// The one thing to do next.
     pub accent: Color32,
     pub accent_ink: Color32,
-    danger: Color32,
-    danger_soft: Color32,
-    /// Something is on right now.
-    pub live: Color32,
-    /// What is chosen is ink, not blue: blue is for the one thing to do next.
-    chosen: Color32,
-    chosen_ink: Color32,
+    pub accent_soft: Color32,
+    pub good: Color32,
+    pub good_soft: Color32,
+    pub warn: Color32,
+    pub warn_soft: Color32,
+    pub danger: Color32,
+    pub danger_soft: Color32,
+    /// The ground of a moai whose device shows something: the colour of this program.
+    pub stage: Color32,
+    /// What is chosen out of a few, lifted out of its trough.
+    pub lifted: Color32,
+    pub lifted_ink: Color32,
+    /// The colours are those of a contrast theme, where every ground is the same: what is only a wash gets an edge.
+    pub is_contrast: bool,
 }
 
 const fn hex(rgb: u32) -> Color32 {
@@ -45,41 +70,70 @@ const fn hex(rgb: u32) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
+const fn wash(rgb: u32, percent: u32) -> Color32 {
+    let [_, r, g, b] = rgb.to_be_bytes();
+    Color32::from_rgba_unmultiplied_const(r, g, b, (percent * 255 / 100) as u8)
+}
+
 const LIGHT: Colours = Colours {
-    sky: hex(0xeceaec),
-    field: hex(0xffffff),
-    hover: hex(0xe2dfe3),
-    line: hex(0xd5d1d6),
-    ink: hex(0x252327),
-    ink_2: hex(0x5d5960),
-    stone_dark: hex(0x938c94),
-    accent: hex(0x2b57d6),
+    sunken: hex(0xe6e3e7),
+    ground: hex(0xeeecef),
+    surface: hex(0xfaf9fa),
+    raised: hex(0xffffff),
+    hover: wash(0x1d1a1f, 6),
+    press: wash(0x1d1a1f, 11),
+    line: hex(0xdfdbe1),
+    line_2: hex(0xcfcad2),
+    edge: hex(0x857d89),
+    ink: hex(0x1d1a1f),
+    ink_2: hex(0x504a54),
+    ink_3: hex(0x69626d),
+    accent: hex(0x1c5bd0),
     accent_ink: hex(0xffffff),
-    danger: hex(0xa92a20),
-    danger_soft: hex(0xf8e4e2),
-    live: hex(0x28804f),
-    chosen: hex(0x252327),
-    chosen_ink: hex(0xeceaec),
+    accent_soft: hex(0xe3ecfd),
+    good: hex(0x17703f),
+    good_soft: hex(0xdff2e6),
+    warn: hex(0x875000),
+    warn_soft: hex(0xfcefd9),
+    danger: hex(0xad271b),
+    danger_soft: hex(0xfbe7e4),
+    stage: hex(0xdaeff2),
+    lifted: hex(0xffffff),
+    lifted_ink: hex(0x1d1a1f),
+    is_contrast: false,
 };
 
 const DARK: Colours = Colours {
-    sky: hex(0x28262a),
-    field: hex(0x3a373d),
-    hover: hex(0x434047),
-    line: hex(0x454148),
-    ink: hex(0xf0eef0),
-    ink_2: hex(0xb9b4bb),
-    stone_dark: hex(0x79727a),
-    accent: hex(0x9db3ff),
-    accent_ink: hex(0x17171c),
-    danger: hex(0xff9c93),
-    danger_soft: hex(0x4a2b2b),
-    live: hex(0x4cc583),
-    chosen: hex(0xf0eef0),
-    chosen_ink: hex(0x28262a),
+    sunken: hex(0x100e12),
+    ground: hex(0x141216),
+    surface: hex(0x1b191d),
+    raised: hex(0x262329),
+    hover: wash(0xf3f0f4, 8),
+    press: wash(0xf3f0f4, 14),
+    line: hex(0x353138),
+    line_2: hex(0x4a454f),
+    edge: hex(0x7f7785),
+    ink: hex(0xf3f0f4),
+    ink_2: hex(0xc1bac5),
+    ink_3: hex(0x9b93a0),
+    accent: hex(0x8fb5ff),
+    accent_ink: hex(0x0e1a33),
+    accent_soft: hex(0x1d2a45),
+    good: hex(0x74d49e),
+    good_soft: hex(0x17301f),
+    warn: hex(0xf0b661),
+    warn_soft: hex(0x35280f),
+    danger: hex(0xff9d92),
+    danger_soft: hex(0x42201d),
+    stage: hex(0x2f4149),
+    lifted: hex(0x262329),
+    lifted_ink: hex(0xf3f0f4),
+    is_contrast: false,
 };
 
-/// Those of the contrast theme that the user has chosen in Windows, while there is one.
+// ---- What Windows says ----
+
+/// The colours of the contrast theme that the user has chosen in Windows, while there is one.
 static CONTRAST: Mutex<Option<&'static Colours>> = Mutex::new(None);
 
 fn contrast() -> Option<&'static Colours> {
@@ -108,25 +162,49 @@ fn contrast_colours(colour: impl Fn(SYS_COLOR_INDEX) -> COLORREF) -> Colours {
     let (ground, ink) = (of(COLOR_WINDOW), of(COLOR_WINDOWTEXT));
     let (chosen, chosen_ink) = (of(COLOR_HIGHLIGHT), of(COLOR_HIGHLIGHTTEXT));
     Colours {
-        sky: ground,
-        field: ground,
-        hover: ground,
+        sunken: ground,
+        ground,
+        surface: ground,
+        raised: ground,
+        hover: Color32::TRANSPARENT,
+        press: Color32::TRANSPARENT,
         line: ink,
+        line_2: ink,
+        edge: ink,
         ink,
         ink_2: ink,
-        stone_dark: ink,
+        ink_3: ink,
         accent: chosen,
         accent_ink: chosen_ink,
+        accent_soft: ground,
+        good: ink,
+        good_soft: ground,
+        warn: ink,
+        warn_soft: ground,
         danger: ink,
         danger_soft: ground,
-        live: chosen,
-        chosen,
-        chosen_ink,
+        stage: ground,
+        lifted: chosen,
+        lifted_ink: chosen_ink,
+        is_contrast: true,
     }
 }
 
-/// Takes over the contrast theme of Windows, or puts the usual colours back.
-pub fn follow_contrast(ctx: &egui::Context) {
+/// Whether Windows shows movements. Some people get sick of them.
+fn moves() -> bool {
+    let mut moves = BOOL(1);
+    let to = Some((&raw mut moves).cast());
+    let how = SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0);
+    _ = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, to, how) };
+    moves.as_bool()
+}
+
+/// Takes over the contrast theme of Windows, or puts the usual colours back, and moves only if Windows does.
+pub fn follow_windows(ctx: &egui::Context) {
+    let time = if moves() { CALM } else { 0.0 };
+    if ctx.global_style().animation_time != time {
+        ctx.all_styles_mut(|style| style.animation_time = time);
+    }
     let (now, before) = (from_windows(), contrast());
     if now.as_ref() == before {
         return;
@@ -137,12 +215,116 @@ pub fn follow_contrast(ctx: &egui::Context) {
     paint_with(ctx);
 }
 
-fn paint_with(ctx: &egui::Context) {
-    for (theme, colours) in [(Theme::Light, &LIGHT), (Theme::Dark, &DARK)] {
-        let colours = contrast().unwrap_or(colours);
-        ctx.set_visuals_of(theme, visuals(theme.default_visuals(), colours));
+/// What the frame of the window looks like: its title bar and its edge.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Dress {
+    title: u32,
+    edge: u32,
+}
+
+impl Dress {
+    /// The title bar has the ground of the window, as in the other programs. A contrast theme keeps its own.
+    pub fn of(ui: &egui::Ui) -> Dress {
+        let colours = colours(ui);
+        if colours.is_contrast {
+            return Dress {
+                title: DWMWA_COLOR_DEFAULT,
+                edge: DWMWA_COLOR_DEFAULT,
+            };
+        }
+        let of = |colour: Color32| u32::from_le_bytes([colour.r(), colour.g(), colour.b(), 0]);
+        Dress {
+            title: of(colours.ground),
+            edge: of(colours.line_2),
+        }
+    }
+
+    pub fn put_on(self, window: HWND) {
+        let round = DWMWCP_ROUND.0 as u32;
+        for (which, value) in [
+            (DWMWA_CAPTION_COLOR, self.title),
+            (DWMWA_BORDER_COLOR, self.edge),
+            // Also as the card beside the clock, which has no title bar.
+            (DWMWA_WINDOW_CORNER_PREFERENCE, round),
+        ] {
+            let size = size_of_val(&value) as u32;
+            // Only a wish.
+            _ = unsafe { DwmSetWindowAttribute(window, which, (&raw const value).cast(), size) };
+        }
     }
 }
+
+// ---- Letters ----
+
+/// The kinds of text, and no others. Thai stacks marks over and under its letters, so lines stay open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Text {
+    /// What a page says, once.
+    Title,
+    Heading,
+    /// Of a thing, such as a device.
+    Name,
+    /// On a button, and what a switch is called.
+    Label,
+    Body,
+    /// What a thing means, quieter than the thing.
+    Hint,
+    /// One of a few that belong together.
+    Choice,
+    Small,
+}
+
+impl Text {
+    pub fn font(self) -> FontId {
+        let (size, family) = match self {
+            Text::Title => (26.0, BOLD),
+            Text::Heading => (17.0, STRONG),
+            Text::Name => (15.0, STRONG),
+            Text::Label => (15.0, MEDIUM),
+            Text::Body => (15.0, REGULAR),
+            Text::Hint => (13.5, REGULAR),
+            Text::Choice => (13.5, MEDIUM),
+            Text::Small => (12.5, MEDIUM),
+        };
+        FontId::new(size, FontFamily::Name(family.into()))
+    }
+
+    fn colour(self, colours: &Colours) -> Color32 {
+        match self {
+            Text::Hint | Text::Small => colours.ink_2,
+            _ => colours.ink,
+        }
+    }
+}
+
+const REGULAR: &str = "regular";
+const MEDIUM: &str = "medium";
+const STRONG: &str = "strong";
+const BOLD: &str = "bold";
+
+/// Says something on the page, in as many lines as it needs.
+pub fn text(ui: &mut egui::Ui, kind: Text, text: &str) -> egui::Response {
+    let colour = kind.colour(colours(ui));
+    coloured(ui, kind, colour, text)
+}
+
+pub fn coloured(ui: &mut egui::Ui, kind: Text, colour: Color32, text: &str) -> egui::Response {
+    let laid = lines::laid(ui, text, kind.font(), ui.available_width());
+    let (place, response) = ui.allocate_exact_size(laid.size(), Sense::hover());
+    if ui.is_rect_visible(place) {
+        ui.painter().galley(place.min, laid, colour);
+    }
+    // Without the breaks between its lines.
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, ui.is_enabled(), text));
+    response
+}
+
+/// How wide a text is in one line.
+pub fn width_of(ui: &egui::Ui, kind: Text, text: &str) -> f32 {
+    lines::laid(ui, text, kind.font(), f32::INFINITY).size().x
+}
+
+// ---- The style of egui ----
 
 pub fn colours(ui: &egui::Ui) -> &'static Colours {
     if let Some(colours) = contrast() {
@@ -154,241 +336,106 @@ pub fn colours(ui: &egui::Ui) -> &'static Colours {
     }
 }
 
+fn paint_with(ctx: &egui::Context) {
+    for (theme, colours) in [(Theme::Light, &LIGHT), (Theme::Dark, &DARK)] {
+        let colours = contrast().unwrap_or(colours);
+        ctx.set_visuals_of(theme, visuals(theme.default_visuals(), colours));
+    }
+}
+
 pub fn apply(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::empty();
-    for (name, weight) in [("regular", 400.0), (STRONG, 600.0)] {
+    for (name, weight) in [
+        (REGULAR, 400.0),
+        (MEDIUM, 500.0),
+        (STRONG, 600.0),
+        (BOLD, 700.0),
+    ] {
         let mut font = FontData::from_static(ANUPHAN);
         font.tweak.coords.push(b"wght", weight);
         fonts.font_data.insert(name.into(), Arc::new(font));
-    }
-    for (family, name) in [
-        (FontFamily::Proportional, "regular"),
-        (FontFamily::Monospace, "regular"),
-        (FontFamily::Name(STRONG.into()), STRONG),
-    ] {
+        let family = FontFamily::Name(name.into());
         fonts.families.insert(family, vec![name.into()]);
+    }
+    for family in [FontFamily::Proportional, FontFamily::Monospace] {
+        fonts.families.insert(family, vec![REGULAR.into()]);
     }
     ctx.set_fonts(fonts);
     paint_with(ctx);
     ctx.all_styles_mut(|style| {
-        for (kind, font) in &mut style.text_styles {
-            if matches!(kind, TextStyle::Body | TextStyle::Button) {
-                font.size = 15.0;
-            }
-        }
+        style.text_styles = [
+            (TextStyle::Body, Text::Body),
+            (TextStyle::Button, Text::Label),
+            (TextStyle::Heading, Text::Heading),
+            (TextStyle::Monospace, Text::Body),
+            (TextStyle::Small, Text::Small),
+        ]
+        .map(|(style, kind)| (style, kind.font()))
+        .into();
+        style.animation_time = CALM;
+        style.interaction.selectable_labels = false;
         style.spacing.button_padding = vec2(13.0, 5.0);
         style.spacing.item_spacing = vec2(8.0, 6.0);
         style.spacing.interact_size.y = BUTTON;
+        // A line at the edge that says there is more, and grows under the mouse.
+        let scroll = &mut style.spacing.scroll;
+        scroll.floating_width = 4.0;
+        scroll.bar_width = 9.0;
+        scroll.bar_outer_margin = 3.0;
+        scroll.handle_min_length = 32.0;
+        scroll.dormant_handle_opacity = 0.35;
+        scroll.active_handle_opacity = 0.45;
+        scroll.interact_handle_opacity = 0.7;
+        scroll.active_background_opacity = 0.0;
+        scroll.interact_background_opacity = 0.0;
     });
 }
 
+/// For the few parts that egui draws itself: fields, bars and the notes under the mouse.
 fn visuals(mut visuals: Visuals, colours: &Colours) -> Visuals {
-    let line = Stroke::new(1.0, colours.line);
-    for (widget, fill) in [
-        (&mut visuals.widgets.noninteractive, colours.sky),
-        (&mut visuals.widgets.inactive, colours.field),
-        (&mut visuals.widgets.hovered, colours.hover),
-        (&mut visuals.widgets.active, colours.hover),
-        (&mut visuals.widgets.open, colours.hover),
+    for (widget, fill, line) in [
+        (
+            &mut visuals.widgets.noninteractive,
+            colours.surface,
+            colours.line,
+        ),
+        (&mut visuals.widgets.inactive, colours.raised, colours.edge),
+        (&mut visuals.widgets.hovered, colours.raised, colours.ink_3),
+        (&mut visuals.widgets.active, colours.raised, colours.accent),
+        (&mut visuals.widgets.open, colours.raised, colours.accent),
     ] {
         widget.bg_fill = fill;
         widget.weak_bg_fill = fill;
-        widget.bg_stroke = line;
+        widget.bg_stroke = Stroke::new(1.0, line);
         widget.fg_stroke = Stroke::new(1.0, colours.ink);
-        widget.corner_radius = ROUND;
+        widget.corner_radius = CONTROL;
         widget.expansion = 0.0;
     }
-    visuals.selection.bg_fill = colours.chosen;
-    visuals.selection.stroke = Stroke::new(1.0, colours.chosen_ink);
-    visuals.panel_fill = colours.sky;
-    visuals.text_edit_bg_color = Some(colours.field);
-    visuals.weak_text_color = Some(colours.ink_2);
-    visuals.window_fill = colours.sky;
-    visuals.warn_fg_color = colours.danger;
-    visuals.error_fg_color = colours.danger;
-    visuals.disabled_alpha = 0.6;
-    visuals
-}
-
-pub fn strong_family() -> FontFamily {
-    FontFamily::Name(STRONG.into())
-}
-
-pub fn strong(text: &str) -> RichText {
-    RichText::new(text).family(strong_family())
-}
-
-/// An X that takes something away. `name` says what.
-pub fn close(ui: &mut egui::Ui, place: egui::Rect, name: &str) -> egui::Response {
-    let id = ui.scope_id().with(("close", name));
-    let response = ui.interact(place, id, Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
-    let colours = colours(ui);
-    let painter = ui.painter();
-    if response.hovered() || response.has_focus() {
-        painter.rect_filled(place, ROUND, colours.hover);
-    }
-    let (middle, half) = (place.center(), 5.0);
-    let line = Stroke::new(1.8, colours.ink);
-    painter.line_segment([middle - vec2(half, half), middle + vec2(half, half)], line);
-    painter.line_segment(
-        [middle - vec2(half, -half), middle + vec2(half, -half)],
-        line,
-    );
-    response.on_hover_text(name)
-}
-
-/// The button for the one thing to do next.
-pub fn primary(ui: &egui::Ui, text: &str) -> Button<'static> {
-    let colours = colours(ui);
-    Button::new(RichText::new(text).color(colours.accent_ink))
-        .fill(colours.accent)
-        .stroke(Stroke::new(1.0, colours.accent))
-}
-
-/// The title of a page.
-pub fn title(ui: &mut egui::Ui, text: &str) {
-    ui.add(egui::Label::new(strong(text).size(18.0)));
-}
-
-/// Quieter than the rest.
-pub fn hint(ui: &mut egui::Ui, text: &str) {
-    let text = RichText::new(text).color(colours(ui).ink_2);
-    ui.add(egui::Label::new(text).wrap());
-}
-
-/// A setting that is on or off, with what it means below. The whole line can be pressed. Returns whether
-/// it was changed.
-pub fn switch(ui: &mut egui::Ui, on: &mut bool, text: &str, below: Option<&str>) -> bool {
-    const TRACK: egui::Vec2 = vec2(42.0, 24.0);
-    let colours = colours(ui);
-    let width = ui.available_width();
-    let font = |size| egui::FontId::proportional(size);
-    let room = width - TRACK.x - 16.0;
-    let title = (ui.painter()).layout(text.into(), font(15.0), colours.ink, room);
-    let below = below.map(|below| {
-        ui.painter()
-            .layout(below.into(), font(14.0), colours.ink_2, room)
-    });
-    let height = title.size().y + below.as_ref().map_or(0.0, |below| below.size().y + 2.0);
-    let size = vec2(width, (height + 14.0).max(BUTTON));
-    let (place, mut response) = ui.allocate_exact_size(size, Sense::click());
-    if response.clicked() {
-        *on = !*on;
-        response.mark_changed();
-    }
-    response
-        .widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, ui.is_enabled(), *on, text));
-    let painter = ui.painter();
-    let mut at = egui::pos2(place.left(), place.center().y - height / 2.0);
-    let next = title.size().y + 2.0;
-    painter.galley(at, title, colours.ink);
-    at.y += next;
-    if let Some(below) = below {
-        painter.galley(at, below, colours.ink_2);
-    }
-    let middle = egui::pos2(place.right() - TRACK.x / 2.0, place.center().y);
-    let track = egui::Rect::from_center_size(middle, TRACK);
-    let (fill, knob, side) = if *on {
-        (colours.accent, colours.accent_ink, 1.0)
+    visuals.selection.bg_fill = if colours.is_contrast {
+        colours.accent
     } else {
-        (colours.stone_dark, colours.field, -1.0)
+        colours.accent.gamma_multiply(0.28)
     };
-    painter.rect_filled(track, CornerRadius::same(12), fill);
-    painter.circle_filled(middle + vec2(side * 9.0, 0.0), 9.0, knob);
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    response.changed()
-}
-
-/// A frame around what the keyboard is on. To be called at the end of what scrolls, which then also shows it.
-pub fn show_focus(ui: &egui::Ui) {
-    let focused = ui.memory(|memory| memory.focused());
-    let Some(response) = focused.and_then(|id| ui.ctx().read_response(id)) else {
-        return;
-    };
-    if response.gained_focus() {
-        response.scroll_to_me(None);
-    }
-    let all = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("focus"));
-    let line = Stroke::new(2.0, colours(ui).ink);
-    let place = response.rect.expand(3.0);
-    let round = CornerRadius::same(11);
-    (ui.ctx().layer_painter(all)).rect_stroke(place, round, line, egui::StrokeKind::Middle);
-}
-
-/// A dot for something that is on now.
-pub fn live_dot(ui: &mut egui::Ui) {
-    let height = ui.text_style_height(&TextStyle::Body);
-    let (place, _) = ui.allocate_exact_size(vec2(9.0, height), Sense::hover());
-    (ui.painter()).circle_filled(place.center(), 4.5, colours(ui).live);
-}
-
-/// What went wrong and what to do about it.
-pub fn problem(ui: &mut egui::Ui, text: &str) {
-    let colours = colours(ui);
-    egui::Frame::new()
-        .fill(colours.danger_soft)
-        .stroke(Stroke::new(1.0, colours.danger))
-        .corner_radius(ROUND)
-        .inner_margin(Margin::symmetric(12, 8))
-        .show(ui, |ui| {
-            ui.add(egui::Label::new(RichText::new(text).color(colours.danger)).wrap());
-        });
-}
-
-/// How a device stands: the moai is whole while the device shows the screen, faint when it can start,
-/// and rises halfway while something is missing.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Stone {
-    Whole,
-    Half,
-    Outline,
-}
-
-pub fn stone(ui: &mut egui::Ui, stone: Stone) {
-    let (place, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
-    let Some(moai) = texture(ui.ctx()) else {
-        return;
-    };
-    let painter = ui.painter();
-    let draw = |clip, strength| {
-        let all = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-        let tint = Color32::WHITE.gamma_multiply(strength);
-        painter
-            .with_clip_rect(clip)
-            .image(moai.id(), place, all, tint);
-    };
-    match stone {
-        Stone::Whole => draw(place, 1.0),
-        Stone::Outline => draw(place, 0.35),
-        Stone::Half => {
-            draw(place.with_max_y(place.center().y), 0.35);
-            draw(place.with_min_y(place.center().y), 1.0);
-        }
-    }
+    visuals.selection.stroke = Stroke::new(1.0, colours.accent);
+    visuals.panel_fill = colours.ground;
+    visuals.text_edit_bg_color = Some(colours.raised);
+    visuals.weak_text_color = Some(colours.ink_3);
+    visuals.window_fill = colours.raised;
+    visuals.window_stroke = Stroke::new(1.0, colours.line_2);
+    visuals.menu_corner_radius = CONTROL;
+    visuals.warn_fg_color = colours.warn;
+    visuals.error_fg_color = colours.danger;
+    visuals.text_cursor.stroke = Stroke::new(1.5, colours.ink);
+    visuals.disabled_alpha = 0.5;
+    visuals
 }
 
 pub fn icon() -> Option<egui::IconData> {
     eframe::icon_data::from_png_bytes(ICON).ok()
 }
 
-/// The moai on the graphics card, put there once.
-fn texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
-    let id = egui::Id::unique("moai");
-    if let Some(known) = ctx.data(|data| data.get_temp(id)) {
-        return Some(known);
-    }
-    let icon = eframe::icon_data::from_png_bytes(MOAI).ok()?;
-    let size = [icon.width as usize, icon.height as usize];
-    let image = egui::ColorImage::from_rgba_unmultiplied(size, &icon.rgba);
-    let options = egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
-    let made = ctx.load_texture("moai", image, options);
-    ctx.data_mut(|data| data.insert_temp(id, made.clone()));
-    Some(made)
-}
-
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     /// WCAG 2.2: how far apart two colours are, from 1 to 21.
@@ -404,35 +451,58 @@ mod tests {
     #[test]
     fn everything_can_be_read_in_light_and_dark() {
         for c in [&LIGHT, &DARK] {
+            let grounds = [c.sunken, c.ground, c.surface, c.raised];
+            let washed = grounds.map(|ground| ground.blend(c.hover));
+            for ground in grounds.into_iter().chain(washed) {
+                for text in [c.ink, c.ink_2] {
+                    assert!(between(text, ground) >= 4.5, "{text:?} on {ground:?}");
+                }
+            }
             for (text, ground) in [
-                (c.ink, c.sky),
-                (c.ink, c.field),
-                (c.ink, c.hover),
-                (c.ink_2, c.sky),
+                (c.ink_3, c.raised),
                 (c.accent_ink, c.accent),
-                (c.chosen_ink, c.chosen),
+                (c.lifted_ink, c.lifted),
+                (c.good, c.raised),
+                (c.good, c.good_soft),
+                (c.warn, c.raised),
+                (c.warn, c.warn_soft),
                 (c.danger, c.danger_soft),
+                (c.ink, c.accent_soft),
+                (c.ink, c.warn_soft),
+                (c.ink_2, c.good_soft),
             ] {
                 assert!(between(text, ground) >= 4.5, "{text:?} on {ground:?}");
             }
-            for part in [c.live, c.accent, c.stone_dark] {
-                assert!(between(part, c.sky) >= 2.6, "{part:?}");
+            // What is only a shape: the edge of a field, a switch, the ring around what is chosen.
+            for part in [c.edge, c.accent, c.good] {
+                assert!(between(part, c.raised) >= 3.0, "{part:?}");
+                assert!(between(part, c.sunken) >= 3.0, "{part:?}");
             }
         }
     }
 
-    #[test]
-    fn a_contrast_theme_is_used_as_windows_means_it() {
+    fn aquatic(which: SYS_COLOR_INDEX) -> COLORREF {
         // Blue, green, red.
-        let theme = |which| match which {
+        match which {
             COLOR_WINDOW => COLORREF(0x00_00_00),
             COLOR_HIGHLIGHT => COLORREF(0xff_eb_1a),
             COLOR_HIGHLIGHTTEXT => COLORREF(0x00_00_00),
             _ => COLORREF(0xff_ff_ff),
-        };
-        let c = contrast_colours(theme);
+        }
+    }
+
+    /// For the pictures: from now on as if the user had chosen a contrast theme.
+    pub fn use_contrast() {
+        let colours = Box::leak(Box::new(contrast_colours(aquatic)));
+        *CONTRAST.lock().unwrap() = Some(colours);
+    }
+
+    #[test]
+    fn a_contrast_theme_is_used_as_windows_means_it() {
+        let c = contrast_colours(aquatic);
         assert_eq!(c.accent, hex(0x1aebff));
-        assert_eq!((c.sky, c.ink), (Color32::BLACK, Color32::WHITE));
-        assert!(between(c.accent, c.sky) > 7.0 && between(c.line, c.sky) > 7.0);
+        assert_eq!((c.ground, c.ink), (Color32::BLACK, Color32::WHITE));
+        assert_eq!((c.lifted, c.lifted_ink), (c.accent, c.accent_ink));
+        assert!(between(c.accent, c.ground) > 7.0 && between(c.line, c.ground) > 7.0);
     }
 }

@@ -1,17 +1,23 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Those of packages/ui/tokens.css in the NOAH repository; change them there first. -->
 <resources>
-    <color name="icon_ground">#eceaec</color>
-    <color name="sky">#eceaec</color>
-    <color name="field">#ffffff</color>
-    <color name="line">#d5d1d6</color>
-    <color name="ink">#252327</color>
-    <color name="ink_2">#5d5960</color>
-    <color name="accent">#2b57d6</color>
+    <color name="icon_ground">#eeecef</color>
+    <color name="surface">#faf9fa</color>
+    <color name="raised">#ffffff</color>
+    <color name="line">#dfdbe1</color>
+    <color name="line_2">#cfcad2</color>
+    <color name="ink">#1d1a1f</color>
+    <color name="ink_2">#504a54</color>
+    <color name="accent">#1c5bd0</color>
     <color name="accent_ink">#ffffff</color>
-    <color name="danger">#a92a20</color>
-    <color name="danger_soft">#f8e4e2</color>
-    <color name="live">#28804f</color>
+    <color name="accent_soft">#e3ecfd</color>
+    <color name="danger">#ad271b</color>
+    <color name="danger_soft">#fbe7e4</color>
+    <color name="good">#17703f</color>
+    <color name="good_soft">#dff2e6</color>
+    <!-- Below the moai: the colour of Cast while the PC is there, and none while it is not. -->
+    <color name="stage">#daeff2</color>
+    <color name="quiet">#edeced</color>
     <color name="ripple">#33888088</color>
     <bool name="light">true</bool>
 </resources>

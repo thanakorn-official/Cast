@@ -11,17 +11,19 @@ use castnoah_host::say;
 use castnoah_host::watch::Watch;
 use castnoah_host::words::Words;
 use castnoah_share::wire::{Id, Phone, Rights};
-use eframe::egui::{self, Button, Label, TextStyle, vec2};
+use eframe::egui::{self, vec2};
 use windows::Win32::Foundation::HWND;
 
 use crate::admin;
+use crate::devices_page::{START, STOP};
 use crate::guests::{Guests, Screens};
 use crate::kept::Kept;
+use crate::parts::{self, Button, Rows, Sign, Tone};
 use crate::pcs::{self, Answer, Event, Pc, Pcs, Problem, Shown};
-use crate::theme::{self, Stone};
-use crate::ui::{START, STOP, belongs_to, find_window, show_column, show_message};
+use crate::settings_page::STARTUP;
+use crate::theme::{self, CONTROL, FIELD, Text};
+use crate::ui::{DISMISS, find_window};
 
-pub const PCS: Words = Words("คอมเครื่องอื่น", "Other PCs");
 const SEE: Words = Words("ดูจอ", "See the screen");
 const SEEING: Words = Words("ดูอยู่", "Seeing it");
 const SHARE: Words = Words("เชื่อมกับคอมเครื่องอื่น", "Connect to other PCs");
@@ -29,18 +31,28 @@ const SHARE_MEANS: Words = Words(
     "ดูจอกัน ใช้เมาส์และคีย์บอร์ดร่วมกัน และให้ AI Workspace ใช้โปรเจกต์ข้ามเครื่องได้",
     "See each other's screens, share the mouse and keyboard, and let AI Workspace use projects across them",
 );
+const TOGETHER: Words = Words("ใช้คอมหลายเครื่องด้วยกัน", "Use several PCs together");
 const WHAT: Words = Words(
     "ติดตั้ง Cast ในคอมทุกเครื่องแล้วใส่ Key เดียวกัน เครื่องที่ Key ตรงกันจะเชื่อมกันเอง แล้วดูจอหรือใช้เมาส์และคีย์บอร์ดข้ามเครื่องได้",
     "Install Cast on every PC and enter the same Key. Those with that Key connect by themselves. Then you can see their screens and use one mouse and keyboard for all",
 );
-const FIRST: Words = Words("เครื่องแรก", "The first PC");
+const FIRST: Words = Words("นี่เป็นเครื่องแรก", "This is the first PC");
 const FIRST_HINT: Words = Words(
     "สร้าง Key แล้วนำไปใส่ในเครื่องอื่น",
     "Make a Key, then enter it on the others",
 );
+const AGAIN: Words = Words("เปลี่ยนเป็น Key ใหม่", "Change to a new Key");
+const AGAIN_HINT: Words = Words(
+    "สร้างที่นี่ แล้วนำไปใส่ในเครื่องอื่น",
+    "Make it here, then enter it on the others",
+);
 const MAKE: Words = Words("สร้าง Key ใหม่", "Make a new Key");
-const NEXT: Words = Words("เครื่องต่อไป", "The next PC");
-const TYPED: Words = Words("Key จากอีกเครื่อง", "Key from the other PC");
+const NEXT: Words = Words("มี Key จากเครื่องอื่นแล้ว", "Another PC has a Key");
+const NEXT_HINT: Words = Words(
+    "กดคัดลอกที่เครื่องนั้น แล้ววางที่นี่",
+    "Press Copy there, then paste it here",
+);
+const TYPED: Words = Words("Key จากอีกเครื่อง", "Paste its Key");
 const USE: Words = Words("ใช้ Key นี้", "Use this Key");
 const KEY_HINT: Words = Words(
     "ใครมี Key นี้ก็เข้าเครื่องได้ จึงควรเก็บไว้เหมือนรหัสผ่าน",
@@ -55,13 +67,10 @@ const CHANGE_MEANS: Words = Words(
     "เครื่องที่ยังใช้ Key เดิมจะหลุดจากเครื่องนี้",
     "PCs that still use the old Key lose this one",
 );
+const PLACES: Words = Words("ตำแหน่งจอ", "Where the screens stand");
 const DRAG: Words = Words(
-    "ลากให้ตรงกับที่จอตั้งอยู่จริง",
-    "Drag them to where the screens really stand",
-);
-const HOW: Words = Words(
-    "เลื่อนเมาส์ให้ทะลุขอบจอไปทางเครื่องนั้น กลับมาเครื่องนี้ได้ทุกเมื่อด้วย Ctrl + Alt + Esc",
-    "Push the pointer through the edge of the screen towards that PC. Ctrl + Alt + Esc brings it back at any time",
+    "ลากให้ตรงกับที่จอตั้งอยู่จริง แล้วเลื่อนเมาส์ให้ทะลุขอบจอไปทางเครื่องนั้นได้ กลับมาเครื่องนี้ได้ทุกเมื่อด้วย Ctrl + Alt + Esc",
+    "Drag them to where the screens really stand. Then push the pointer through the edge of the screen towards that PC. Ctrl + Alt + Esc brings it back at any time",
 );
 const NOBODY: Words = Words("ยังไม่เจอเครื่องอื่น", "No other PC found yet");
 const NOBODY_HINT: Words = Words(
@@ -69,8 +78,17 @@ const NOBODY_HINT: Words = Words(
     "Open Cast on the other PC and enter the same Key. If Windows asks about the firewall, allow it. If it is on another network, such as over Tailscale or a VPN, add its name or IP below",
 );
 const ADDRESSES: Words = Words("เครื่องที่ไม่เจอเอง", "PCs that are not found by themselves");
+const ADDRESSES_HINT: Words = Words(
+    "เช่น เครื่องที่ต่อผ่าน Tailscale หรือ VPN",
+    "Such as over Tailscale or a VPN",
+);
 const ADDRESS: Words = Words("ชื่อเครื่องหรือ IP", "Name or IP of the PC");
 const ADD: Words = Words("เพิ่ม", "Add");
+const WORK: Words = Words("การทำงาน", "How it runs");
+const STARTUP_MEANS: Words = Words(
+    "คอมเครื่องอื่นจึงเชื่อมมาได้เสมอเมื่อเครื่องนี้เปิดอยู่",
+    "So that other PCs can connect whenever this one is on",
+);
 const LIMITS: Words = Words(
     "หน้าล็อกและหน้าต่างขออนุญาตของ Windows ดูหรือควบคุมจากเครื่องอื่นไม่ได้ ในหน้าต่างดูจอ กด F11 เพื่อเต็มจอ",
     "The lock screen and Windows' permission prompts cannot be seen or used from another PC. F11 makes the window with a screen fill yours",
@@ -184,47 +202,56 @@ impl Admin {
         }
     }
 
-    /// Returns what went wrong.
-    fn show(&mut self, ui: &mut egui::Ui) -> Option<Words> {
-        if !self.can {
-            theme::hint(ui, ADMIN_NOT.get());
-            return None;
+    /// Takes what Windows has answered. Returns what went wrong.
+    fn watch(&mut self) -> Option<Words> {
+        let answer = self.asking.as_ref()?.try_recv().ok()?;
+        *self = Admin::look();
+        match answer {
+            Ok(()) if self.on && !self.now => _ = admin::open_again(),
+            Ok(()) => {}
+            Err(admin::Problem::Declined) => return Some(ADMIN_DECLINED),
+            Err(admin::Problem::Failed) => return Some(ADMIN_FAILED),
         }
-        let answer = (self.asking.as_ref()).and_then(|asking| asking.try_recv().ok());
-        let mut trouble = None;
-        if let Some(answer) = answer {
-            *self = Admin::look();
-            match answer {
-                Ok(()) if self.on && !self.now => _ = admin::open_again(),
-                Ok(()) => {}
-                Err(admin::Problem::Declined) => trouble = Some(ADMIN_DECLINED),
-                Err(admin::Problem::Failed) => trouble = Some(ADMIN_FAILED),
-            }
+        None
+    }
+
+    fn set(&mut self, on: bool, ctx: &egui::Context) {
+        let (sender, asking) = channel();
+        let ctx = ctx.clone();
+        let owner = find_window().map(|window| window.0 as isize);
+        std::thread::spawn(move || {
+            _ = sender.send(admin::set(on, owner.map(|window| HWND(window as *mut _))));
+            ctx.request_repaint();
+        });
+        self.asking = Some(asking);
+    }
+
+    /// What is still to come of it.
+    fn hint(&self) -> Option<Words> {
+        match (self.on, self.now) {
+            _ if self.asking.is_some() => Some(ADMIN_ASKS),
+            (true, false) => Some(ADMIN_NEEDS),
+            (false, true) => Some(ADMIN_LATER),
+            _ => None,
+        }
+    }
+
+    /// Returns what the user has switched it to.
+    fn show(&self, ui: &mut egui::Ui) -> Option<bool> {
+        if !self.can {
+            theme::text(ui, Text::Hint, ADMIN_NOT.get());
+            return None;
         }
         let mut on = self.on;
         let is_free = self.asking.is_none();
-        let changed = ui
-            .add_enabled_ui(is_free, |ui| {
-                theme::switch(ui, &mut on, ADMIN.get(), Some(ADMIN_MEANS.get()))
-            })
-            .inner;
-        if changed {
-            let (sender, asking) = channel();
-            let ctx = ui.ctx().clone();
-            let owner = find_window().map(|window| window.0 as isize);
-            std::thread::spawn(move || {
-                _ = sender.send(admin::set(on, owner.map(|window| HWND(window as *mut _))));
-                ctx.request_repaint();
-            });
-            self.asking = Some(asking);
+        let changed = ui.add_enabled_ui(is_free, |ui| {
+            parts::switch(ui, &mut on, ADMIN.get(), Some(ADMIN_MEANS.get()))
+        });
+        if let Some(hint) = self.hint() {
+            let tone = if is_free { Tone::Warns } else { Tone::Busy };
+            parts::status(ui, tone, hint.get(), &[], "");
         }
-        match (self.on, self.now) {
-            _ if self.asking.is_some() => theme::hint(ui, ADMIN_ASKS.get()),
-            (true, false) => theme::hint(ui, ADMIN_NEEDS.get()),
-            (false, true) => theme::hint(ui, ADMIN_LATER.get()),
-            _ => {}
-        }
-        trouble
+        changed.inner.then_some(on)
     }
 }
 
@@ -237,6 +264,12 @@ pub struct Others {
     kept: Kept,
     /// The windows with their screens, and whether each lets this PC use its mouse there.
     watches: HashMap<Id, (Watch, Arc<AtomicBool>)>,
+    page: Page,
+}
+
+/// What the page itself remembers.
+#[derive(Default)]
+struct Page {
     trouble: Option<Words>,
     typed_key: String,
     typed_address: String,
@@ -247,7 +280,24 @@ pub struct Others {
     admin: Option<Admin>,
 }
 
-/// What the user can press in the row of a PC.
+/// What the user can press on the page.
+enum Press {
+    Pc(Id, Action),
+    Put(Id, (i8, i8)),
+    SetOn(bool),
+    Retry,
+    CloseMultiDesk,
+    MakeKey,
+    UseKey,
+    ShowKey,
+    CopyKey,
+    AddAddress,
+    RemoveAddress(String),
+    Admin(bool),
+    Startup(bool),
+}
+
+/// What the user can press on a PC.
 enum Action {
     See,
     Allow(Rights),
@@ -267,13 +317,7 @@ impl Others {
             guests: Guests::default(),
             kept: Kept::default(),
             watches: HashMap::new(),
-            trouble: None,
-            typed_key: String::new(),
-            typed_address: String::new(),
-            shown_key: None,
-            copied: None,
-            changing: false,
-            admin: None,
+            page: Page::default(),
         }
     }
 
@@ -322,12 +366,6 @@ impl Others {
         (!names.is_empty()).then(|| say!("{} กำลังดูจอนี้", "{} is looking at this screen", names))
     }
 
-    /// Whether the other PCs can come and go, for which Cast has to be open.
-    pub fn is_on(&self) -> bool {
-        let shown = self.pcs.shown();
-        shown.on && shown.has_key
-    }
-
     pub fn end(&mut self, ctx: &egui::Context) {
         self.guests.end_all(ctx);
         self.kept = Kept::default();
@@ -346,11 +384,11 @@ impl Others {
     fn take<T>(&mut self, answer: Answer<T>) -> Option<T> {
         match answer {
             Ok(value) => {
-                self.trouble = None;
+                self.page.trouble = None;
                 Some(value)
             }
             Err(problem) => {
-                self.trouble = Some(problem.words());
+                self.page.trouble = Some(problem.words());
                 None
             }
         }
@@ -374,7 +412,7 @@ impl Others {
             Ok(watch) => _ = self.watches.insert(pc.id, (watch, may_steer)),
             Err(e) => {
                 eprintln!("no window: {e:#}");
-                self.trouble = Some(NO_WINDOW);
+                self.page.trouble = Some(NO_WINDOW);
             }
         }
     }
@@ -395,256 +433,411 @@ impl Others {
     /// On every page: somebody looks at this PC.
     pub fn show_lookers(&mut self, ui: &mut egui::Ui) {
         let Some(text) = self.lookers() else { return };
-        ui.horizontal(|ui| {
-            theme::live_dot(ui);
-            ui.add(Label::new(theme::strong(&text)));
-            let button = ui.button(STOP.get());
-            belongs_to(ui, &button, &text);
-            if button.clicked() {
-                self.guests.stop_all();
-                ui.ctx().request_repaint();
-            }
-        });
-        ui.add_space(8.0);
+        if show_lookers(ui, &text) {
+            self.guests.stop_all();
+            ui.ctx().request_repaint();
+        }
+        ui.add_space(14.0);
+    }
+
+    fn seen(&self) -> Vec<Id> {
+        self.watches.keys().copied().collect()
     }
 
     /// In the card beside the clock: only those that are connected, and what is done most.
     pub fn show_card(&mut self, ui: &mut egui::Ui) {
         let shown = self.pcs.shown();
-        let near = |pc: &&Pc| pc.linked && !pc.me;
-        let mut pressed = None;
-        for pc in shown.pcs.iter().filter(near) {
-            let is_seen = self.watches.contains_key(&pc.id);
-            ui.push_id(pc.id.0, |ui| {
-                if show_line(ui, pc, is_seen) {
-                    pressed = Some(pc);
-                }
-            });
-            ui.add_space(4.0);
-            ui.separator();
-            ui.add_space(4.0);
-        }
-        if let Some(pc) = pressed {
+        if let Some(pc) = show_linked(ui, &shown.pcs, &self.seen()) {
             self.see(pc, ui.ctx());
         }
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui) {
+    /// The whole page. Returns whether Windows is to open Cast, if that was changed.
+    pub fn show(&mut self, ui: &mut egui::Ui, starts_itself: bool) -> Option<bool> {
         let shown = self.pcs.shown();
-        if let Some(trouble) = self.trouble {
-            if show_message(ui, |ui| theme::problem(ui, trouble.get())) {
-                self.trouble = None;
+        let may_be = shown.problem == Some(Problem::Port) && pcs::has_multi_desk(&self.local);
+        let pressed = (self.page).show(ui, &shown, &self.seen(), may_be, starts_itself)?;
+        let ctx = ui.ctx();
+        match pressed {
+            Press::Pc(id, action) => {
+                if let Some(pc) = shown.pcs.iter().find(|pc| pc.id == id) {
+                    self.act(pc, action, ctx);
+                }
             }
-            ui.add_space(8.0);
-        }
-        if !shown.has_key {
-            if let Some(problem) = shown.problem {
-                theme::problem(ui, problem.words().get());
-                ui.add_space(8.0);
+            Press::Put(id, place) => self.pcs.put(id, place),
+            Press::SetOn(on) => {
+                let answer = self.pcs.set_on(on);
+                self.take(answer);
             }
-            ui.add(Label::new(WHAT.get()).wrap());
-            ui.add_space(8.0);
-            self.show_new_key(ui, true);
-            return;
-        }
-        let mut on = shown.on;
-        if theme::switch(ui, &mut on, SHARE.get(), Some(SHARE_MEANS.get())) {
-            let answer = self.pcs.set_on(on);
-            self.take(answer);
-        }
-        ui.add_space(6.0);
-        if let Some(problem) = shown.problem {
-            self.show_problem(ui, problem);
-        }
-        if !shown.on {
-            return;
-        }
-        if shown.starting && shown.problem.is_none() {
-            theme::hint(ui, Words("กำลังเริ่ม…", "Starting…").get());
-        }
-        self.show_pcs(ui, &shown);
-        let trouble = self.admin.get_or_insert_with(Admin::look).show(ui);
-        self.trouble = trouble.or(self.trouble);
-        ui.add_space(8.0);
-        self.show_key(ui);
-        self.show_addresses(ui, &shown.addresses);
-        ui.add_space(8.0);
-        theme::hint(ui, LIMITS.get());
-    }
-
-    fn show_problem(&mut self, ui: &mut egui::Ui, problem: Problem) {
-        theme::problem(ui, problem.words().get());
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            if ui.button(TRY_AGAIN.get()).clicked() {
-                self.pcs.retry();
-            }
-            let may_be = problem == Problem::Port && pcs::has_multi_desk(&self.local);
-            if may_be && ui.button(CLOSE_MULTI_DESK.get()).clicked() {
-                pcs::close_multi_desk(&self.local);
-            }
-        });
-        ui.add_space(8.0);
-    }
-
-    fn show_pcs(&mut self, ui: &mut egui::Ui, shown: &Shown) {
-        let mut pressed = None;
-        for pc in shown.pcs.iter().filter(|pc| !pc.me) {
-            let is_seen = self.watches.contains_key(&pc.id);
-            let action = ui.push_id(pc.id.0, |ui| show_pc(ui, pc, is_seen)).inner;
-            if let Some(action) = action {
-                pressed = Some((pc, action));
-            }
-            ui.add_space(4.0);
-            ui.separator();
-            ui.add_space(4.0);
-        }
-        if let Some((pc, action)) = pressed {
-            self.act(pc, action, ui.ctx());
-        }
-        if shown.pcs.len() == 1 {
-            ui.label(theme::strong(NOBODY.get()));
-            theme::hint(ui, NOBODY_HINT.get());
-            ui.add_space(8.0);
-        } else if shown.pcs.len() > 1 {
-            ui.label(theme::strong(DRAG.get()));
-            ui.add_space(4.0);
-            if let Some((id, place)) = show_picture(ui, &shown.pcs) {
-                self.pcs.put(id, place);
-            }
-            if let Some(pc) = shown.pcs.iter().find(|pc| pc.apart) {
-                let text = say!(
-                    "{} อยู่เฉียงกับเครื่องอื่น เมาส์ข้ามไปไม่ได้ ลากให้ตรงแถวหรือตรงคอลัมน์",
-                    "{} stands askew, so the pointer cannot get there. Drag it into the same row or column as another PC",
-                    pc.name
-                );
-                theme::hint(ui, &text);
-            }
-            theme::hint(ui, HOW.get());
-            ui.add_space(8.0);
-        }
-    }
-
-    /// `first` if there is none yet.
-    fn show_new_key(&mut self, ui: &mut egui::Ui, first: bool) {
-        ui.label(theme::strong(FIRST.get()));
-        theme::hint(ui, FIRST_HINT.get());
-        let make = if first {
-            theme::primary(ui, MAKE.get())
-        } else {
-            Button::new(MAKE.get())
-        };
-        if ui.add(make).clicked() {
-            let answer = self.pcs.make_key();
-            self.has_changed(answer);
-        }
-        ui.add_space(10.0);
-        let label = ui.label(theme::strong(NEXT.get()));
-        ui.horizontal_wrapped(|ui| {
-            let field = egui::TextEdit::singleline(&mut self.typed_key)
-                .hint_text(TYPED.get())
-                .char_limit(40)
-                .align(egui::Align2::LEFT_CENTER)
-                .desired_width(270.0);
-            let field = ui.add(field).labelled_by(label.id);
-            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let is_there = !self.typed_key.trim().is_empty();
-            let clicked = ui.add_enabled(is_there, Button::new(USE.get())).clicked();
-            if clicked || enter && is_there {
-                let answer = self.pcs.use_key(&self.typed_key);
+            Press::Retry => self.pcs.retry(),
+            Press::CloseMultiDesk => pcs::close_multi_desk(&self.local),
+            Press::MakeKey => {
+                let answer = self.pcs.make_key();
                 self.has_changed(answer);
             }
-        });
-        ui.add_space(8.0);
+            Press::UseKey => {
+                let answer = self.pcs.use_key(&self.page.typed_key);
+                self.has_changed(answer);
+            }
+            Press::ShowKey => {
+                let answer = self.pcs.key();
+                self.page.shown_key = self.take(answer);
+            }
+            Press::CopyKey => {
+                let answer = self.pcs.key();
+                if let Some(key) = self.take(answer) {
+                    ctx.copy_text(key);
+                    self.page.copied = Some(Instant::now());
+                    ctx.request_repaint_after(SAYS_COPIED);
+                }
+            }
+            Press::AddAddress => {
+                let answer = self.pcs.add_address(&self.page.typed_address);
+                if self.take(answer).is_some() {
+                    self.page.typed_address.clear();
+                }
+            }
+            Press::RemoveAddress(address) => {
+                let answer = self.pcs.remove_address(&address);
+                self.take(answer);
+            }
+            Press::Admin(on) => {
+                let admin = self.page.admin.get_or_insert_with(Admin::look);
+                admin.set(on, ctx);
+            }
+            Press::Startup(on) => return Some(on),
+        }
+        None
     }
 
     fn has_changed(&mut self, answer: Answer) {
         if self.take(answer).is_some() {
-            self.typed_key.clear();
-            self.shown_key = None;
-            self.changing = false;
+            self.page.typed_key.clear();
+            self.page.shown_key = None;
+            self.page.changing = false;
         }
     }
+}
 
-    fn show_key(&mut self, ui: &mut egui::Ui) {
-        ui.label(theme::strong("Key"));
-        let is_copied = (self.copied).is_some_and(|at| at.elapsed() < SAYS_COPIED);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(self.shown_key.as_deref().unwrap_or(HIDDEN));
-            ui.add_space(8.0);
-            let text = if self.shown_key.is_some() { HIDE } else { SHOW };
-            if ui.button(text.get()).clicked() {
-                self.shown_key = if self.shown_key.is_some() {
-                    None
-                } else {
-                    let answer = self.pcs.key();
-                    self.take(answer)
-                };
+// ---- The page ----
+
+/// Returns whether whoever looks at this PC is to stop.
+fn show_lookers(ui: &mut egui::Ui, text: &str) -> bool {
+    let button = Button::new(STOP.get()).wide(BUTTON_WIDTH);
+    let button = parts::offer(ui, Tone::Live, text, None, button);
+    parts::belongs_to(ui, &button, text);
+    button.clicked()
+}
+
+fn my_name(pcs: &[Pc]) -> &str {
+    let me = pcs.iter().find(|pc| pc.me);
+    me.map_or("", |me| &me.name)
+}
+
+/// Those that are connected, each in a line. Returns the one whose screen is to be seen.
+fn show_linked<'a>(ui: &mut egui::Ui, pcs: &'a [Pc], seen: &[Id]) -> Option<&'a Pc> {
+    let near: Vec<&Pc> = pcs.iter().filter(|pc| pc.linked && !pc.me).collect();
+    if near.is_empty() {
+        return None;
+    }
+    ui.add_space(parts::BETWEEN);
+    let mut pressed = None;
+    parts::group(ui, |rows| {
+        for pc in near {
+            let look = Look {
+                is_seen: seen.contains(&pc.id),
+                is_only: false,
+                my_name: my_name(pcs),
+            };
+            let line = rows.add(|ui| ui.push_id(pc.id.0, |ui| show_line(ui, pc, look)));
+            if line.inner {
+                pressed = Some(pc);
             }
-            let text = if is_copied { COPIED } else { COPY };
-            if ui.button(text.get()).clicked() {
-                let answer = self.pcs.key();
-                if let Some(key) = self.take(answer) {
-                    ui.ctx().copy_text(key);
-                    self.copied = Some(Instant::now());
-                    ui.ctx().request_repaint_after(SAYS_COPIED);
-                }
-            }
-            if ui
-                .add(Button::new(CHANGE.get()).selected(self.changing))
-                .clicked()
-            {
-                self.changing = !self.changing;
-            }
-        });
-        theme::hint(ui, KEY_HINT.get());
-        if self.changing {
-            ui.add_space(6.0);
-            if show_message(ui, |ui| theme::problem(ui, CHANGE_MEANS.get())) {
-                self.changing = false;
-            }
-            ui.add_space(6.0);
-            self.show_new_key(ui, false);
         }
-        ui.add_space(8.0);
+    });
+    pressed
+}
+
+/// How things are, in one line, and more about it.
+fn headline(shown: &Shown) -> (String, Option<Words>) {
+    let mut linked = shown.pcs.iter().filter(|pc| pc.linked && !pc.me);
+    if !shown.has_key {
+        return (TOGETHER.into(), Some(WHAT));
+    }
+    if !shown.on {
+        let text = Words("ยังไม่ได้เชื่อมกับคอมเครื่องอื่น", "Not connected to other PCs");
+        return (text.into(), None);
+    }
+    if shown.problem.is_some() {
+        return (Words("ยังเชื่อมไม่ได้", "Cannot connect yet").into(), None);
+    }
+    let text = match (linked.next(), linked.count()) {
+        (Some(pc), 0) => say!("เชื่อมกับ {} อยู่", "Connected to {}", pc.name),
+        (Some(_), others) => say!("เชื่อมอยู่ {} เครื่อง", "Connected to {} PCs", others + 1),
+        (None, _) if shown.starting => Words("กำลังเริ่ม…", "Starting…").into(),
+        (None, _) => NOBODY.into(),
+    };
+    (text, None)
+}
+
+impl Page {
+    /// `seen` are the PCs whose screens are open. `may_be` is whether Multi-Desk could be what is in the way.
+    fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        shown: &Shown,
+        seen: &[Id],
+        may_be: bool,
+        starts_itself: bool,
+    ) -> Option<Press> {
+        let mut pressed = None;
+        let (title, below) = headline(shown);
+        parts::head(ui, &title, below.map(Words::get), None);
+        if let Some(trouble) = self.trouble {
+            let says = |ui: &mut egui::Ui| _ = theme::text(ui, Text::Body, trouble.get());
+            if parts::note(ui, Tone::Danger, Some(DISMISS.get()), says) {
+                self.trouble = None;
+            }
+            ui.add_space(6.0);
+        }
+        if let Some(problem) = shown.problem {
+            pressed = show_problem(ui, problem, may_be, shown.has_key).or(pressed);
+            ui.add_space(6.0);
+        }
+        if !shown.has_key {
+            return self.show_new_key(ui, true).or(pressed);
+        }
+        parts::group(ui, |rows| {
+            rows.add(|ui| {
+                let mut on = shown.on;
+                if parts::switch(ui, &mut on, SHARE.get(), Some(SHARE_MEANS.get())) {
+                    pressed = Some(Press::SetOn(on));
+                }
+            });
+        });
+        if !shown.on {
+            return pressed;
+        }
+        ui.add_space(parts::BETWEEN);
+        pressed = show_pcs(ui, shown, seen).or(pressed);
+        parts::section(ui, Words("Key", "Key"), Some(KEY_HINT));
+        parts::group(ui, |rows| {
+            pressed = self.show_key(rows).or(pressed.take());
+            pressed = self
+                .show_addresses(rows, &shown.addresses)
+                .or(pressed.take());
+        });
+        parts::section(ui, WORK, None);
+        parts::group(ui, |rows| {
+            let admin = self.admin.get_or_insert_with(Admin::look);
+            self.trouble = admin.watch().or(self.trouble);
+            if let Some(on) = rows.add(|ui| admin.show(ui)) {
+                pressed = Some(Press::Admin(on));
+            }
+            rows.add(|ui| {
+                let mut on = starts_itself;
+                if parts::switch(ui, &mut on, STARTUP.get(), Some(STARTUP_MEANS.get())) {
+                    pressed = Some(Press::Startup(on));
+                }
+            });
+        });
+        ui.add_space(4.0);
+        theme::text(ui, Text::Hint, LIMITS.get());
+        pressed
+    }
+
+    /// The two ways to a Key. `first` if there is none yet.
+    fn show_new_key(&mut self, ui: &mut egui::Ui, first: bool) -> Option<Press> {
+        let (title, hint, make) = if first {
+            (FIRST, FIRST_HINT, Button::primary(MAKE.get()))
+        } else {
+            (AGAIN, AGAIN_HINT, Button::new(MAKE.get()))
+        };
+        let make = |ui: &mut egui::Ui| {
+            theme::text(ui, Text::Name, title.get());
+            theme::text(ui, Text::Hint, hint.get());
+            ui.add_space(4.0);
+            ui.add(make.tall(FIELD)).clicked().then_some(Press::MakeKey)
+        };
+        let typed = &mut self.typed_key;
+        let take = |ui: &mut egui::Ui| {
+            theme::text(ui, Text::Name, NEXT.get());
+            theme::text(ui, Text::Hint, NEXT_HINT.get());
+            ui.add_space(4.0);
+            show_field(ui, typed, TYPED, USE, 40).then_some(Press::UseKey)
+        };
+        let (made, used) = parts::pair(ui, (520.0, first), make, take);
+        made.or(used)
+    }
+
+    fn show_key(&mut self, rows: &mut Rows) -> Option<Press> {
+        let mut pressed = None;
+        let is_copied = (self.copied).is_some_and(|at| at.elapsed() < SAYS_COPIED);
+        rows.add(|ui| {
+            let copy = if is_copied { COPIED } else { COPY };
+            let show = if self.shown_key.is_some() { HIDE } else { SHOW };
+            let buttons = [show, copy, CHANGE];
+            let widths = buttons.map(|name| theme::width_of(ui, Text::Label, name.get()) + 26.0);
+            let width = widths.iter().sum::<f32>() + 16.0;
+            let key = self.shown_key.clone().unwrap_or_else(|| HIDDEN.into());
+            let says = |ui: &mut egui::Ui| {
+                ui.add_space(parts::above_line(ui, Text::Name));
+                theme::text(ui, Text::Name, &key);
+            };
+            parts::beside(ui, (width, 250.0), says, |ui| {
+                // The first one is on the left, also where the row begins at the right.
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let is_pressed = ui.add(Button::new(show.get())).clicked();
+                    if is_pressed && self.shown_key.take().is_none() {
+                        pressed = Some(Press::ShowKey);
+                    }
+                    if ui.add(Button::new(copy.get())).clicked() {
+                        pressed = Some(Press::CopyKey);
+                    }
+                    let change = Button::new(CHANGE.get()).chosen(self.changing);
+                    if ui.add(change).clicked() {
+                        self.changing = !self.changing;
+                    }
+                });
+            });
+        });
+        if self.changing {
+            rows.add(|ui| {
+                ui.add_space(4.0);
+                let says = |ui: &mut egui::Ui| {
+                    theme::text(ui, Text::Body, CHANGE_MEANS.get());
+                };
+                if parts::note(ui, Tone::Warns, Some(DISMISS.get()), says) {
+                    self.changing = false;
+                }
+                ui.add_space(4.0);
+                pressed = self.show_new_key(ui, false).or(pressed.take());
+                ui.add_space(4.0);
+            });
+        }
+        pressed
     }
 
     /// PCs on other networks, which have to be called by their name.
-    fn show_addresses(&mut self, ui: &mut egui::Ui, addresses: &[String]) {
-        let label = ui.label(theme::strong(ADDRESSES.get()));
-        let mut removed = None;
-        for address in addresses {
-            ui.horizontal(|ui| {
-                ui.label(address);
-                let (place, _) = ui.allocate_exact_size(vec2(32.0, 32.0), egui::Sense::hover());
+    fn show_addresses(&mut self, rows: &mut Rows, addresses: &[String]) -> Option<Press> {
+        let mut pressed = None;
+        rows.add(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.add_space(2.0);
+            theme::text(ui, Text::Label, ADDRESSES.get());
+            theme::text(ui, Text::Hint, ADDRESSES_HINT.get());
+            ui.add_space(4.0);
+            for address in addresses {
                 let name = say!("ลบ {}", "Remove {}", address);
-                if theme::close(ui, place, &name).clicked() {
-                    removed = Some(address);
-                }
-            });
-        }
-        if let Some(address) = removed {
-            let answer = self.pcs.remove_address(address);
-            self.take(answer);
-        }
-        ui.horizontal_wrapped(|ui| {
-            let field = egui::TextEdit::singleline(&mut self.typed_address)
-                .hint_text(ADDRESS.get())
-                .char_limit(253)
-                .align(egui::Align2::LEFT_CENTER)
-                .desired_width(270.0);
-            let field = ui.add(field).labelled_by(label.id);
-            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let is_there = !self.typed_address.trim().is_empty();
-            let clicked = ui.add_enabled(is_there, Button::new(ADD.get())).clicked();
-            if clicked || enter && is_there {
-                let answer = self.pcs.add_address(&self.typed_address);
-                if self.take(answer).is_some() {
-                    self.typed_address.clear();
+                let is_removed = parts::beside(
+                    ui,
+                    (theme::BUTTON, 60.0),
+                    |ui| {
+                        ui.add_space(parts::above_line(ui, Text::Body));
+                        theme::text(ui, Text::Body, address);
+                    },
+                    |ui| ui.add(Button::sign(Sign::Close, &name)).clicked(),
+                );
+                if is_removed {
+                    pressed = Some(Press::RemoveAddress(address.clone()));
                 }
             }
+            if show_field(ui, &mut self.typed_address, ADDRESS, ADD, 253) {
+                pressed = Some(Press::AddAddress);
+            }
+            ui.add_space(4.0);
         });
+        pressed
     }
+}
+
+/// Something to type in, with the button that takes it. Returns whether it is to be taken.
+fn show_field(
+    ui: &mut egui::Ui,
+    typed: &mut String,
+    hint: Words,
+    button: Words,
+    most: usize,
+) -> bool {
+    let width = theme::width_of(ui, Text::Label, button.get()) + 26.0;
+    let mut is_entered = false;
+    let is_there = !typed.trim().is_empty();
+    let most_wide = ui.available_width().min(460.0);
+    let is_clicked = parts::column(ui, most_wide, |ui| {
+        let field = |ui: &mut egui::Ui| {
+            let field = parts::field(ui, typed, hint.get(), most);
+            field
+                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, hint.get()));
+            is_entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        };
+        parts::beside(ui, (width, 130.0), field, |ui| {
+            let button = Button::new(button.get()).tall(FIELD);
+            ui.add_enabled(is_there, button).clicked()
+        })
+    });
+    is_there && (is_clicked || is_entered)
+}
+
+/// Why nothing connects, and what can be done about that.
+fn show_problem(ui: &mut egui::Ui, problem: Problem, may_be: bool, has_key: bool) -> Option<Press> {
+    let mut pressed = None;
+    parts::note(ui, Tone::Danger, None, |ui| {
+        theme::text(ui, Text::Body, problem.words().get());
+        if !has_key {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.add(Button::new(TRY_AGAIN.get())).clicked() {
+                pressed = Some(Press::Retry);
+            }
+            if may_be && ui.add(Button::new(CLOSE_MULTI_DESK.get())).clicked() {
+                pressed = Some(Press::CloseMultiDesk);
+            }
+        });
+    });
+    pressed
+}
+
+fn show_pcs(ui: &mut egui::Ui, shown: &Shown, seen: &[Id]) -> Option<Press> {
+    let mut pressed = None;
+    let is_only = shown.pcs.iter().filter(|pc| pc.linked && !pc.me).count() == 1;
+    for pc in shown.pcs.iter().filter(|pc| !pc.me) {
+        let look = Look {
+            is_seen: seen.contains(&pc.id),
+            is_only,
+            my_name: my_name(&shown.pcs),
+        };
+        let action = ui.push_id(pc.id.0, |ui| show_pc(ui, pc, look));
+        if let Some(action) = action.inner {
+            pressed = Some(Press::Pc(pc.id, action));
+        }
+        ui.add_space(parts::BETWEEN);
+    }
+    if shown.pcs.len() == 1 && shown.problem.is_none() {
+        parts::card(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
+                parts::tile(ui, Sign::Screen, false);
+                parts::column(ui, ui.available_width(), |ui| {
+                    theme::text(ui, Text::Body, NOBODY_HINT.get());
+                });
+            });
+        });
+    } else if shown.pcs.len() > 1 {
+        parts::section(ui, PLACES, Some(DRAG));
+        if let Some((id, place)) = show_picture(ui, &shown.pcs) {
+            pressed = Some(Press::Put(id, place));
+        }
+        if let Some(pc) = shown.pcs.iter().find(|pc| pc.apart) {
+            let text = say!(
+                "{} อยู่เฉียงกับเครื่องอื่น เมาส์ข้ามไปไม่ได้ ลากให้ตรงแถวหรือตรงคอลัมน์",
+                "{} stands askew, so the pointer cannot get there. Drag it into the same row or column as another PC",
+                pc.name
+            );
+            parts::status(ui, Tone::Warns, &text, &[], "");
+        }
+    }
+    pressed
 }
 
 // ---- A row ----
@@ -665,7 +858,7 @@ fn state(pc: &Pc) -> Words {
 }
 
 /// Why its screen cannot be seen, and what to do about it.
-fn why_not(pc: &Pc) -> Option<String> {
+fn why_not(pc: &Pc, my_name: &str) -> Option<String> {
     if !pc.linked {
         return None;
     }
@@ -678,75 +871,102 @@ fn why_not(pc: &Pc) -> Option<String> {
         Some(lets) if !lets.see => Some(say!(
             "ยังดูจอไม่ได้ เปิด “ดูจอเครื่องนี้” ให้ {} ใน Cast ที่ {} ก่อน",
             "You cannot see its screen yet. Turn on “See this screen” for {} in Cast on {} first",
-            pcs::my_name(),
+            my_name,
             pc.name
         )),
         Some(_) => None,
     }
 }
 
-/// The name, how it stands, and the button. Returns whether that was pressed.
-fn show_line(ui: &mut egui::Ui, pc: &Pc, is_seen: bool) -> bool {
-    const BUTTON: egui::Vec2 = vec2(132.0, theme::BUTTON);
-    let mut clicked = false;
-    ui.horizontal_top(|ui| {
-        let top = (BUTTON.y - ui.text_style_height(&TextStyle::Button)).max(0.0) / 2.0;
-        ui.spacing_mut().button_padding.y = top;
-        theme::stone(
-            ui,
-            match (is_seen, pc.linked) {
-                (true, _) => Stone::Whole,
-                (_, true) => Stone::Outline,
-                _ => Stone::Half,
-            },
-        );
-        let width = ui.available_width() - BUTTON.x - ui.spacing().item_spacing.x - 1.0;
-        show_column(ui, width, |ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            ui.add(Label::new(theme::strong(&pc.name)).truncate());
-            let is_live = pc.there || pc.guest;
-            // Not as high as a line with a button.
-            ui.spacing_mut().interact_size.y = 0.0;
-            ui.horizontal(|ui| {
-                if is_live {
-                    theme::live_dot(ui);
-                }
-                ui.label(state(pc).get());
-            });
-        });
-        let may = pc.linked && pc.lets.is_some_and(|lets| lets.see);
-        let text = if is_seen { SEEING } else { SEE }.get();
-        let button = if may && !is_seen {
-            theme::primary(ui, text)
-        } else {
-            Button::new(text)
-        };
-        let button = ui.add_enabled(may || is_seen, button.min_size(BUTTON));
-        belongs_to(ui, &button, &pc.name);
-        clicked = button.clicked();
-    });
-    clicked
+/// How a PC is shown.
+#[derive(Clone, Copy)]
+struct Look<'a> {
+    /// Its screen is open.
+    is_seen: bool,
+    /// There is no other, so to see its screen is what the user will do next.
+    is_only: bool,
+    my_name: &'a str,
 }
 
-fn show_pc(ui: &mut egui::Ui, pc: &Pc, is_seen: bool) -> Option<Action> {
-    let mut action = show_line(ui, pc, is_seen).then_some(Action::See);
-    if let Some(why) = why_not(pc) {
-        theme::hint(ui, &why);
+/// The name, how it stands, and the button to see its screen. Returns whether that was pressed.
+fn show_line(ui: &mut egui::Ui, pc: &Pc, look: Look) -> bool {
+    let is_seen = look.is_seen;
+    if !pc.linked && !is_seen {
+        show_state(ui, pc);
+        return false;
     }
-    for phone in &pc.phones {
-        ui.push_id(&phone.serial, |ui| {
-            if let Some(start) = show_phone(ui, phone) {
+    let may = pc.lets.is_some_and(|lets| lets.see);
+    let name = if is_seen { SEEING } else { SEE }.get();
+    let width = (theme::width_of(ui, Text::Label, name) + 26.0).max(BUTTON_WIDTH);
+    let button = match (may && !is_seen, look.is_only) {
+        (true, true) => Button::primary(name),
+        (true, false) => Button::soft(name),
+        _ => Button::new(name),
+    };
+    let says = |ui: &mut egui::Ui| show_state(ui, pc);
+    let is_pressed = parts::beside(ui, (width, 170.0), says, |ui| {
+        let button = ui.add_enabled(may || is_seen, button.wide(width));
+        parts::belongs_to(ui, &button, &pc.name);
+        button.clicked()
+    });
+    if let Some(why) = why_not(pc, look.my_name) {
+        ui.add_space(2.0);
+        parts::status(ui, Tone::Warns, &why, &[], "");
+    }
+    is_pressed
+}
+
+fn show_state(ui: &mut egui::Ui, pc: &Pc) {
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        parts::tile(ui, Sign::Screen, pc.linked);
+        parts::column(ui, ui.available_width(), |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            theme::text(ui, Text::Name, &pc.name);
+            let is_live = pc.there || pc.guest;
+            let tone = if is_live { Tone::Live } else { Tone::Quiet };
+            parts::status(ui, tone, state(pc).get(), &[], "");
+        });
+    });
+}
+
+fn show_pc(ui: &mut egui::Ui, pc: &Pc, look: Look) -> Option<Action> {
+    let mut action = None;
+    parts::group(ui, |rows| {
+        if !pc.linked {
+            let name = Words("ลบออกจากรายการ", "Remove from the list").get();
+            let is_removed = rows.add(|ui| {
+                let width = theme::width_of(ui, Text::Label, name) + 26.0;
+                let says = |ui: &mut egui::Ui| show_state(ui, pc);
+                parts::beside(ui, (width, 170.0), says, |ui| {
+                    let button = ui.add(Button::new(name));
+                    parts::belongs_to(ui, &button, &pc.name);
+                    button.clicked()
+                })
+            });
+            if is_removed {
+                action = Some(Action::Forget);
+            }
+            return;
+        }
+        if rows.add(|ui| show_line(ui, pc, look)) {
+            action = Some(Action::See);
+        }
+        for phone in &pc.phones {
+            let shown = rows.add(|ui| ui.push_id(&phone.serial, |ui| show_phone(ui, phone)));
+            if let Some(start) = shown.inner {
                 action = Some(Action::Tap(phone.serial.clone(), start));
             }
-        });
-    }
-    if !pc.linked {
-        let name = say!("ลบ {} ออกจากรายการ", "Remove {} from the list", pc.name);
-        if ui.button(name).clicked() {
-            action = Some(Action::Forget);
         }
-        return action;
-    }
+        if let Some(rights) = rows.add(|ui| show_rights(ui, pc)) {
+            action = Some(Action::Allow(rights));
+        }
+    });
+    action
+}
+
+/// What that PC may do here. Returns that, if it was changed.
+fn show_rights(ui: &mut egui::Ui, pc: &Pc) -> Option<Rights> {
     let mut rights = pc.allowed;
     let given: Vec<_> = (RIGHTS.iter())
         .filter(|right| *(right.get)(&mut rights))
@@ -758,48 +978,40 @@ fn show_pc(ui: &mut egui::Ui, pc: &Pc, is_seen: bool) -> Option<Action> {
         given.join(", ")
     };
     let title = Words("สิทธิ์บนเครื่องนี้", "What it may do here");
-    let header = egui::CollapsingHeader::new(title.get()).id_salt("rights");
-    let shown = header.show(ui, |ui| {
-        let mut is_changed = false;
+    let given = say!("ให้ทำได้: {}", "Allowed: {}", given);
+    let mut is_changed = false;
+    parts::fold(ui, title.get(), &pc.name, Some(&given), |ui| {
         for right in &RIGHTS {
             let below = right.means.map(Words::get);
-            is_changed |= theme::switch(ui, (right.get)(&mut rights), right.name.get(), below);
+            is_changed |= parts::switch(ui, (right.get)(&mut rights), right.name.get(), below);
         }
-        theme::hint(ui, RIGHTS_HINT.get());
-        if is_changed {
-            action = Some(Action::Allow(rights));
-        }
+        theme::text(ui, Text::Hint, RIGHTS_HINT.get());
     });
-    belongs_to(ui, &shown.header_response, &pc.name);
-    if shown.fully_closed() {
-        theme::hint(ui, &say!("ให้ทำได้: {}", "Allowed: {}", given));
-    }
-    action
+    is_changed.then_some(rights)
 }
+
+const BUTTON_WIDTH: f32 = 96.0;
 
 /// A device that is plugged into that PC. Returns whether to start or to stop there.
 fn show_phone(ui: &mut egui::Ui, phone: &Phone) -> Option<bool> {
-    const BUTTON: egui::Vec2 = vec2(96.0, theme::BUTTON);
-    let mut pressed = None;
-    ui.horizontal_top(|ui| {
-        let top = (BUTTON.y - ui.text_style_height(&TextStyle::Button)).max(0.0) / 2.0;
-        ui.spacing_mut().button_padding.y = top;
-        ui.add_space(36.0 + ui.spacing().item_spacing.x);
-        let width = ui.available_width() - BUTTON.x - ui.spacing().item_spacing.x - 1.0;
-        show_column(ui, width, |ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            ui.add(Label::new(&phone.name).truncate());
-            theme::hint(ui, &phone.status);
+    let says = |ui: &mut egui::Ui| {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            parts::tile(ui, Sign::Phone, phone.runs);
+            parts::column(ui, ui.available_width(), |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                theme::text(ui, Text::Label, &phone.name);
+                theme::text(ui, Text::Hint, &phone.status);
+            });
         });
+    };
+    parts::beside(ui, (BUTTON_WIDTH, 170.0), says, |ui| {
         let text = if phone.runs { STOP } else { START };
-        let button = Button::new(text.get()).min_size(BUTTON);
+        let button = Button::new(text.get()).wide(BUTTON_WIDTH);
         let button = ui.add_enabled(phone.ready || phone.runs, button);
-        belongs_to(ui, &button, &phone.name);
-        if button.clicked() {
-            pressed = Some(!phone.runs);
-        }
-    });
-    pressed
+        parts::belongs_to(ui, &button, &phone.name);
+        button.clicked().then_some(!phone.runs)
+    })
 }
 
 // ---- How they stand ----
@@ -836,26 +1048,71 @@ fn landing(from: (i8, i8), by: (f32, f32), room: Room) -> (i8, i8) {
     )
 }
 
+/// The desk, where each PC has a place in a row and a column.
+struct Desk {
+    room: Room,
+    ground: egui::Rect,
+    cell: egui::Vec2,
+    /// How much is seen of the free places all around, which are only there to be dragged to.
+    around: egui::Vec2,
+}
+
+impl Desk {
+    /// Around the places.
+    const EDGE: f32 = 8.0;
+
+    fn new(ui: &mut egui::Ui, room: Room) -> (Desk, egui::Rect) {
+        const WIDEST: f32 = 150.0;
+        let width = ui.available_width();
+        let within = width - 2.0 * Desk::EDGE;
+        let columns = |around: f32| room.wide as f32 - 2.0 + 2.0 * around;
+        // In a narrow window the PCs need the room more than what is around them.
+        let beside = if within / columns(1.0) < 100.0 {
+            0.35
+        } else {
+            1.0
+        };
+        let around = vec2(beside, 0.5);
+        let cell = vec2((within / columns(beside)).min(WIDEST), 62.0);
+        let rows = room.high as f32 - 2.0 + 2.0 * around.y;
+        let size = vec2(width, cell.y * rows + 2.0 * Desk::EDGE);
+        let (all, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        let size = vec2(cell.x * columns(beside), cell.y * rows);
+        let ground = egui::Rect::from_center_size(all.center(), size);
+        let desk = Desk {
+            room,
+            ground,
+            cell,
+            around,
+        };
+        (desk, all)
+    }
+
+    fn place(&self, (x, y): (i8, i8)) -> egui::Rect {
+        const GAP: f32 = 6.0;
+        let (x, y) = (i32::from(x) - self.room.left, i32::from(y) - self.room.top);
+        let hidden = egui::Vec2::splat(1.0) - self.around;
+        let at = (vec2(x as f32, y as f32) - hidden) * self.cell;
+        egui::Rect::from_min_size(self.ground.min + at, self.cell).shrink(GAP / 2.0)
+    }
+
+    /// Where a PC ends that was moved so far.
+    fn landing(&self, pc: &Pc, by: egui::Vec2) -> (i8, i8) {
+        let by = by / self.cell;
+        landing(pc.place, (by.x, by.y), self.room)
+    }
+}
+
 /// The PCs as they stand on the desk. Each is dragged to another place, or moved with the arrow keys.
 fn show_picture(ui: &mut egui::Ui, pcs: &[Pc]) -> Option<(Id, (i8, i8))> {
-    const GAP: f32 = 6.0;
-    let room = room(pcs);
-    let width = (ui.available_width() / room.wide as f32).min(150.0);
-    let cell = vec2(width, 62.0);
-    let size = vec2(cell.x * room.wide as f32, cell.y * room.high as f32);
-    let (ground, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-    let place = |(x, y): (i8, i8)| {
-        let (x, y) = (i32::from(x) - room.left, i32::from(y) - room.top);
-        let at = ground.min + vec2(cell.x * x as f32, cell.y * y as f32);
-        egui::Rect::from_min_size(at, cell).shrink(GAP / 2.0)
-    };
+    let (desk, all) = Desk::new(ui, room(pcs));
     let colours = theme::colours(ui);
     let mut moved = None;
     let mut held = None;
     let mut boxes = Vec::new();
     for pc in pcs {
         let id = ui.scope_id().with(("pc", pc.id.0));
-        let response = ui.interact(place(pc.place), id, egui::Sense::click_and_drag());
+        let response = ui.interact(desk.place(pc.place), id, egui::Sense::click_and_drag());
         let says = say!(
             "{} {} ย้ายด้วยปุ่มลูกศร",
             "{} {}, move it with the arrow keys",
@@ -876,7 +1133,7 @@ fn show_picture(ui: &mut egui::Ui, pcs: &[Pc]) -> Option<(Id, (i8, i8))> {
                 .data(|data| data.get_temp::<egui::Vec2>(by))
                 .unwrap_or_default();
             ui.data_mut(|data| data.remove_temp::<egui::Vec2>(by));
-            let to = landing(pc.place, (sum.x / cell.x, sum.y / cell.y), room);
+            let to = desk.landing(pc, sum);
             if to != pc.place {
                 moved = Some((pc.id, to));
             }
@@ -895,7 +1152,7 @@ fn show_picture(ui: &mut egui::Ui, pcs: &[Pc]) -> Option<(Id, (i8, i8))> {
                 (egui::Key::ArrowDown, (0.0, 1.0)),
             ] {
                 if ui.input(|i| i.key_pressed(key)) {
-                    let to = landing(pc.place, by, room);
+                    let to = landing(pc.place, by, desk.room);
                     if to != pc.place {
                         moved = Some((pc.id, to));
                     }
@@ -904,70 +1161,196 @@ fn show_picture(ui: &mut egui::Ui, pcs: &[Pc]) -> Option<(Id, (i8, i8))> {
         }
         boxes.push(response.on_hover_cursor(egui::CursorIcon::Grab));
     }
-    let painter = ui.painter();
-    let line = egui::Stroke::new(1.0, colours.line);
-    let round = egui::CornerRadius::same(9);
-    let target = held.and_then(|(id, by)| {
-        let pc = pcs.iter().find(|pc| pc.id == id)?;
-        Some(landing(pc.place, (by.x / cell.x, by.y / cell.y), room))
-    });
-    for x in room.left..room.left + room.wide {
-        for y in room.top..room.top + room.high {
-            let spot = (x as i8, y as i8);
-            let is_target = target == Some(spot);
-            let line = if is_target {
-                egui::Stroke::new(2.0, colours.accent)
-            } else {
-                line
-            };
-            painter.rect_stroke(place(spot), round, line, egui::StrokeKind::Inside);
-        }
-    }
-    let has_mouse = |pc: &Pc| {
-        if pcs.iter().any(|other| other.there) {
-            pc.there
-        } else {
-            pc.me
-        }
-    };
+    let is_near = |response: &egui::Response| response.hovered() || response.has_focus();
+    let is_moving = held.is_some() || boxes.iter().any(is_near);
+    let shown = parts::turn(ui, ui.scope_id().with("places"), is_moving, theme::CALM);
+    let inside = egui::StrokeKind::Inside;
+    let edge = egui::Stroke::new(1.0, colours.line);
+    (ui.painter()).rect(all, theme::CARD, colours.ground, edge, inside);
+    let painter = ui.painter_at(all.shrink(1.0));
+    show_places(&painter, &desk, colours, shown);
+    // The mouse is here, unless it is with one of the others.
+    let is_away = pcs.iter().any(|pc| pc.there);
     // The one that is held comes last, over the others.
     let mut order: Vec<_> = pcs.iter().zip(&boxes).collect();
     order.sort_by_key(|(pc, _)| held.is_some_and(|(id, _)| id == pc.id));
     for (pc, response) in order {
-        let by = held
-            .filter(|(id, _)| *id == pc.id)
-            .map_or(egui::Vec2::ZERO, |(_, by)| by);
-        let rect = place(pc.place).translate(by);
-        let (fill, ink) = if has_mouse(pc) {
-            (colours.accent, colours.accent_ink)
-        } else if pc.linked {
-            (colours.field, colours.ink)
-        } else {
-            (colours.sky, colours.ink_2)
-        };
-        painter.rect_filled(rect, round, fill);
-        painter.rect_stroke(rect, round, line, egui::StrokeKind::Inside);
-        let text = |text: &str, family, size, at: f32| {
-            let font = egui::FontId::new(size, family);
-            let mut job = egui::text::LayoutJob::simple_singleline(text.into(), font, ink);
-            job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - 12.0);
-            let laid = painter.layout_job(job);
-            let middle = rect.center() + vec2(-laid.size().x / 2.0, at - laid.size().y / 2.0);
-            painter.galley(middle, laid, ink);
-        };
-        text(&pc.name, theme::strong_family(), 14.0, -9.0);
-        text(state(pc).get(), egui::FontFamily::Proportional, 12.0, 10.0);
-        if response.hovered() && pc.name.chars().count() > 14 {
+        let by = held.filter(|(id, _)| *id == pc.id).map(|(_, by)| by);
+        if let Some(by) = by {
+            // Whoever stands there changes places with it.
+            let target = desk.place(desk.landing(pc, by));
+            let line = egui::Stroke::new(2.0, colours.accent);
+            painter.rect(target, CONTROL, colours.press, line, inside);
+        }
+        let by = by.unwrap_or_default();
+        let has_mouse = if is_away { pc.there } else { pc.me };
+        let place = desk.place(pc.place).translate(by);
+        if !draw_pc(&painter, place, pc, has_mouse, colours) && response.hovered() {
             response.clone().on_hover_text(&pc.name);
         }
     }
-    ui.add_space(4.0);
     moved
 }
 
+/// Where the PCs can be dragged to.
+fn show_places(painter: &egui::Painter, desk: &Desk, colours: &theme::Colours, shown: f32) {
+    if shown == 0.0 {
+        return;
+    }
+    let line = egui::Stroke::new(1.0, colours.line_2.gamma_multiply(shown));
+    let room = desk.room;
+    for x in room.left..room.left + room.wide {
+        for y in room.top..room.top + room.high {
+            let place = desk.place((x as i8, y as i8));
+            painter.rect_stroke(place, CONTROL, line, egui::StrokeKind::Inside);
+        }
+    }
+}
+
+/// A PC on the desk: its name, and how it stands where there is room for that. Returns whether all of the name is to
+/// be seen.
+fn draw_pc(
+    painter: &egui::Painter,
+    place: egui::Rect,
+    pc: &Pc,
+    has_mouse: bool,
+    colours: &theme::Colours,
+) -> bool {
+    const SIGN: f32 = 13.0;
+    let (fill, edge, ink) = if has_mouse && !colours.is_contrast {
+        (colours.stage, colours.edge, colours.ink)
+    } else if pc.linked {
+        (colours.raised, colours.edge, colours.ink)
+    } else {
+        (colours.surface, colours.line_2, colours.ink_2)
+    };
+    let line = egui::Stroke::new(1.0, edge);
+    painter.rect(place, CONTROL, fill, line, egui::StrokeKind::Inside);
+    let room = place.width() - 10.0;
+    let laid = |text: &str, kind: Text, room: f32| {
+        let mut job = egui::text::LayoutJob::simple_singleline(text.into(), kind.font(), ink);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(room);
+        painter.layout_job(job)
+    };
+    let name = laid(&pc.name, Text::Name, room);
+    let is_whole = !name.elided;
+    let sign = if has_mouse { SIGN + 4.0 } else { 0.0 };
+    let below = laid(state(pc).get(), Text::Small, f32::INFINITY);
+    let below = (below.size().x + sign <= room).then_some(below);
+    let width = below.as_ref().map_or(0.0, |below| below.size().x) + sign;
+    // Without a line below, the name is in the middle.
+    let lower = if width > 0.0 { 9.0 } else { 0.0 };
+    let middle = place.center();
+    let at = middle - vec2(name.size().x / 2.0, name.size().y / 2.0 + lower);
+    painter.galley(at, name, ink);
+    let mut at = middle + vec2(-width / 2.0, lower + 2.0);
+    if has_mouse {
+        let gap = if below.is_some() { 0.0 } else { 2.0 };
+        let sign =
+            egui::Rect::from_center_size(at + vec2(SIGN / 2.0 + gap, 0.0), egui::Vec2::splat(SIGN));
+        parts::draw(painter, Sign::Pointer, sign, ink);
+        at.x += SIGN + 4.0;
+    }
+    if let Some(below) = below {
+        painter.galley(at - vec2(0.0, below.size().y / 2.0), below, ink);
+    }
+    is_whole
+}
+
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    // ---- For the pictures ----
+
+    pub fn draw_lookers(ui: &mut egui::Ui, text: &str) {
+        show_lookers(ui, text);
+    }
+
+    pub fn draw_linked(ui: &mut egui::Ui, shown: &Shown) {
+        show_linked(ui, &shown.pcs, &[]);
+    }
+
+    pub fn draw(ui: &mut egui::Ui, shown: &Shown) {
+        let mut page = Page {
+            changing: !shown.addresses.is_empty(),
+            admin: Some(Admin {
+                can: true,
+                on: false,
+                now: false,
+                asking: None,
+            }),
+            ..Page::default()
+        };
+        page.show(ui, shown, &[], true, true);
+    }
+
+    /// The page in each of its states, with made-up PCs.
+    pub fn samples() -> Vec<(&'static str, Shown)> {
+        let named = |n, place, name: &str| {
+            let name = name.into();
+            Pc {
+                name,
+                ..pc(n, place)
+            }
+        };
+        let mut me = named(1, (0, 0), "Studio-PC");
+        let mut other = named(2, (1, 0), "Living-Room");
+        other.lets = Some(Rights {
+            see: true,
+            steer: true,
+            ..Rights::NONE
+        });
+        other.phones.push(Phone {
+            serial: "S".into(),
+            name: "Galaxy A54".into(),
+            status: "พร้อม".into(),
+            runs: false,
+            ready: true,
+        });
+        let away = Pc {
+            linked: false,
+            lets: None,
+            ..named(3, (1, -1), "Old-Laptop")
+        };
+        let mut told = named(4, (-1, 0), "Office-PC");
+        let shown = |pcs: Vec<Pc>| Shown {
+            on: true,
+            has_key: true,
+            starting: false,
+            problem: None,
+            pcs,
+            addresses: Vec::new(),
+        };
+        let one = shown(vec![me.clone(), other.clone()]);
+        other.there = true;
+        me.guest = false;
+        told.apart = true;
+        let mut many = shown(vec![me.clone(), other, away, told]);
+        many.addresses.push("office-pc.tail1234.ts.net".into());
+        let nobody = shown(vec![me.clone()]);
+        let off = Shown {
+            on: false,
+            ..shown(vec![me.clone()])
+        };
+        let failed = Shown {
+            problem: Some(Problem::Port),
+            ..shown(vec![me])
+        };
+        let new = Shown {
+            has_key: false,
+            on: false,
+            ..shown(Vec::new())
+        };
+        vec![
+            ("pcs", one),
+            ("pcs-many", many),
+            ("pcs-nobody", nobody),
+            ("pcs-off", off),
+            ("pcs-failed", failed),
+            ("pcs-new", new),
+        ]
+    }
 
     fn pc(n: u8, place: (i8, i8)) -> Pc {
         Pc {
@@ -1005,18 +1388,19 @@ mod tests {
     #[test]
     fn says_what_keeps_its_screen_from_being_seen() {
         let mut other = pc(2, (1, 0));
-        assert!(why_not(&other).unwrap().contains("ดูจอเครื่องนี้"));
+        let why = why_not(&other, "PC-1").unwrap();
+        assert!(why.contains("ดูจอเครื่องนี้") && why.contains("PC-1") && why.contains("PC-2"));
         other.lets = None;
-        assert!(why_not(&other).unwrap().contains("รุ่นเก่า"));
+        assert!(why_not(&other, "PC-1").unwrap().contains("รุ่นเก่า"));
         let see = Rights {
             see: true,
             ..Rights::NONE
         };
         other.lets = Some(see);
-        assert_eq!(why_not(&other), None);
+        assert_eq!(why_not(&other, "PC-1"), None);
         other.linked = false;
         other.lets = None;
-        assert_eq!(why_not(&other), None);
+        assert_eq!(why_not(&other, "PC-1"), None);
     }
 
     /// Runs `add` in a window of that width, once for each list of events.
@@ -1054,7 +1438,12 @@ mod tests {
         });
         let pcs = [pc(1, (0, 0)), other];
         frames(330.0, vec![vec![]; 3], |ui| {
-            show_pc(ui, &pcs[1], false);
+            let look = Look {
+                is_seen: false,
+                is_only: true,
+                my_name: my_name(&pcs),
+            };
+            show_pc(ui, &pcs[1], look);
             show_picture(ui, &pcs);
         });
     }

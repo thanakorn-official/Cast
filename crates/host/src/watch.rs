@@ -29,10 +29,13 @@ use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::picture::{Canvas, Decoded, Decoder, device, place_in};
 use crate::say;
+use crate::sign::{INK, fill, rgb};
 use crate::words::Words;
 
 /// How long a lost connection is tried again.
 const PATIENCE: Duration = Duration::from_secs(20);
+/// The ground while there is no picture yet: that of the window in the dark.
+const WAITS: COLORREF = rgb(0x141216);
 const TRY_EVERY: u32 = 1000;
 /// The other PC makes a new picture for each size, so only the last one of a drag counts.
 const SETTLES: u32 = 400;
@@ -702,10 +705,12 @@ impl Pane {
             bottom: self.client.1 as i32,
         };
         unsafe {
-            FillRect(dc, &area, HBRUSH(GetStockObject(BLACK_BRUSH).0));
             if self.canvas.is_some() {
+                // Around the picture, as on a screen that is off.
+                fill(dc, &area, COLORREF(0));
                 return;
             }
+            fill(dc, &area, WAITS);
             let dpi = GetDpiForWindow(self.window).max(96) as i32;
             let font = LOGFONTW {
                 lfHeight: -18 * dpi / 96,
@@ -717,7 +722,7 @@ impl Pane {
             let font = CreateFontIndirectW(&font);
             let before = SelectObject(dc, font.into());
             SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, COLORREF(0x00e6_e6e6));
+            SetTextColor(dc, INK);
             let mut text: Vec<u16> = self.text.encode_utf16().collect();
             let how = DT_CENTER | DT_WORDBREAK | DT_NOPREFIX;
             let margin = 32 * dpi / 96;

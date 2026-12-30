@@ -5,11 +5,16 @@ import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.res.ColorStateList;
+import android.content.res.Configuration;
+import android.graphics.Color;
 import android.graphics.Insets;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.InsetDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -87,16 +92,22 @@ public final class Home extends Activity {
     private boolean visible;
     private boolean inSettings;
 
-    private TextView status;
+    /** The ground on which the moai stands. It has the colour of Cast while the PC is there. */
+    private FrameLayout stage;
+    private ImageView moai;
+    private TextView title;
+    private TextView lead;
+    private TextView trouble;
     private LinearLayout steps;
-    private final TextView[] stepTexts = new TextView[3];
+    private final Step[] step = new Step[3];
     private Button settings;
     private LinearLayout ready;
     private RadioGroup choices;
     private final RadioButton[] choice = new RadioButton[MODES.length];
     private TextView limit;
+    /** Below what scrolls, so that the button is always there, with a line above. */
+    private LinearLayout foot;
     private Button start;
-    private TextView trouble;
     /** What is on the screen now, so that a screen reader is not told the same again and again. */
     private String shown = "";
 
@@ -108,6 +119,15 @@ public final class Home extends Activity {
             mode = state.getString("mode", mode);
         }
         build();
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration now) {
+        super.onConfigurationChanged(now);
+        // A phone on its side has room beside the moai, not below it.
+        build();
+        shown = "";
+        show();
     }
 
     @Override
@@ -214,10 +234,13 @@ public final class Home extends Activity {
         if (all.equals(shown)) return;
         shown = all;
 
-        status.setText(there ? getString(R.string.connected, pc) : getString(R.string.not_yet));
-        status.setTextColor(getColor(there ? R.color.live : R.color.ink_2));
+        stage.setBackgroundColor(getColor(there ? R.color.stage : R.color.quiet));
+        moai.setAlpha(there ? 1 : 0.5f);
+        title.setText(there ? getString(R.string.connected, pc) : getString(R.string.lead));
+        lead.setText(there ? R.string.choose : R.string.not_yet);
         steps.setVisibility(there ? View.GONE : View.VISIBLE);
         ready.setVisibility(there ? View.VISIBLE : View.GONE);
+        foot.setVisibility(there ? View.VISIBLE : View.GONE);
 
         showStep(0, cable, R.string.step_cable, R.string.step_cable_how);
         showStep(1, debugging, R.string.step_debugging,
@@ -250,23 +273,20 @@ public final class Home extends Activity {
     }
 
     private void showStep(int i, boolean done, int what, int how) {
-        SpannableStringBuilder text = new SpannableStringBuilder();
-        text.append(done ? "✓  " : (i + 1) + "  ").append(getString(what));
-        text.setSpan(new StyleSpan(Typeface.BOLD), 0, text.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        if (done) {
-            text.setSpan(new ForegroundColorSpan(getColor(R.color.live)), 0, text.length(),
-                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        } else {
-            append(text, getString(how));
-        }
-        stepTexts[i].setText(text);
-        stepTexts[i].setContentDescription(done ? getString(R.string.done, getString(what)) : null);
+        Step row = step[i];
+        row.number.setText(done ? "✓" : Integer.toString(i + 1));
+        row.number.setTextColor(getColor(done ? R.color.good : R.color.ink));
+        row.number.setBackground(disc(done ? R.color.good_soft : R.color.quiet));
+        row.what.setText(what);
+        row.how.setText(how);
+        row.how.setVisibility(done ? View.GONE : View.VISIBLE);
+        row.all.setContentDescription(done ? getString(R.string.done, getString(what)) : null);
     }
 
     private void append(SpannableStringBuilder text, String more) {
         int from = text.length();
         text.append("\n").append(more);
-        text.setSpan(new RelativeSizeSpan(0.875f), from, text.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        text.setSpan(new RelativeSizeSpan(0.9f), from, text.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         text.setSpan(new ForegroundColorSpan(getColor(R.color.ink_2)), from, text.length(),
                 Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
     }
@@ -290,112 +310,197 @@ public final class Home extends Activity {
 
     // ---- Building it ----
 
-    private void build() {
-        LinearLayout column = new LinearLayout(this);
-        column.setOrientation(LinearLayout.VERTICAL);
-        column.setPadding(dp(20), dp(20), dp(20), dp(24));
+    /** One of the things to do until the PC is there. */
+    private static final class Step {
+        LinearLayout all;
+        TextView number;
+        TextView what;
+        TextView how;
+    }
 
-        ImageView moai = new ImageView(this);
+    private void build() {
+        Configuration window = getResources().getConfiguration();
+        boolean onItsSide = window.screenWidthDp >= 560 && window.screenHeightDp < 480;
+
+        stage = new FrameLayout(this);
+        moai = new ImageView(this);
         moai.setImageResource(R.drawable.moai);
         moai.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        LinearLayout.LayoutParams place = new LinearLayout.LayoutParams(dp(112), dp(112));
-        place.gravity = Gravity.CENTER_HORIZONTAL;
-        column.addView(moai, place);
+        int size = dp(onItsSide ? 176 : 144);
+        FrameLayout.LayoutParams stands = new FrameLayout.LayoutParams(
+                size, size, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        stands.topMargin = dp(20);
+        stage.addView(moai, stands);
+        // The picture has a little free space below the statue.
+        moai.setTranslationY(size * 0.02f);
 
-        TextView title = text(22, R.color.ink);
-        title.setText(R.string.lead);
+        LinearLayout column = column();
+        column.setPadding(dp(20), dp(20), dp(20), dp(24));
+        title = text(26, R.color.ink);
         title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setGravity(Gravity.CENTER);
         title.setAccessibilityHeading(true);
-        column.addView(title, wide(8));
-        status = text(16, R.color.ink_2);
-        status.setGravity(Gravity.CENTER);
-        status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        column.addView(status, wide(6));
-
-        steps = new LinearLayout(this);
-        steps.setOrientation(LinearLayout.VERTICAL);
-        for (int i = 0; i < stepTexts.length; i++) {
-            stepTexts[i] = text(16, R.color.ink);
-            stepTexts[i].setPadding(dp(16), dp(14), dp(16), dp(14));
-            stepTexts[i].setBackground(box(R.color.field, R.color.line));
-            steps.addView(stepTexts[i], wide(10));
-            if (i == 1) {
-                settings = button(R.string.open_settings, R.color.field, R.color.ink, R.color.line);
-                settings.setOnClickListener(view -> openSettings());
-                steps.addView(settings, wide(8));
-            }
-        }
-        column.addView(steps, wide(14));
-
-        ready = new LinearLayout(this);
-        ready.setOrientation(LinearLayout.VERTICAL);
-        choices = new RadioGroup(this);
-        for (int i = 0; i < MODES.length; i++) {
-            final String chosenMode = MODES[i];
-            RadioButton button = new RadioButton(this);
-            button.setId(View.generateViewId());
-            SpannableStringBuilder text = new SpannableStringBuilder(getString(NAMES[i]));
-            text.setSpan(new StyleSpan(Typeface.BOLD), 0, text.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            append(text, getString(MEANINGS[i]));
-            button.setText(text);
-            button.setTextSize(16);
-            button.setTextColor(getColor(R.color.ink));
-            button.setButtonTintList(new ColorStateList(new int[][] {{android.R.attr.state_checked}, {}},
-                    new int[] {getColor(R.color.accent), getColor(R.color.ink_2)}));
-            button.setPadding(dp(10), dp(12), dp(16), dp(12));
-            button.setBackground(pressable(box(R.color.field, R.color.line)));
-            button.setOnClickListener(view -> {
-                mode = chosenMode;
-                chosen = true;
-            });
-            choice[i] = button;
-            RadioGroup.LayoutParams row = new RadioGroup.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            row.topMargin = dp(10);
-            choices.addView(button, row);
-        }
-        ready.addView(choices, wide(0));
-        limit = text(14, R.color.ink_2);
-        ready.addView(limit, wide(10));
+        title.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        column.addView(title, wide(0));
+        lead = text(15, R.color.ink_2);
+        column.addView(lead, wide(4));
         trouble = text(15, R.color.danger);
         trouble.setPadding(dp(16), dp(12), dp(16), dp(12));
-        trouble.setBackground(box(R.color.danger_soft, R.color.danger_soft));
+        trouble.setBackground(box(R.color.danger_soft, R.color.danger_soft, 14));
         trouble.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        ready.addView(trouble, wide(14));
+        column.addView(trouble, wide(16));
+
+        steps = card(column());
+        for (int i = 0; i < step.length; i++) {
+            step[i] = new Step();
+            steps.addView(buildStep(step[i], i == 1), wide(0));
+        }
+        column.addView(steps, wide(20));
+
+        ready = column();
+        choices = new RadioGroup(this);
+        for (int i = 0; i < MODES.length; i++) {
+            choice[i] = buildChoice(i);
+            choices.addView(choice[i], new RadioGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        }
+        ready.addView(card(choices), wide(0));
+        limit = text(14, R.color.ink_2);
+        ready.addView(limit, wide(12));
+        column.addView(ready, wide(20));
+
+        LinearLayout go = column();
+        go.setPadding(dp(20), dp(12), dp(20), dp(12));
         start = button(R.string.start, R.color.accent, R.color.accent_ink, R.color.accent);
-        start.setTextSize(18);
-        start.setMinHeight(dp(56));
+        start.setTextSize(17);
+        start.setMinHeight(dp(54));
         start.setOnClickListener(view -> begin());
-        ready.addView(start, wide(16));
-        TextView stop = text(14, R.color.ink_2);
+        go.addView(start, wide(0));
+        TextView stop = text(13, R.color.ink_2);
         stop.setText(R.string.how_to_stop);
         stop.setGravity(Gravity.CENTER);
-        ready.addView(stop, wide(10));
-        column.addView(ready, wide(8));
+        go.addView(stop, wide(8));
 
-        int width = Math.min(getResources().getDisplayMetrics().widthPixels, dp(520));
-        FrameLayout middle = new FrameLayout(this);
-        middle.addView(column, new FrameLayout.LayoutParams(
-                width, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL));
-        // It turns without being built anew.
-        middle.addOnLayoutChangeListener((view, left, top, right, bottom, l, t, r, b) -> {
-            int now = Math.min(right - left, dp(520));
-            if (now > 0 && column.getLayoutParams().width != now) {
-                column.getLayoutParams().width = now;
-                column.post(column::requestLayout);
-            }
-        });
-        ScrollView all = new ScrollView(this);
-        all.setFillViewport(true);
-        all.setBackgroundColor(getColor(R.color.sky));
-        all.addView(middle);
+        ScrollView scrolls = new ScrollView(this);
+        scrolls.addView(middle(column));
+        View line = new View(this);
+        line.setBackgroundColor(getColor(R.color.line));
+        foot = column();
+        foot.addView(line, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
+        foot.addView(middle(go), wide(0));
+
+        LinearLayout page = column();
+        LinearLayout all = page;
+        if (onItsSide) {
+            all = new LinearLayout(this);
+            all.addView(stage, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 2));
+            all.addView(page, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 3));
+        } else {
+            page.addView(stage, wide(0));
+        }
+        page.addView(scrolls, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        page.addView(foot, wide(0));
+        all.setBackgroundColor(getColor(R.color.surface));
+        // The colours go to the edges of the screen, and what is on them stays clear of the bars and the camera.
         all.setOnApplyWindowInsetsListener((view, insets) -> {
             Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-            view.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+            stage.setPadding(bars.left, bars.top, onItsSide ? 0 : bars.right, 0);
+            scrolls.setPadding(onItsSide ? 0 : bars.left, onItsSide ? bars.top : 0, bars.right, 0);
+            foot.setPadding(onItsSide ? 0 : bars.left, 0, bars.right, 0);
+            page.setPadding(0, 0, 0, bars.bottom);
             return WindowInsets.CONSUMED;
         });
+        reachEdges();
         setContentView(all);
+    }
+
+    /** Android 15 and later do this anyway, and call it outdated. Those before have to be told. */
+    @SuppressWarnings("deprecation")
+    private void reachEdges() {
+        getWindow().setDecorFitsSystemWindows(false);
+    }
+
+    private View buildStep(Step row, boolean hasButton) {
+        row.all = new LinearLayout(this);
+        row.all.setPadding(dp(16), dp(14), dp(16), dp(14));
+        row.all.setScreenReaderFocusable(true);
+        row.number = text(14, R.color.ink);
+        row.number.setTypeface(Typeface.DEFAULT_BOLD);
+        row.number.setGravity(Gravity.CENTER);
+        row.all.addView(row.number, new LinearLayout.LayoutParams(dp(28), dp(28)));
+        LinearLayout words = column();
+        row.what = text(16, R.color.ink);
+        row.what.setTypeface(Typeface.DEFAULT_BOLD);
+        words.addView(row.what, wide(2));
+        row.how = text(14, R.color.ink_2);
+        words.addView(row.how, wide(2));
+        if (hasButton) {
+            settings = button(R.string.open_settings, R.color.raised, R.color.ink, R.color.line_2);
+            settings.setOnClickListener(view -> openSettings());
+            words.addView(settings, wide(10));
+        }
+        LinearLayout.LayoutParams beside = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        beside.setMarginStart(dp(14));
+        row.all.addView(words, beside);
+        return row.all;
+    }
+
+    private RadioButton buildChoice(int i) {
+        RadioButton button = new RadioButton(this);
+        button.setId(View.generateViewId());
+        SpannableStringBuilder text = new SpannableStringBuilder(getString(NAMES[i]));
+        text.setSpan(new StyleSpan(Typeface.BOLD), 0, text.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        append(text, getString(MEANINGS[i]));
+        button.setText(text);
+        button.setTextSize(16);
+        button.setTextColor(getColor(R.color.ink));
+        int[][] states = {{android.R.attr.state_checked}, {}};
+        button.setButtonTintList(new ColorStateList(
+                states, new int[] {getColor(R.color.accent), getColor(R.color.ink_2)}));
+        // The mark is as far from the edge as the text of the steps.
+        button.setButtonDrawable(new InsetDrawable(button.getButtonDrawable(), dp(8), 0, 0, 0));
+        button.setPadding(dp(8), dp(14), dp(16), dp(14));
+        StateListDrawable ground = new StateListDrawable();
+        ground.addState(states[0], new ColorDrawable(getColor(R.color.accent_soft)));
+        ground.addState(states[1], new ColorDrawable(Color.TRANSPARENT));
+        button.setBackground(pressable(ground, new ColorDrawable(Color.WHITE)));
+        button.setOnClickListener(view -> {
+            mode = MODES[i];
+            chosen = true;
+        });
+        return button;
+    }
+
+    private LinearLayout column() {
+        LinearLayout column = new LinearLayout(this);
+        column.setOrientation(LinearLayout.VERTICAL);
+        return column;
+    }
+
+    /** Things that belong together, with a line between them. */
+    private <T extends LinearLayout> T card(T rows) {
+        GradientDrawable line = new GradientDrawable();
+        line.setColor(getColor(R.color.line));
+        line.setSize(1, dp(1));
+        rows.setDividerDrawable(line);
+        rows.setShowDividers(LinearLayout.SHOW_DIVIDER_MIDDLE);
+        rows.setBackground(box(R.color.raised, R.color.line, 14));
+        // What is in it leaves the edge free, and is cut off where that is round.
+        rows.setPadding(dp(1), dp(1), dp(1), dp(1));
+        rows.setClipToOutline(true);
+        return rows;
+    }
+
+    /** `what`, not wider than can be read well, in the middle. */
+    private View middle(View what) {
+        FrameLayout middle = new FrameLayout(this);
+        middle.addView(what, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        middle.addOnLayoutChangeListener((view, left, top, right, bottom, l, t, r, b) -> {
+            int side = Math.max(0, (right - left - view.getPaddingLeft() - dp(560)) / 2);
+            if (view.getPaddingLeft() == side) return;
+            view.post(() -> view.setPadding(side, 0, side, 0));
+        });
+        return middle;
     }
 
     private TextView text(int size, int colour) {
@@ -414,20 +519,27 @@ public final class Home extends Activity {
         button.setTextColor(getColor(ink));
         button.setMinHeight(dp(48));
         button.setStateListAnimator(null);
-        button.setBackground(pressable(box(ground, line)));
+        button.setBackground(pressable(box(ground, line, 12), null));
         return button;
     }
 
-    private Drawable pressable(Drawable ground) {
-        return new RippleDrawable(ColorStateList.valueOf(getColor(R.color.ripple)), ground, null);
+    private Drawable pressable(Drawable ground, Drawable where) {
+        return new RippleDrawable(ColorStateList.valueOf(getColor(R.color.ripple)), ground, where);
     }
 
-    private GradientDrawable box(int ground, int line) {
+    private GradientDrawable box(int ground, int line, int round) {
         GradientDrawable box = new GradientDrawable();
         box.setColor(getColor(ground));
         box.setStroke(dp(1), getColor(line));
-        box.setCornerRadius(dp(12));
+        box.setCornerRadius(dp(round));
         return box;
+    }
+
+    private Drawable disc(int ground) {
+        GradientDrawable disc = new GradientDrawable();
+        disc.setShape(GradientDrawable.OVAL);
+        disc.setColor(getColor(ground));
+        return disc;
     }
 
     private static LinearLayout.LayoutParams below(int margin) {

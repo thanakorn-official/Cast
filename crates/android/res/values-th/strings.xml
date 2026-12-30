@@ -2,6 +2,7 @@
 <resources>
     <string name="lead">ใช้เครื่องนี้เป็นจอของคอม</string>
     <string name="connected">ต่อกับ %s แล้ว</string>
+    <string name="choose">เลือกว่าจะใช้เป็นจอแบบไหน แล้วกดเริ่ม</string>
     <string name="not_yet">ยังไม่ได้ต่อกับคอม ทำให้ครบ 3 ข้อ แล้วปุ่มเริ่มจะขึ้นเอง</string>
     <string name="step_cable">เสียบสาย USB กับคอม</string>
     <string name="step_cable_how">ใช้สายที่ส่งข้อมูลได้ สายที่ชาร์จได้อย่างเดียวใช้ไม่ได้</string>
@@ -13,15 +14,15 @@
     <string name="step_pc_how">ต้องเป็นรุ่น 0.10 ขึ้นไป ถ้าเครื่องนี้ถามว่าอนุญาตให้แก้ไขข้อบกพร่องไหม ให้กดอนุญาต</string>
     <string name="done">เสร็จแล้ว: %s</string>
     <string name="mirror">แสดงซ้ำ</string>
-    <string name="mirror_means">เห็นภาพเดียวกับจอหลักของคอม</string>
+    <string name="mirror_means">แสดงภาพเดียวกับจอคอม</string>
     <string name="extend">จอเสริม</string>
-    <string name="extend_means">เป็นอีกจอหนึ่ง ลากหน้าต่างมาวางได้</string>
+    <string name="extend_means">เป็นอีกจอข้างจอคอม ลากหน้าต่างมาวางได้</string>
     <string name="main">จอหลัก</string>
-    <string name="main_means">ทุกหน้าต่างย้ายมาที่นี่ จออื่นของคอมดับจนกว่าจะหยุด</string>
-    <string name="needs_driver">ต้องติดตั้งไดรเวอร์จอเสมือนในคอมก่อน เปิด Cast ในคอมแล้วกด ติดตั้งไดรเวอร์</string>
+    <string name="main_means">ย้ายทุกหน้าต่างมาที่นี่ และปิดจออื่นของคอมไว้จนกว่าจะหยุด</string>
+    <string name="needs_driver">จอเสริมและจอหลักต้องใช้ไดรเวอร์ในคอมก่อน เปิด Cast ในคอม แล้วกดติดตั้งไดรเวอร์</string>
     <string name="busy">อีกเครื่องใช้จอเสริมหรือจอหลักอยู่ ใช้ได้ทีละเครื่อง</string>
     <string name="start">เริ่ม</string>
-    <string name="starting">กำลังเริ่ม</string>
+    <string name="starting">กำลังเริ่ม…</string>
     <string name="how_to_stop">หยุดได้ด้วยปุ่มย้อนกลับของเครื่องนี้ หรือกดหยุดในคอม</string>
     <string name="no_answer">คอมไม่ตอบ ดูว่า Cast ในคอมยังเปิดอยู่ แล้วกดเริ่มอีกครั้ง</string>
 </resources>

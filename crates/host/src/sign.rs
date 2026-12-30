@@ -23,27 +23,30 @@ use crate::say;
 use crate::watch::face;
 use crate::words::Words;
 
-const GROUND: COLORREF = rgb(0x252327);
-const INK: COLORREF = rgb(0xf0eef0);
+/// The dark colours of the window: whatever is behind, it is seen.
+const GROUND: COLORREF = rgb(0x262329);
+pub const INK: COLORREF = rgb(0xf3f0f4);
 /// The dot, for something that is on right now.
-const LIVE: COLORREF = rgb(0xff9c93);
-const STOPS: [COLORREF; 2] = [rgb(0x4a2b2b), rgb(0x6b3a38)];
+const LIVE: COLORREF = rgb(0xff9d92);
+const STOPS: [COLORREF; 2] = [rgb(0x42201d), rgb(0x6b3a38)];
 /// For something that does not work.
-const WARNS: COLORREF = rgb(0xf0c36a);
-const HELPS: [COLORREF; 2] = [rgb(0x2f4a75), rgb(0x3f6098)];
+const WARNS: COLORREF = rgb(0xf0b661);
+const HELPS: [COLORREF; 2] = [rgb(0x1d2a45), rgb(0x2b3d63)];
 /// The X stands on the ground itself until it is pressed.
-const CLOSES: [COLORREF; 2] = [GROUND, rgb(0x3d3a40)];
+const CLOSES: [COLORREF; 2] = [GROUND, rgb(0x3a363d)];
 
 /// Lengths at 96 dots per inch.
 const HEIGHT: i32 = 44;
 const MARGIN: i32 = 12;
 const DOT: i32 = 10;
 const FROM_THE_TOP: i32 = 12;
+/// How round a button is.
+const ROUND: i32 = 9;
 
 const MAIN: u16 = 1;
 const CLOSE: u16 = 2;
 
-const fn rgb(value: u32) -> COLORREF {
+pub const fn rgb(value: u32) -> COLORREF {
     let [_, r, g, b] = value.to_be_bytes();
     COLORREF(u32::from_le_bytes([r, g, b, 0]))
 }
@@ -315,13 +318,30 @@ impl Board {
         let Some(button) = found else { return };
         let is_pressed = item.itemState.0 & ODS_SELECTED.0 != 0;
         let ground = button.colours[usize::from(is_pressed)];
-        fill(item.hDC, &item.rcItem, ground);
+        fill(item.hDC, &item.rcItem, GROUND);
+        let dpi = unsafe { GetDpiForWindow(self.window) }.max(96) as i32;
+        fill_round(item.hDC, &item.rcItem, ground, ROUND * 2 * dpi / 96);
         let mut label = button.label.clone();
         write(item.hDC, self.font, &mut label, item.rcItem, DT_CENTER);
     }
 }
 
-fn fill(dc: HDC, area: &RECT, colour: COLORREF) {
+/// A button, with round corners.
+fn fill_round(dc: HDC, area: &RECT, colour: COLORREF, round: i32) {
+    unsafe {
+        let brush = CreateSolidBrush(colour);
+        let before = SelectObject(dc, brush.into());
+        let pen = SelectObject(dc, GetStockObject(NULL_PEN));
+        // Without a pen it ends one pixel earlier.
+        let (right, bottom) = (area.right + 1, area.bottom + 1);
+        _ = RoundRect(dc, area.left, area.top, right, bottom, round, round);
+        SelectObject(dc, pen);
+        SelectObject(dc, before);
+        _ = DeleteObject(brush.into());
+    }
+}
+
+pub fn fill(dc: HDC, area: &RECT, colour: COLORREF) {
     unsafe {
         let brush = CreateSolidBrush(colour);
         FillRect(dc, area, brush);

@@ -28,7 +28,7 @@ const LOOK_EVERY: u32 = 1000;
 const ID: u32 = 1;
 const MENU_OPEN: usize = 1;
 const MENU_QUIT: usize = 2;
-pub const OPEN_WINDOW: Words = Words("เปิดหน้าต่าง", "Open the window");
+pub const OPEN_WINDOW: Words = Words("เปิดหน้าต่าง", "Open window");
 const CREDIT: &str = concat!(
     "Cast ",
     env!("CARGO_PKG_VERSION"),
