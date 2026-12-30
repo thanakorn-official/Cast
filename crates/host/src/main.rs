@@ -9,12 +9,19 @@
 
 mod admin;
 mod alone;
+mod devices_page;
 mod guests;
 mod instance;
 mod kept;
+mod lines;
+mod parts;
 mod pcs;
 mod pcs_page;
+#[cfg(test)]
+mod pictures;
 mod probe;
+mod settings_page;
+mod shell;
 mod startup;
 mod theme;
 mod together;

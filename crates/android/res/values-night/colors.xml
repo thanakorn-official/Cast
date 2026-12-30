@@ -1,14 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="sky">#28262a</color>
-    <color name="field">#3a373d</color>
-    <color name="line">#454148</color>
-    <color name="ink">#f0eef0</color>
-    <color name="ink_2">#b9b4bb</color>
-    <color name="accent">#9db3ff</color>
-    <color name="accent_ink">#17171c</color>
-    <color name="danger">#ff9c93</color>
-    <color name="danger_soft">#4a2b2b</color>
-    <color name="live">#4cc583</color>
+    <color name="surface">#1b191d</color>
+    <color name="raised">#262329</color>
+    <color name="line">#353138</color>
+    <color name="line_2">#4a454f</color>
+    <color name="ink">#f3f0f4</color>
+    <color name="ink_2">#c1bac5</color>
+    <color name="accent">#8fb5ff</color>
+    <color name="accent_ink">#0e1a33</color>
+    <color name="accent_soft">#1d2a45</color>
+    <color name="danger">#ff9d92</color>
+    <color name="danger_soft">#42201d</color>
+    <color name="good">#74d49e</color>
+    <color name="good_soft">#17301f</color>
+    <color name="stage">#2f4149</color>
+    <color name="quiet">#2c2a2e</color>
     <bool name="light">false</bool>
 </resources>
