@@ -1075,6 +1075,11 @@ fn serve(
     if patience.is_stopped() {
         return Ok(());
     }
+    // Behind a dark screen the app calls back but has nothing to draw on, and would be waited for without end.
+    adb.wake(serial);
+    if patience.is_stopped() {
+        return Ok(());
+    }
     let token = random_token()?;
     adb.launch(serial, port, &token).map_err(adb_failed)?;
     let Some(caller) = accept_unless(patience, &listener, &token, CONNECT_TIMEOUT)? else {
