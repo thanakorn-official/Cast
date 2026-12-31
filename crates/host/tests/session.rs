@@ -1176,6 +1176,21 @@ fn session_streams_and_stops() {
     session.stop();
 }
 
+/// Behind a dark screen the app has nothing to draw on: it calls back, and then no picture is ever shown.
+#[test]
+fn session_wakes_the_device_first() {
+    let adb = FakeAdb::new("session_wakes_the_device_first", "rem");
+    let mut session = adb.start(&Screen::default());
+    adb.launch();
+    session.stop();
+    let log = adb.log();
+    let at = |what: &str| log.iter().position(|line| line.contains(what));
+    let woken = at("-s SERIAL shell input keyevent KEYCODE_WAKEUP");
+    let unlocked = at("-s SERIAL shell wm dismiss-keyguard");
+    assert!(woken.is_some() && woken < unlocked, "{log:#?}");
+    assert!(unlocked < at("am start"), "{log:#?}");
+}
+
 /// Whether a session counts as unplugged after the device closed the connection. `later` says
 /// whether `adb` still lists the device then: at first, and half a second later.
 fn unplugged_after_closing(test: &str, first: bool, later: bool) -> bool {

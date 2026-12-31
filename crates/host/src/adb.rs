@@ -164,6 +164,13 @@ impl Adb {
         Ok(())
     }
 
+    /// Switches the screen on, never off, and takes away a lock that asks for nothing. One with a PIN shows its
+    /// question. A device that cannot do it may still open the app, so nothing is said about it.
+    pub fn wake(&self, serial: &str) {
+        _ = self.on(serial, &["shell", "input", "keyevent", "KEYCODE_WAKEUP"]);
+        _ = self.on(serial, &["shell", "wm", "dismiss-keyguard"]);
+    }
+
     /// Restarts the app and tells it where to connect.
     pub fn launch(&self, serial: &str, port: u16, token: &[u8; 16]) -> Result<(), AdbError> {
         let args = launch_args(port, token);
