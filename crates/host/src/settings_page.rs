@@ -2,7 +2,7 @@
 //! pressed.
 
 use castnoah_host::words::{Language, Words, language};
-use eframe::egui::{self, Label, RichText, Stroke, TextStyle};
+use eframe::egui::{self, Label, RichText, TextStyle};
 
 use crate::devices_page::{Driver, show_driver};
 use crate::parts;
@@ -169,8 +169,8 @@ fn show_about(ui: &mut egui::Ui) {
 fn show_lines(ui: &mut egui::Ui, text: &str) {
     let colours = theme::colours(ui);
     let frame = egui::Frame::new()
-        .fill(colours.surface)
-        .stroke(Stroke::new(1.0, colours.line))
+        .fill(colours.sunken)
+        .stroke(parts::edge_of(colours))
         .corner_radius(CONTROL)
         .inner_margin(10);
     frame.show(ui, |ui| {

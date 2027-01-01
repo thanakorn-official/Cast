@@ -15,31 +15,33 @@ use windows::core::BOOL;
 use crate::lines;
 
 const ANUPHAN: &[u8] = include_bytes!("../assets/Anuphan.ttf");
+/// For names and headings.
+const LINE_SEED: &[u8] = include_bytes!("../assets/LINESeedSansTH-700.ttf");
 /// The logo of this program.
 const ICON: &[u8] = include_bytes!("../assets/icon.png");
 
 /// How high a button is, and what is typed in.
-pub const BUTTON: f32 = 36.0;
-pub const FIELD: f32 = 40.0;
+pub const BUTTON: f32 = 38.0;
+pub const FIELD: f32 = 42.0;
 /// The larger the thing, the rounder.
 pub const CONTROL: CornerRadius = CornerRadius::same(9);
 pub const CARD: CornerRadius = CornerRadius::same(14);
-pub const SHEET: CornerRadius = CornerRadius::same(18);
 /// How long it takes to answer the mouse, and to show that something has changed.
 pub const QUICK: f32 = 0.11;
 pub const CALM: f32 = 0.2;
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct Colours {
-    /// Grounds, from the lowest up. The window is `ground`, a page lies on `surface`, what can be picked up is `raised`.
+    /// Grounds, from the lowest up. The window is `ground`, what belongs together lies on `raised`.
     pub sunken: Color32,
     pub ground: Color32,
     pub surface: Color32,
     pub raised: Color32,
-    /// Washes over whatever is below, under the mouse and while it is pressed.
+    /// Washes over whatever is below: what can be pressed, under the mouse and while it is pressed.
+    pub wash: Color32,
     pub hover: Color32,
     pub press: Color32,
-    /// Lines: between things, around a button, around what is typed in or chosen.
+    /// Lines: between rows, where two grounds meet, around what is typed in or chosen.
     pub line: Color32,
     pub line_2: Color32,
     pub edge: Color32,
@@ -56,11 +58,6 @@ pub struct Colours {
     pub warn_soft: Color32,
     pub danger: Color32,
     pub danger_soft: Color32,
-    /// The ground of a moai whose device shows something: the colour of this program.
-    pub stage: Color32,
-    /// What is chosen out of a few, lifted out of its trough.
-    pub lifted: Color32,
-    pub lifted_ink: Color32,
     /// The colours are those of a contrast theme, where every ground is the same: what is only a wash gets an edge.
     pub is_contrast: bool,
 }
@@ -70,64 +67,61 @@ const fn hex(rgb: u32) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
-const fn wash(rgb: u32, percent: u32) -> Color32 {
+/// `strong` is out of 1000.
+const fn wash(rgb: u32, strong: u32) -> Color32 {
     let [_, r, g, b] = rgb.to_be_bytes();
-    Color32::from_rgba_unmultiplied_const(r, g, b, (percent * 255 / 100) as u8)
+    Color32::from_rgba_unmultiplied_const(r, g, b, ((strong * 255 + 500) / 1000) as u8)
 }
 
 const LIGHT: Colours = Colours {
-    sunken: hex(0xe6e3e7),
-    ground: hex(0xeeecef),
-    surface: hex(0xfaf9fa),
+    sunken: hex(0xe3e6e9),
+    ground: hex(0xeff1f3),
+    surface: hex(0xf7f8f9),
     raised: hex(0xffffff),
-    hover: wash(0x1d1a1f, 6),
-    press: wash(0x1d1a1f, 11),
-    line: hex(0xdfdbe1),
-    line_2: hex(0xcfcad2),
-    edge: hex(0x857d89),
-    ink: hex(0x1d1a1f),
-    ink_2: hex(0x504a54),
-    ink_3: hex(0x69626d),
-    accent: hex(0x1c5bd0),
+    wash: wash(0x17191c, 75),
+    hover: wash(0x17191c, 60),
+    press: wash(0x17191c, 130),
+    line: hex(0xe1e4e8),
+    line_2: hex(0xcdd1d6),
+    edge: hex(0x747b84),
+    ink: hex(0x17191c),
+    ink_2: hex(0x4d535a),
+    ink_3: hex(0x595f67),
+    accent: hex(0x17191c),
     accent_ink: hex(0xffffff),
-    accent_soft: hex(0xe3ecfd),
-    good: hex(0x17703f),
-    good_soft: hex(0xdff2e6),
+    accent_soft: hex(0xdfe3e7),
+    good: hex(0x0f6e3c),
+    good_soft: hex(0xd9f1e3),
     warn: hex(0x875000),
-    warn_soft: hex(0xfcefd9),
-    danger: hex(0xad271b),
-    danger_soft: hex(0xfbe7e4),
-    stage: hex(0xdaeff2),
-    lifted: hex(0xffffff),
-    lifted_ink: hex(0x1d1a1f),
+    warn_soft: hex(0xfdecc8),
+    danger: hex(0xb3241a),
+    danger_soft: hex(0xfde4e1),
     is_contrast: false,
 };
 
 const DARK: Colours = Colours {
-    sunken: hex(0x100e12),
-    ground: hex(0x141216),
-    surface: hex(0x1b191d),
-    raised: hex(0x262329),
-    hover: wash(0xf3f0f4, 8),
-    press: wash(0xf3f0f4, 14),
-    line: hex(0x353138),
-    line_2: hex(0x4a454f),
-    edge: hex(0x7f7785),
-    ink: hex(0xf3f0f4),
-    ink_2: hex(0xc1bac5),
-    ink_3: hex(0x9b93a0),
-    accent: hex(0x8fb5ff),
-    accent_ink: hex(0x0e1a33),
-    accent_soft: hex(0x1d2a45),
-    good: hex(0x74d49e),
-    good_soft: hex(0x17301f),
-    warn: hex(0xf0b661),
-    warn_soft: hex(0x35280f),
-    danger: hex(0xff9d92),
-    danger_soft: hex(0x42201d),
-    stage: hex(0x2f4149),
-    lifted: hex(0x262329),
-    lifted_ink: hex(0xf3f0f4),
+    sunken: hex(0x0b0c0d),
+    ground: hex(0x121314),
+    surface: hex(0x181a1c),
+    raised: hex(0x1e2023),
+    wash: wash(0xf2f3f4, 100),
+    hover: wash(0xf2f3f4, 80),
+    press: wash(0xf2f3f4, 170),
+    line: hex(0x303338),
+    line_2: hex(0x43474d),
+    edge: hex(0x8a919a),
+    ink: hex(0xf2f3f4),
+    ink_2: hex(0xb4bac1),
+    ink_3: hex(0x9ca3ac),
+    accent: hex(0xf2f3f4),
+    accent_ink: hex(0x17191c),
+    accent_soft: hex(0x33373c),
+    good: hex(0x5fd695),
+    good_soft: hex(0x12331f),
+    warn: hex(0xf5b84d),
+    warn_soft: hex(0x3a2a0b),
+    danger: hex(0xff9488),
+    danger_soft: hex(0x451c18),
     is_contrast: false,
 };
 
@@ -166,6 +160,7 @@ fn contrast_colours(colour: impl Fn(SYS_COLOR_INDEX) -> COLORREF) -> Colours {
         ground,
         surface: ground,
         raised: ground,
+        wash: Color32::TRANSPARENT,
         hover: Color32::TRANSPARENT,
         press: Color32::TRANSPARENT,
         line: ink,
@@ -183,9 +178,6 @@ fn contrast_colours(colour: impl Fn(SYS_COLOR_INDEX) -> COLORREF) -> Colours {
         warn_soft: ground,
         danger: ink,
         danger_soft: ground,
-        stage: ground,
-        lifted: chosen,
-        lifted_ink: chosen_ink,
         is_contrast: true,
     }
 }
@@ -277,8 +269,8 @@ pub enum Text {
 impl Text {
     pub fn font(self) -> FontId {
         let (size, family) = match self {
-            Text::Title => (26.0, BOLD),
-            Text::Heading => (17.0, STRONG),
+            Text::Title => (27.0, DISPLAY),
+            Text::Heading => (18.0, DISPLAY),
             Text::Name => (15.0, STRONG),
             Text::Label => (15.0, MEDIUM),
             Text::Body => (15.0, REGULAR),
@@ -300,7 +292,7 @@ impl Text {
 const REGULAR: &str = "regular";
 const MEDIUM: &str = "medium";
 const STRONG: &str = "strong";
-const BOLD: &str = "bold";
+const DISPLAY: &str = "display";
 
 /// Says something on the page, in as many lines as it needs.
 pub fn text(ui: &mut egui::Ui, kind: Text, text: &str) -> egui::Response {
@@ -345,18 +337,18 @@ fn paint_with(ctx: &egui::Context) {
 
 pub fn apply(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::empty();
-    for (name, weight) in [
-        (REGULAR, 400.0),
-        (MEDIUM, 500.0),
-        (STRONG, 600.0),
-        (BOLD, 700.0),
-    ] {
+    for (name, weight) in [(REGULAR, 400.0), (MEDIUM, 500.0), (STRONG, 600.0)] {
         let mut font = FontData::from_static(ANUPHAN);
         font.tweak.coords.push(b"wght", weight);
         fonts.font_data.insert(name.into(), Arc::new(font));
         let family = FontFamily::Name(name.into());
         fonts.families.insert(family, vec![name.into()]);
     }
+    let display = Arc::new(FontData::from_static(LINE_SEED));
+    fonts.font_data.insert(DISPLAY.into(), display);
+    // A device may be called something that has signs of its own.
+    let chain = vec![DISPLAY.into(), STRONG.into()];
+    (fonts.families).insert(FontFamily::Name(DISPLAY.into()), chain);
     for family in [FontFamily::Proportional, FontFamily::Monospace] {
         fonts.families.insert(family, vec![REGULAR.into()]);
     }
@@ -461,7 +453,6 @@ pub mod tests {
             for (text, ground) in [
                 (c.ink_3, c.raised),
                 (c.accent_ink, c.accent),
-                (c.lifted_ink, c.lifted),
                 (c.good, c.raised),
                 (c.good, c.good_soft),
                 (c.warn, c.raised),
@@ -502,7 +493,7 @@ pub mod tests {
         let c = contrast_colours(aquatic);
         assert_eq!(c.accent, hex(0x1aebff));
         assert_eq!((c.ground, c.ink), (Color32::BLACK, Color32::WHITE));
-        assert_eq!((c.lifted, c.lifted_ink), (c.accent, c.accent_ink));
+        assert_eq!(c.accent_ink, Color32::BLACK);
         assert!(between(c.accent, c.ground) > 7.0 && between(c.line, c.ground) > 7.0);
     }
 }

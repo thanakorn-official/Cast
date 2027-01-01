@@ -1,23 +1,24 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Those of packages/ui/tokens.css in the NOAH repository; change them there first. -->
 <resources>
-    <color name="icon_ground">#eeecef</color>
-    <color name="surface">#faf9fa</color>
+    <color name="icon_ground">#eff1f3</color>
+    <color name="surface">#eff1f3</color>
     <color name="raised">#ffffff</color>
-    <color name="line">#dfdbe1</color>
-    <color name="line_2">#cfcad2</color>
-    <color name="ink">#1d1a1f</color>
-    <color name="ink_2">#504a54</color>
-    <color name="accent">#1c5bd0</color>
+    <color name="line">#e1e4e8</color>
+    <color name="line_2">#cdd1d6</color>
+    <color name="ink">#17191c</color>
+    <color name="ink_2">#4d535a</color>
+    <color name="accent">#17191c</color>
     <color name="accent_ink">#ffffff</color>
-    <color name="accent_soft">#e3ecfd</color>
-    <color name="danger">#ad271b</color>
-    <color name="danger_soft">#fbe7e4</color>
-    <color name="good">#17703f</color>
-    <color name="good_soft">#dff2e6</color>
-    <!-- Below the moai: the colour of Cast while the PC is there, and none while it is not. -->
-    <color name="stage">#daeff2</color>
-    <color name="quiet">#edeced</color>
-    <color name="ripple">#33888088</color>
+    <color name="accent_soft">#dfe3e7</color>
+    <color name="danger">#b3241a</color>
+    <color name="danger_soft">#fde4e1</color>
+    <color name="good">#0f6e3c</color>
+    <color name="good_soft">#d9f1e3</color>
+    <color name="quiet">#dfe3e7</color>
+    <!-- What the statue stands on: its top and its front. -->
+    <color name="ledge">#ccd0d4</color>
+    <color name="ledge_front">#aeb3b8</color>
+    <color name="ripple">#33808890</color>
     <bool name="light">true</bool>
 </resources>

@@ -1,19 +1,20 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="surface">#1b191d</color>
-    <color name="raised">#262329</color>
-    <color name="line">#353138</color>
-    <color name="line_2">#4a454f</color>
-    <color name="ink">#f3f0f4</color>
-    <color name="ink_2">#c1bac5</color>
-    <color name="accent">#8fb5ff</color>
-    <color name="accent_ink">#0e1a33</color>
-    <color name="accent_soft">#1d2a45</color>
-    <color name="danger">#ff9d92</color>
-    <color name="danger_soft">#42201d</color>
-    <color name="good">#74d49e</color>
-    <color name="good_soft">#17301f</color>
-    <color name="stage">#2f4149</color>
-    <color name="quiet">#2c2a2e</color>
+    <color name="surface">#121314</color>
+    <color name="raised">#1e2023</color>
+    <color name="line">#303338</color>
+    <color name="line_2">#43474d</color>
+    <color name="ink">#f2f3f4</color>
+    <color name="ink_2">#b4bac1</color>
+    <color name="accent">#f2f3f4</color>
+    <color name="accent_ink">#17191c</color>
+    <color name="accent_soft">#33373c</color>
+    <color name="danger">#ff9488</color>
+    <color name="danger_soft">#451c18</color>
+    <color name="good">#5fd695</color>
+    <color name="good_soft">#12331f</color>
+    <color name="quiet">#33373c</color>
+    <color name="ledge">#3b3e42</color>
+    <color name="ledge_front">#25272a</color>
     <bool name="light">false</bool>
 </resources>

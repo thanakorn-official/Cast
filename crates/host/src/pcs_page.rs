@@ -1165,8 +1165,8 @@ fn show_picture(ui: &mut egui::Ui, pcs: &[Pc]) -> Option<(Id, (i8, i8))> {
     let is_moving = held.is_some() || boxes.iter().any(is_near);
     let shown = parts::turn(ui, ui.scope_id().with("places"), is_moving, theme::CALM);
     let inside = egui::StrokeKind::Inside;
-    let edge = egui::Stroke::new(1.0, colours.line);
-    (ui.painter()).rect(all, theme::CARD, colours.ground, edge, inside);
+    let edge = parts::edge_of(colours);
+    (ui.painter()).rect(all, theme::CARD, colours.sunken, edge, inside);
     let painter = ui.painter_at(all.shrink(1.0));
     show_places(&painter, &desk, colours, shown);
     // The mouse is here, unless it is with one of the others.
@@ -1217,12 +1217,13 @@ fn draw_pc(
     colours: &theme::Colours,
 ) -> bool {
     const SIGN: f32 = 13.0;
-    let (fill, edge, ink) = if has_mouse && !colours.is_contrast {
-        (colours.stage, colours.edge, colours.ink)
+    let (fill, edge, ink) = if has_mouse {
+        (colours.accent, colours.accent, colours.accent_ink)
     } else if pc.linked {
-        (colours.raised, colours.edge, colours.ink)
+        let edge = [colours.raised, colours.edge][usize::from(colours.is_contrast)];
+        (colours.raised, edge, colours.ink)
     } else {
-        (colours.surface, colours.line_2, colours.ink_2)
+        (colours.sunken, colours.line_2, colours.ink_2)
     };
     let line = egui::Stroke::new(1.0, edge);
     painter.rect(place, CONTROL, fill, line, egui::StrokeKind::Inside);

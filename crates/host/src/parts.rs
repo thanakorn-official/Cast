@@ -12,6 +12,8 @@ use crate::theme::{self, BUTTON, CALM, CARD, CONTROL, Colours, QUICK, Text};
 const MOAI: &[u8] = include_bytes!("../assets/moai.png");
 /// Its logo, for the window and for what is said about the program.
 const MARK: &[u8] = include_bytes!("../assets/icon.png");
+/// The solid signs of Phosphor Icons side by side, made by `scripts/cast-signs.py` in the NOAH repository.
+const SIGNS: &[u8] = include_bytes!("../assets/signs.png");
 /// Between what is said and the edge of the box it is in.
 pub const PAD: f32 = 16.0;
 /// Between two boxes, with the space that is there anyway.
@@ -139,7 +141,7 @@ pub fn pair<A, B>(
         .inner;
     if in_boxes {
         let colours = theme::colours(ui);
-        let line = Stroke::new(1.0, colours.line);
+        let line = edge_of(colours);
         let high = places.map(|place| place.height()).into_iter();
         let high = high.fold(0.0, f32::max);
         let ground = |place: Rect| -> Shape {
@@ -172,7 +174,7 @@ pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let colours = theme::colours(ui);
     let frame = egui::Frame::new()
         .fill(colours.raised)
-        .stroke(Stroke::new(1.0, colours.line))
+        .stroke(edge_of(colours))
         .corner_radius(CARD)
         .inner_margin(PAD);
     let shown = frame.show(ui, |ui| {
@@ -193,7 +195,7 @@ pub fn group<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut Rows) -> R) -> R {
     let colours = theme::colours(ui);
     let frame = egui::Frame::new()
         .fill(colours.raised)
-        .stroke(Stroke::new(1.0, colours.line))
+        .stroke(edge_of(colours))
         .corner_radius(CARD);
     let shown = frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -208,7 +210,8 @@ impl Rows<'_> {
         if !std::mem::take(&mut self.is_first) {
             let y = self.ui.cursor().top();
             let line = Stroke::new(1.0, theme::colours(self.ui).line);
-            let across = self.ui.max_rect().x_range();
+            // From where the words begin to where they end.
+            let across = self.ui.max_rect().x_range().shrink(PAD);
             self.ui.painter().hline(across, y, line);
         }
         let frame = egui::Frame::new().inner_margin(Margin::symmetric(PAD as i8, 10));
@@ -267,7 +270,7 @@ pub fn section(ui: &mut egui::Ui, title: Words, below: Option<Words>) {
 
 // ---- Signs ----
 
-/// Those of Lucide, which the other programs use: lines on a square of 24.
+/// Those of Phosphor, which the other programs use. What only points or closes is made of lines.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Sign {
     Settings,
@@ -282,59 +285,40 @@ pub enum Sign {
 }
 
 pub fn draw(painter: &Painter, sign: Sign, place: Rect, colour: Color32) {
-    let scale = place.width() / 24.0;
-    let at = |x: f32, y: f32| place.min + vec2(x, y) * scale;
-    let stroke = Stroke::new(2.0 * scale, colour);
-    let line = |points: &[egui::Pos2]| {
-        for end in [points[0], points[points.len() - 1]] {
-            painter.circle_filled(end, scale, colour);
-        }
-        painter.line(points.to_vec(), stroke);
-    };
-    let ring = |x, y, radius: f32| _ = painter.circle_stroke(at(x, y), radius * scale, stroke);
-    let frame = |x, y, size: Vec2| {
-        let place = Rect::from_min_size(at(x, y), size * scale);
-        painter.rect_stroke(place, 2.0 * scale, stroke, StrokeKind::Middle);
-    };
-    match sign {
-        Sign::Settings => {
-            line(&[at(5.0, 17.0), at(14.0, 17.0)]);
-            line(&[at(10.0, 7.0), at(19.0, 7.0)]);
-            ring(17.0, 17.0, 3.0);
-            ring(7.0, 7.0, 3.0);
-        }
+    const SOLID: f32 = 5.0;
+    let which = match sign {
+        Sign::Settings => 0.0,
+        Sign::Alert => 1.0,
+        Sign::Phone => 2.0,
+        Sign::Screen => 3.0,
+        Sign::Pointer => 4.0,
         Sign::Close => {
-            line(&[at(6.0, 6.0), at(18.0, 18.0)]);
-            line(&[at(18.0, 6.0), at(6.0, 18.0)]);
-        }
-        Sign::Alert => {
-            ring(12.0, 12.0, 10.0);
-            line(&[at(12.0, 7.5), at(12.0, 12.5)]);
-            painter.circle_filled(at(12.0, 16.5), 1.3 * scale, colour);
-        }
-        Sign::Phone => {
-            frame(5.0, 2.0, vec2(14.0, 20.0));
-            line(&[at(11.5, 18.0), at(12.5, 18.0)]);
-        }
-        Sign::Screen => {
-            frame(2.0, 3.0, vec2(20.0, 14.0));
-            line(&[at(8.0, 21.0), at(16.0, 21.0)]);
-            line(&[at(12.0, 17.0), at(12.0, 21.0)]);
-        }
-        Sign::Pointer => {
-            let [tip, right, middle, left] =
-                [at(4.2, 4.2), at(20.6, 10.9), at(13.4, 13.4), at(10.9, 20.6)];
-            for half in [vec![tip, right, middle], vec![tip, middle, left]] {
-                painter.add(Shape::convex_polygon(half, colour, stroke));
-            }
+            let arm = place.width() * 0.27;
+            lines(painter, place, colour, [vec2(-arm, -arm), vec2(arm, arm)]);
+            return lines(painter, place, colour, [vec2(arm, -arm), vec2(-arm, arm)]);
         }
         Sign::Chevron(open) => {
             let turned = egui::emath::Rot2::from_angle(open * std::f32::consts::FRAC_PI_2);
-            let middle = place.center();
-            let around = |x: f32, y: f32| middle + turned * vec2(x, y) * scale;
-            line(&[around(-3.0, -6.0), around(3.0, 0.0), around(-3.0, 6.0)]);
+            let size = place.width() / 24.0;
+            let points = [vec2(-3.0, -6.0), vec2(3.0, 0.0), vec2(-3.0, 6.0)];
+            return lines(painter, place, colour, points.map(|at| turned * at * size));
         }
+    };
+    if let Some(signs) = picture(painter.ctx(), "signs", SIGNS) {
+        let x = |which: f32| which / SOLID;
+        let part = Rect::from_x_y_ranges(x(which)..=x(which + 1.0), 0.0..=1.0);
+        painter.image(signs.id(), place, part, colour);
     }
+}
+
+/// A line through points around the middle of a sign, with round ends.
+fn lines<const N: usize>(painter: &Painter, place: Rect, colour: Color32, points: [Vec2; N]) {
+    let width = place.width() / 10.0;
+    let points = points.map(|at| place.center() + at);
+    for end in [points[0], points[N - 1]] {
+        painter.circle_filled(end, width / 2.0, colour);
+    }
+    painter.line(points.to_vec(), Stroke::new(width, colour));
 }
 
 /// A sign in a line of text of that kind.
@@ -344,24 +328,24 @@ fn beside_text(ui: &mut egui::Ui, size: f32, kind: Text) -> Rect {
     Rect::from_center_size(place.center(), Vec2::splat(size))
 }
 
-/// What a thing is, on a tile.
+/// What a thing is, at the start of its row. It begins where the words of other rows do.
 pub fn tile(ui: &mut egui::Ui, sign: Sign, is_on: bool) {
-    const SIZE: f32 = 40.0;
+    const SIGN: f32 = 28.0;
     let colours = theme::colours(ui);
-    let (place, _) = ui.allocate_exact_size(Vec2::splat(SIZE), Sense::hover());
-    let (ground, ink) = if is_on {
-        (colours.stage, colours.ink)
-    } else {
-        (colours.hover, colours.ink_3)
-    };
-    let painter = ui.painter();
-    painter.rect(place, 11.0, ground, edge_of(colours), StrokeKind::Inside);
-    let sign_place = Rect::from_center_size(place.center(), Vec2::splat(20.0));
-    draw(painter, sign, sign_place, ink);
+    let (place, _) = ui.allocate_exact_size(vec2(SIGN + 2.0, 40.0), Sense::hover());
+    let ink = if is_on { colours.ink } else { colours.ink_3 };
+    // The picture of a sign has free space around it.
+    let middle = egui::pos2(place.left() + SIGN / 2.0 - 2.0, place.center().y);
+    draw(
+        ui.painter(),
+        sign,
+        Rect::from_center_size(middle, Vec2::splat(SIGN)),
+        ink,
+    );
 }
 
 /// The edge that a ground has only where all of them look the same.
-fn edge_of(colours: &Colours) -> Stroke {
+pub fn edge_of(colours: &Colours) -> Stroke {
     if colours.is_contrast {
         Stroke::new(1.0, colours.ink)
     } else {
@@ -473,15 +457,14 @@ impl egui::Widget for Button<'_> {
         let over = turn(ui, response.id.with("over"), over, QUICK);
         let is_down = response.is_pointer_button_down_on();
         let (ground, edge, ink) = match self.look {
-            _ if self.is_chosen => (colours.accent_soft, colours.accent, colours.ink),
+            _ if self.is_chosen => (colours.accent, colours.accent, colours.accent_ink),
             Look::Primary => (colours.accent, colours.accent, colours.accent_ink),
-            Look::Soft if colours.is_contrast => (colours.raised, colours.ink, colours.ink),
-            Look::Soft => (colours.accent_soft, colours.accent_soft, colours.accent),
-            Look::Plain => (
-                colours.raised,
-                colours.line_2.lerp_to_gamma(colours.edge, over * 0.6),
+            Look::Soft => (
+                Color32::TRANSPARENT.lerp_to_gamma(colours.accent, over),
                 colours.ink,
+                colours.ink.lerp_to_gamma(colours.accent_ink, over),
             ),
+            Look::Plain => (colours.wash, edge_of(colours).color, colours.ink),
             Look::Quiet => (
                 Color32::TRANSPARENT,
                 edge_of(colours).color,
@@ -490,7 +473,8 @@ impl egui::Widget for Button<'_> {
         };
         let place = if is_down { place.shrink(0.5) } else { place };
         let painter = ui.painter();
-        let line = Stroke::new(1.0, edge);
+        let wide = if self.look == Look::Soft { 1.5 } else { 1.0 };
+        let line = Stroke::new(wide, edge);
         painter.rect(place, CONTROL, ground, line, StrokeKind::Inside);
         let wash = if is_down {
             colours.press
@@ -499,7 +483,7 @@ impl egui::Widget for Button<'_> {
         };
         painter.rect_filled(place, CONTROL, wash);
         if let Some(sign) = self.sign {
-            let place = Rect::from_center_size(place.center(), Vec2::splat(18.0));
+            let place = Rect::from_center_size(place.center(), Vec2::splat(20.0));
             draw(painter, sign, place, ink);
         }
         if let Some(laid) = laid {
@@ -526,7 +510,7 @@ pub fn choice_width(ui: &egui::Ui, names: &[&str]) -> f32 {
     texts.sum::<f32>() + count * AROUND_NAME + 2.0 * TROUGH + GAP * (count - 1.0)
 }
 
-/// One of a few, side by side in a trough, with the chosen one lifted out of it. Each is a value, its name and what it
+/// One of a few, side by side in a trough, with the chosen one in ink. Each is a value, its name and what it
 /// means, which is said under the mouse. `of` is what it is about. Returns another one that was chosen.
 pub fn choice<T: Copy + PartialEq>(
     ui: &mut egui::Ui,
@@ -577,7 +561,7 @@ pub fn choice<T: Copy + PartialEq>(
         .collect();
     let line = edge_of(colours);
     let painter = ui.painter();
-    painter.rect(trough, 11.0, colours.sunken, line, StrokeKind::Inside);
+    painter.rect(trough, 11.0, colours.wash, line, StrokeKind::Inside);
     if let Some(i) = picks.iter().position(|(value, ..)| *value == chosen) {
         let slides = |what: &str, to: f32| {
             (ui.ctx()).animate_value_with_time(id.with(what), to, time(ui, CALM))
@@ -592,8 +576,7 @@ pub fn choice<T: Copy + PartialEq>(
             trough.min + from,
             vec2(slides("w", place.width()), place.height()),
         );
-        let ring = Stroke::new(1.0, colours.edge);
-        painter.rect(lifted, 8.0, colours.lifted, ring, StrokeKind::Inside);
+        painter.rect_filled(lifted, 8.0, colours.accent);
     }
     let mut picked = None;
     for (i, ((value, text, means), name)) in picks.iter().zip(names).enumerate() {
@@ -606,7 +589,7 @@ pub fn choice<T: Copy + PartialEq>(
         belongs_to(ui, &response, of);
         let over = turn(ui, response.id.with("over"), response.hovered(), QUICK);
         let ink = if is_chosen {
-            colours.lifted_ink
+            colours.accent_ink
         } else {
             let wash = colours.hover.gamma_multiply(over);
             ui.painter().rect_filled(place, 8.0, wash);
@@ -627,7 +610,7 @@ pub fn choice<T: Copy + PartialEq>(
 /// Something that is on or off, with what it means below. The whole line can be pressed. Returns whether it was
 /// changed.
 pub fn switch(ui: &mut egui::Ui, on: &mut bool, text: &str, below: Option<&str>) -> bool {
-    const TRACK: Vec2 = vec2(42.0, 24.0);
+    const TRACK: Vec2 = vec2(44.0, 26.0);
     const LINES: f32 = 1.0;
     let colours = theme::colours(ui);
     let width = ui.available_width();
@@ -660,8 +643,8 @@ pub fn switch(ui: &mut egui::Ui, on: &mut bool, text: &str, below: Option<&str>)
     } else {
         (ground, knob, Stroke::NONE)
     };
-    painter.rect(track, 12.0, ground, line, StrokeKind::Inside);
-    painter.circle_filled(middle + vec2(is_on * 18.0 - 9.0, 0.0), 9.0, knob);
+    painter.rect(track, 13.0, ground, line, StrokeKind::Inside);
+    painter.circle_filled(middle + vec2(is_on * 18.0 - 9.0, 0.0), 10.0, knob);
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     response.changed()
 }
@@ -851,7 +834,7 @@ pub fn badge(ui: &mut egui::Ui, text: &str) {
     painter.rect(
         place,
         round,
-        colours.hover,
+        colours.wash,
         edge_of(colours),
         StrokeKind::Inside,
     );
@@ -983,7 +966,7 @@ pub fn steps(ui: &mut egui::Ui, steps: &[(Words, Words)]) {
             let (place, _) = ui.allocate_exact_size(Vec2::splat(DISC), Sense::hover());
             let number = lines::laid(ui, &(i + 1).to_string(), Text::Choice.font(), DISC);
             let painter = ui.painter();
-            painter.circle(place.center(), DISC / 2.0, colours.hover, edge_of(colours));
+            painter.circle(place.center(), DISC / 2.0, colours.wash, edge_of(colours));
             painter.galley(place.center() - number.size() / 2.0, number, colours.ink);
             column(ui, ui.available_width(), |ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
@@ -1006,25 +989,22 @@ pub enum Stone {
     Outline,
 }
 
-/// The moai of a device, on ground that has the colour of this program while the device shows something.
-pub fn stand(ui: &egui::Ui, place: Rect, round: CornerRadius, stone: Stone) -> Shape {
+/// The moai of a device, whose feet are on the bottom of `place`.
+pub fn stand(ui: &egui::Ui, place: Rect, stone: Stone) -> Shape {
     /// Where the picture has the statue itself, without the free space around it.
     const FIGURE: Rect = Rect {
-        min: egui::pos2(0.03, 0.06),
-        max: egui::pos2(0.95, 0.98),
+        min: egui::pos2(0.02, 0.02),
+        max: egui::pos2(0.98, 0.958),
     };
-    let colours = theme::colours(ui);
-    let ground = match stone {
-        Stone::Whole => colours.stage,
-        _ => colours.hover,
-    };
-    let ground =
-        egui::epaint::RectShape::new(place, round, ground, edge_of(colours), StrokeKind::Inside);
-    let mut shapes = vec![ground.into()];
+    let mut shapes = Vec::new();
     if let Some(moai) = picture(ui.ctx(), "moai", MOAI) {
-        let side = (place.width() - 14.0).min(place.height() - 8.0).min(104.0);
-        let at = egui::pos2(place.center().x - side / 2.0, place.bottom() - side);
-        let all = Rect::from_min_size(at, Vec2::splat(side));
+        let size = FIGURE.size();
+        let high = (place.width() * size.y / size.x)
+            .min(place.height())
+            .min(112.0);
+        let size = vec2(high * size.x / size.y, high);
+        let at = egui::pos2(place.center().x - size.x / 2.0, place.bottom() - high);
+        let all = Rect::from_min_size(at, size);
         let mut draw = |from: f32, to: f32, strength: f32| {
             let part = |rect: Rect| {
                 let y = |part: f32| rect.top() + rect.height() * part;
@@ -1049,7 +1029,7 @@ pub fn stand(ui: &egui::Ui, place: Rect, round: CornerRadius, stone: Stone) -> S
 pub fn mark(ui: &mut egui::Ui, size: f32) {
     let (place, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     // The file has some space around it.
-    let part = Rect::from_min_max(egui::pos2(0.0625, 0.0625), egui::pos2(0.9375, 0.9375));
+    let part = Rect::from_min_max(egui::pos2(0.01, 0.01), egui::pos2(0.99, 0.99));
     if let Some(mark) = picture(ui.ctx(), "mark", MARK) {
         ui.painter().image(mark.id(), place, part, Color32::WHITE);
     }

@@ -7,7 +7,7 @@ use castnoah_host::say;
 use castnoah_host::session::{ScreenMode, SessionState};
 use castnoah_host::stats::StatsSnapshot;
 use castnoah_host::words::Words;
-use eframe::egui::{self, CornerRadius, Sense, Shape, Stroke, StrokeKind, Vec2, vec2};
+use eframe::egui::{self, Sense, Shape, StrokeKind, Vec2, vec2};
 
 use crate::parts::{self, Button, PAD, Stone, Tone};
 use crate::theme::{self, CARD, Text};
@@ -506,19 +506,15 @@ fn on_stage<R>(ui: &mut egui::Ui, stone: Stone, add: impl FnOnce(&mut egui::Ui) 
         row.inner
     });
     let place = shown.response.rect;
-    let line = Stroke::new(1.0, colours.line);
+    let line = parts::edge_of(colours);
     let ground =
         egui::epaint::RectShape::new(place, CARD, colours.raised, line, StrokeKind::Inside);
-    // Within the line around the box. In a contrast theme it has a line itself, in the same place.
-    let line = if colours.is_contrast { 0 } else { 1 };
-    let round = CornerRadius {
-        nw: CARD.nw - line,
-        sw: CARD.sw - line,
-        ne: 0,
-        se: 0,
-    };
-    let left = (place.shrink(f32::from(line))).with_max_x(place.left() + STAGE);
-    let stage = parts::stand(ui, left, round, stone);
+    // It stands on the bottom of the box.
+    let left = place
+        .shrink2(vec2(10.0, 10.0))
+        .with_max_x(place.left() + STAGE);
+    let left = left.with_max_y(place.bottom());
+    let stage = parts::stand(ui, left, stone);
     ui.painter()
         .set(below, Shape::Vec(vec![ground.into(), stage]));
     shown.inner
@@ -569,7 +565,7 @@ fn show_narrow(ui: &mut egui::Ui, name: &str, view: &View, is_only: bool) -> Opt
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
         let (place, _) = ui.allocate_exact_size(Vec2::splat(TILE), Sense::hover());
-        let stand = parts::stand(ui, place, CornerRadius::same(11), view.stone());
+        let stand = parts::stand(ui, place, view.stone());
         ui.painter().add(stand);
         parts::column(ui, left, |ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
