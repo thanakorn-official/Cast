@@ -393,6 +393,7 @@ pub(crate) mod tests {
                     .iter()
                     .map(|port| format!("127.0.0.1:{port}"))
                     .collect(),
+                friends: Vec::new(),
             },
         }
     }

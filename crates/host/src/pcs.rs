@@ -3,7 +3,7 @@
 //!
 //! This was the program Multi-Desk, and what was set up there goes on here.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
@@ -64,6 +64,8 @@ struct Saved {
     /// Those that are not found by themselves.
     addresses: Vec<String>,
     layout: Layout,
+    /// Where the PCs of the layout were the last time.
+    seen: BTreeMap<Id, String>,
     allowed: Allowed,
 }
 
@@ -92,6 +94,13 @@ impl Saved {
                 "key" => saved.key = Some(value.into()),
                 "address" => saved.addresses.push(value.into()),
                 "layout" => saved.layout = read_layout(value),
+                "seen" => {
+                    if let Some((id, address)) = value.split_once(' ')
+                        && let (Some(id), Some(address)) = (read_id(id), usable_address(address))
+                    {
+                        saved.seen.insert(id, address);
+                    }
+                }
                 "usual" => {
                     if let Ok(bits) = value.parse() {
                         saved.allowed.usual = Rights::of(bits);
@@ -115,6 +124,28 @@ impl Saved {
         saved
     }
 
+    /// The others are wherever they were, and answer to their names.
+    fn friends(&self) -> Vec<(Id, String)> {
+        let others = (self.layout.cells.iter()).filter(|cell| Some(cell.id) != self.id);
+        let others = others.flat_map(|cell| {
+            // With a colon it would be a name and a port.
+            let name = usable_address(&cell.name).filter(|name| !name.contains(':'));
+            let seen = self.seen.get(&cell.id).cloned();
+            (name.into_iter().chain(seen)).map(|address| (cell.id, address))
+        });
+        others.collect()
+    }
+
+    /// What the PCs look like now.
+    fn note(&mut self, view: &View) {
+        self.layout = view.layout.clone();
+        for pc in &view.linked {
+            self.seen.insert(pc.id, pc.address.to_string());
+        }
+        let is_kept = |id: &Id| self.layout.cells.iter().any(|cell| cell.id == *id);
+        self.seen.retain(|id, _| is_kept(id));
+    }
+
     fn text(&self) -> String {
         let mut text = String::new();
         if self.on {
@@ -130,6 +161,9 @@ impl Saved {
             text += &format!("address {address}\n");
         }
         text += &format!("layout {}\n", hex(&self.layout.message().encode()));
+        for (id, address) in &self.seen {
+            text += &format!("seen {} {address}\n", hex(&id.0));
+        }
         text += "knows-deck\n";
         text += &format!("usual {}\n", self.allowed.usual.bits());
         let mut each: Vec<_> = self.allowed.each.iter().collect();
@@ -152,6 +186,7 @@ impl Saved {
                 .filter_map(|address| usable_address(address.as_str()?))
                 .collect(),
             layout: text("layout").map_or_else(Layout::default, |hex| read_layout(&hex)),
+            seen: BTreeMap::new(),
             allowed: Allowed::default(),
         };
         saved.allowed.usual.copy &= json["sharesText"].as_bool().unwrap_or(true);
@@ -464,6 +499,7 @@ impl Pcs {
             saved.key = Some(sealed);
             // The PCs with another key stand elsewhere.
             saved.layout = Layout::default();
+            saved.seen.clear();
         })
     }
 
@@ -645,6 +681,7 @@ impl Shared {
             }
         };
         let trial = trial_address();
+        let friends = saved.friends();
         let setup = Setup {
             me,
             name: my_name(),
@@ -656,6 +693,7 @@ impl Shared {
                 port: trial.map_or(PORT, |at| at.port()),
                 calls: trial.is_none(),
                 addresses: saved.addresses,
+                friends,
             },
         };
         let heard = self.clone();
@@ -786,6 +824,9 @@ fn work(shared: &Arc<Shared>, to_do: &Receiver<Order>) {
                 if let Some(steer) = steer {
                     steer.with(|steer| steer.forget(id));
                 }
+                if let Some(mesh) = shared.mesh() {
+                    mesh.forget(id);
+                }
             }
             Order::Allow(id, rights) => {
                 if let Some(steer) = steer {
@@ -804,7 +845,7 @@ fn work(shared: &Arc<Shared>, to_do: &Receiver<Order>) {
         if let Some(share) = &share {
             let view = share.node().view();
             // If the disk is full, it counts until the program ends.
-            _ = shared.change(|saved| saved.layout = view.layout.clone());
+            _ = shared.change(|saved| saved.note(&view));
             let mine = {
                 let mut state = lock(&shared.state);
                 state
@@ -921,6 +962,7 @@ mod tests {
             key: Some("00ff".into()),
             addresses: vec!["10.0.0.2:4000".into(), "laptop".into()],
             layout: layout(),
+            seen: BTreeMap::from([(ID, "192.168.1.9".into())]),
             allowed: Allowed::default(),
         };
         let see = Rights {
@@ -940,6 +982,46 @@ mod tests {
         assert!(!old.allowed.usual.deck && old.allowed.to(ID).deck);
         let new = Saved::parse("knows-deck\nusual 2\n");
         assert!(!new.allowed.usual.deck);
+    }
+
+    #[test]
+    fn the_others_are_looked_for_by_name_and_where_they_were() {
+        let (me, laptop, odd) = (Id([1; 16]), Id([2; 16]), Id([3; 16]));
+        let named = [
+            (me, "me".into()),
+            (laptop, "LAPTOP".into()),
+            (odd, "a b".into()),
+        ];
+        let mut layout = Layout::default();
+        layout.include(me, &named);
+        let linked = |id| Linked {
+            id,
+            name: "x".into(),
+            address: Ipv4Addr::new(192, 168, 1, 9).into(),
+        };
+        let mut view = View {
+            me,
+            layout,
+            linked: vec![linked(odd)],
+            there: None,
+            guest: None,
+            rights: HashMap::new(),
+        };
+        let mut saved = Saved {
+            id: Some(me),
+            ..Saved::default()
+        };
+        saved.note(&view);
+        let mut friends = saved.friends();
+        friends.sort();
+        let at = "192.168.1.9".to_string();
+        assert_eq!(friends, [(laptop, "LAPTOP".into()), (odd, at)]);
+        // One that has no place any more is not looked for.
+        view.linked.clear();
+        view.layout.remove(me, odd);
+        saved.note(&view);
+        assert_eq!(saved.friends(), [(laptop, "LAPTOP".into())]);
+        assert!(saved.seen.is_empty());
     }
 
     #[test]

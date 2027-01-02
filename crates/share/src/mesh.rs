@@ -27,6 +27,10 @@ use crate::wire::{Closed, Id, Message, Place, Ticket};
 pub const PORT: u16 = 45_991;
 const CALL_EVERY: Duration = Duration::from_secs(3);
 const DIAL: Duration = Duration::from_secs(2);
+/// A PC from before is tried at every so many calls.
+const FRIENDS_EVERY: u32 = 3;
+/// So many addresses are kept for each.
+const MOST_ADDRESSES: usize = 4;
 const ALIVE_EVERY: Duration = Duration::from_secs(1);
 /// How soon the threads notice that they are to end.
 const TICK: Duration = Duration::from_millis(100);
@@ -56,6 +60,9 @@ pub struct Options {
     pub calls: bool,
     /// Names or addresses, with a port or without.
     pub addresses: Vec<String>,
+    /// The PCs from before, by name or address. Many a network does not pass the calls on, and between PCs that know
+    /// each other none is needed.
+    pub friends: Vec<(Id, String)>,
 }
 
 struct Peer {
@@ -83,6 +90,8 @@ struct Shared {
     dialled: Mutex<HashSet<String>>,
     /// Who answered at an address that the user typed.
     known: Mutex<HashMap<String, Id>>,
+    /// Where each PC from before may be, the newest first.
+    friends: Mutex<HashMap<Id, Vec<String>>>,
     /// The connections that others were asked to make.
     awaited: Mutex<HashMap<Ticket, Sender<Ends>>>,
     numbers: AtomicU64,
@@ -133,18 +142,22 @@ impl Mesh {
             peers: Mutex::default(),
             dialled: Mutex::default(),
             known: Mutex::default(),
+            friends: Mutex::default(),
             awaited: Mutex::default(),
             numbers: AtomicU64::new(1),
             strangers: AtomicU64::new(0),
             over: AtomicBool::new(false),
         });
+        for (id, address) in options.friends {
+            shared.befriend(id, address);
+        }
         let mut threads = Vec::new();
         let mut spawn = |work: Work| {
             let shared = shared.clone();
             threads.push(thread::spawn(move || work(&shared)));
         };
         spawn(Box::new(move |shared| accept(shared, &listener)));
-        // Without it, the addresses that the user typed still work.
+        // Without it, the addresses that the user typed and those from before still work.
         let socket = if options.calls {
             hearing_socket(options.at, options.port).ok()
         } else {
@@ -153,6 +166,11 @@ impl Mesh {
         if let Some(socket) = socket.as_ref().and_then(|socket| socket.try_clone().ok()) {
             spawn(Box::new(move |shared| hear(shared, &socket)));
         }
+        // Whoever cannot hear can still call, and is then connected to.
+        let socket = socket.or_else(|| {
+            let any = options.calls.then(|| hearing_socket(options.at, 0));
+            any.and_then(Result::ok)
+        });
         let (addresses, to) = (options.addresses, options.port);
         spawn(Box::new(move |shared| {
             call(shared, socket.as_ref(), &addresses, to)
@@ -183,6 +201,11 @@ impl Mesh {
     /// Like `visit`, for a program that has a connection already.
     pub fn enter(&self, id: Id, to: Place) -> Result<Within, Closed> {
         self.shared.reach(id, to)
+    }
+
+    /// It is not looked for any more where it was.
+    pub fn forget(&self, id: Id) {
+        lock(&self.shared.friends).remove(&id);
     }
 
     pub fn has(&self, id: Id) -> bool {
@@ -219,6 +242,17 @@ impl Drop for Mesh {
 impl Shared {
     fn is_over(&self) -> bool {
         self.over.load(SeqCst)
+    }
+
+    fn befriend(&self, id: Id, address: String) {
+        if id == self.me {
+            return;
+        }
+        let mut friends = lock(&self.friends);
+        let addresses = friends.entry(id).or_default();
+        addresses.retain(|known| *known != address);
+        addresses.insert(0, address);
+        addresses.truncate(MOST_ADDRESSES);
     }
 
     /// Where a PC takes visits.
@@ -416,6 +450,9 @@ fn stay(shared: &Arc<Shared>, mut met: Met) {
                 let mut peers = lock(&shared.peers);
                 if let Some(peer) = peers.get_mut(&id).filter(|peer| peer.number == number) {
                     peer.port = Some(port);
+                    let address = SocketAddr::new(peer.address, port).to_string();
+                    drop(peers);
+                    shared.befriend(id, address);
                 }
             }
             Message::CallBack { ticket } => {
@@ -465,17 +502,13 @@ fn merged(messages: impl Iterator<Item = Message>) -> Vec<Message> {
     batch
 }
 
-fn dial(
-    shared: &Arc<Shared>,
-    who: String,
-    to: impl FnOnce() -> Option<SocketAddr> + Send + 'static,
-) {
+fn dial(shared: &Arc<Shared>, who: String, to: impl FnOnce() -> Vec<SocketAddr> + Send + 'static) {
     if !lock(&shared.dialled).insert(who.clone()) {
         return;
     }
     let shared = shared.clone();
     thread::spawn(move || {
-        let stream = to().and_then(|to| TcpStream::connect_timeout(&to, DIAL).ok());
+        let stream = (to().iter()).find_map(|to| TcpStream::connect_timeout(to, DIAL).ok());
         let came = stream.and_then(|stream| meet(&shared, stream, true).ok());
         let met = came.and_then(|came| match came {
             Came::ToStay(met) => Some(met),
@@ -532,19 +565,24 @@ fn hear(shared: &Arc<Shared>, socket: &UdpSocket) {
         };
         if id != shared.me && !lock(&shared.peers).contains_key(&id) {
             let to = SocketAddr::new(from.ip(), port);
-            dial(shared, to.to_string(), move || Some(to));
+            dial(shared, to.to_string(), move || vec![to]);
         }
     }
 }
 
 fn call(shared: &Arc<Shared>, socket: Option<&UdpSocket>, addresses: &[String], port: u16) {
     let mut next = Instant::now();
+    let mut calls = 0u32;
     while !shared.is_over() {
         if Instant::now() < next {
             thread::sleep(TICK);
             continue;
         }
         next = Instant::now() + CALL_EVERY;
+        if calls.is_multiple_of(FRIENDS_EVERY) {
+            look_for_friends(shared);
+        }
+        calls = calls.wrapping_add(1);
         if let (Some(socket), Some(call)) = (socket, a_call(shared)) {
             for network in networks() {
                 _ = socket.send_to(&call, SocketAddrV4::new(network, port));
@@ -562,14 +600,28 @@ fn call(shared: &Arc<Shared>, socket: Option<&UdpSocket>, addresses: &[String], 
     }
 }
 
-/// Without a port, it is `PORT`.
-fn resolve(address: &str) -> Option<SocketAddr> {
+fn look_for_friends(shared: &Arc<Shared>) {
+    let friends = lock(&shared.friends).clone();
+    for (id, addresses) in friends {
+        if lock(&shared.peers).contains_key(&id) {
+            continue;
+        }
+        for address in addresses {
+            dial(shared, address.clone(), move || resolve(&address));
+        }
+    }
+}
+
+/// Without a port, it is `PORT`. A name may stand for several: a PC is in a network of each program for virtual ones.
+fn resolve(address: &str) -> Vec<SocketAddr> {
     let found = |list: io::Result<std::vec::IntoIter<SocketAddr>>| {
-        let list: Vec<_> = list.ok()?.collect();
         // This PC listens on the old kind of address only.
-        list.into_iter().find(SocketAddr::is_ipv4)
+        let list: Vec<_> = list.ok()?.filter(SocketAddr::is_ipv4).collect();
+        (!list.is_empty()).then_some(list)
     };
-    found(address.to_socket_addrs()).or_else(|| found((address, PORT).to_socket_addrs()))
+    found(address.to_socket_addrs())
+        .or_else(|| found((address, PORT).to_socket_addrs()))
+        .unwrap_or_default()
 }
 
 /// The address that reaches everyone, for each network this PC is in. A cable between two PCs is one, too.
@@ -619,6 +671,16 @@ mod tests {
     }
 
     fn start(me: Id, key: &Key, port: u16, addresses: &[u16]) -> (Mesh, Receiver<Saw>) {
+        start_with(me, key, port, addresses, &[])
+    }
+
+    fn start_with(
+        me: Id,
+        key: &Key,
+        port: u16,
+        addresses: &[u16],
+        friends: &[(Id, String)],
+    ) -> (Mesh, Receiver<Saw>) {
         let (sender, events) = mpsc::channel();
         let sender = Mutex::new(sender);
         let options = Options {
@@ -629,6 +691,7 @@ mod tests {
                 .iter()
                 .map(|port| format!("127.0.0.1:{port}"))
                 .collect(),
+            friends: friends.to_vec(),
         };
         let mesh = Mesh::start(
             me,
@@ -768,17 +831,45 @@ mod tests {
         assert_eq!(next(&seen_by_b), Saw::Joined(A, "pc 1".into()));
     }
 
+    /// A port that is free now.
+    fn free() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    /// No call gets through here, as in many a network.
+    #[test]
+    fn a_pc_from_before_is_found_where_it_was() {
+        let key = Key::random().unwrap();
+        let at_a = free();
+        let (a, _events) = start(A, &key, at_a, &[]);
+        // One address is out of date, and one is that of this PC.
+        let friends = [
+            (A, format!("127.0.0.1:{at_a}")),
+            (A, format!("127.0.0.1:{}", free())),
+            (B, "127.0.0.1:1".into()),
+        ];
+        let (b, seen_by_b) = start_with(B, &key, 0, &[], &friends);
+        assert_eq!(next(&seen_by_b), Saw::Joined(A, "pc 1".into()));
+        drop(a);
+        assert_eq!(next(&seen_by_b), Saw::Left(A));
+        let (a, seen_by_a) = start(A, &key, at_a, &[]);
+        assert_eq!(next(&seen_by_b), Saw::Joined(A, "pc 1".into()));
+        next(&seen_by_a);
+        // It has come by itself, and is looked for from here as well, until it is forgotten.
+        let at_b = format!("127.0.0.1:{}", b.port());
+        let is_known = || lock(&a.shared.friends).get(&B) == Some(&vec![at_b.clone()]);
+        assert!((0..100).any(|_| {
+            thread::sleep(Duration::from_millis(20));
+            is_known()
+        }));
+        b.forget(A);
+        assert!(lock(&b.shared.friends).is_empty());
+    }
+
     #[test]
     fn two_that_call_each_other_keep_one_connection() {
         let key = Key::random().unwrap();
-        // Ports that are free now.
-        let free = || {
-            TcpListener::bind("127.0.0.1:0")
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .port()
-        };
         let (at_a, at_b) = (free(), free());
         let (a, seen_by_a) = start(A, &key, at_a, &[at_b]);
         let (b, seen_by_b) = start(B, &key, at_b, &[at_a]);
@@ -866,8 +957,8 @@ mod tests {
         // Tailscale gives each PC a network of its own.
         assert_eq!(everyone(ip("100.64.0.9"), ip("255.255.255.255")), None);
         assert!(networks().iter().all(|network| !network.is_loopback()));
-        assert_eq!(resolve("127.0.0.1"), Some(([127, 0, 0, 1], PORT).into()));
-        assert_eq!(resolve("127.0.0.1:9"), Some(([127, 0, 0, 1], 9).into()));
-        assert_eq!(resolve("no such name.invalid"), None);
+        assert_eq!(resolve("127.0.0.1"), [([127, 0, 0, 1], PORT).into()]);
+        assert_eq!(resolve("127.0.0.1:9"), [([127, 0, 0, 1], 9).into()]);
+        assert_eq!(resolve("no such name.invalid"), []);
     }
 }

@@ -74,13 +74,13 @@ const DRAG: Words = Words(
 );
 const NOBODY: Words = Words("ยังไม่เจอเครื่องอื่น", "No other PC found yet");
 const NOBODY_HINT: Words = Words(
-    "เปิด Cast ในอีกเครื่องแล้วใส่ Key เดียวกัน ถ้า Windows ถามเรื่องไฟร์วอลล์ให้กดอนุญาต ถ้าอยู่คนละเครือข่าย เช่น ต่อผ่าน Tailscale หรือ VPN ให้เพิ่มชื่อหรือ IP ของเครื่องนั้นด้านล่าง",
-    "Open Cast on the other PC and enter the same Key. If Windows asks about the firewall, allow it. If it is on another network, such as over Tailscale or a VPN, add its name or IP below",
+    "เปิด Cast ในอีกเครื่องแล้วใส่ Key เดียวกัน ถ้า Windows ถามเรื่องไฟร์วอลล์ให้กดอนุญาต ถ้ายังไม่เจอกัน เพิ่มชื่อหรือ IP ของเครื่องนั้นด้านล่าง",
+    "Open Cast on the other PC and enter the same Key. If Windows asks about the firewall, allow it. If they still do not find each other, add its name or IP below",
 );
 const ADDRESSES: Words = Words("เครื่องที่ไม่เจอเอง", "PCs that are not found by themselves");
 const ADDRESSES_HINT: Words = Words(
-    "เช่น เครื่องที่ต่อผ่าน Tailscale หรือ VPN",
-    "Such as over Tailscale or a VPN",
+    "เช่น เครื่องที่ต่อผ่าน Tailscale, VPN หรือ Wi-Fi ที่กันไม่ให้เครื่องเห็นกัน",
+    "Such as over Tailscale, a VPN, or Wi-Fi that keeps PCs from seeing each other",
 );
 const ADDRESS: Words = Words("ชื่อเครื่องหรือ IP", "Name or IP of the PC");
 const ADD: Words = Words("เพิ่ม", "Add");
