@@ -21,7 +21,7 @@ const LINE_SEED: &[u8] = include_bytes!("../assets/LINESeedSansTH-700.ttf");
 const ICON: &[u8] = include_bytes!("../assets/icon.png");
 
 /// How high a button is, and what is typed in.
-pub const BUTTON: f32 = 38.0;
+pub const BUTTON: f32 = 40.0;
 pub const FIELD: f32 = 42.0;
 /// The larger the thing, the rounder.
 pub const CONTROL: CornerRadius = CornerRadius::same(9);
@@ -85,8 +85,8 @@ const LIGHT: Colours = Colours {
     line_2: hex(0xcdd1d6),
     edge: hex(0x747b84),
     ink: hex(0x17191c),
-    ink_2: hex(0x4d535a),
-    ink_3: hex(0x595f67),
+    ink_2: hex(0x434950),
+    ink_3: hex(0x565c64),
     accent: hex(0x17191c),
     accent_ink: hex(0xffffff),
     accent_soft: hex(0xdfe3e7),
@@ -111,8 +111,8 @@ const DARK: Colours = Colours {
     line_2: hex(0x43474d),
     edge: hex(0x8a919a),
     ink: hex(0xf2f3f4),
-    ink_2: hex(0xb4bac1),
-    ink_3: hex(0x9ca3ac),
+    ink_2: hex(0xc0c6cc),
+    ink_3: hex(0xa3aab2),
     accent: hex(0xf2f3f4),
     accent_ink: hex(0x17191c),
     accent_soft: hex(0x33373c),
@@ -269,14 +269,14 @@ pub enum Text {
 impl Text {
     pub fn font(self) -> FontId {
         let (size, family) = match self {
-            Text::Title => (27.0, DISPLAY),
-            Text::Heading => (18.0, DISPLAY),
-            Text::Name => (15.0, STRONG),
-            Text::Label => (15.0, MEDIUM),
-            Text::Body => (15.0, REGULAR),
-            Text::Hint => (13.5, REGULAR),
-            Text::Choice => (13.5, MEDIUM),
-            Text::Small => (12.5, MEDIUM),
+            Text::Title => (30.0, DISPLAY),
+            Text::Heading => (20.0, DISPLAY),
+            Text::Name => (16.0, STRONG),
+            Text::Label => (16.0, MEDIUM),
+            Text::Body => (16.0, REGULAR),
+            Text::Hint => (14.5, REGULAR),
+            Text::Choice => (14.5, MEDIUM),
+            Text::Small => (13.0, MEDIUM),
         };
         FontId::new(size, FontFamily::Name(family.into()))
     }

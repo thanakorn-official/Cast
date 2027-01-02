@@ -6,6 +6,6 @@ default-members = ["crates/proto", "crates/share", "crates/host", "xtask"]
 
 [workspace.package]
 edition = "2024"
-version = "0.15.1"
+version = "0.16.0"
 authors = ["Thanakorn Ruenayu (https://github.com/thanakorn-official)"]
 license = "MIT"
