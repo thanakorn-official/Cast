@@ -92,6 +92,7 @@ impl Handle {
                 let may = match visitor.to {
                     Place::Screen => rights.see,
                     Place::Projects => rights.projects,
+                    Place::Deck => rights.deck,
                 };
                 if may {
                     listener(News::Visited(visitor));

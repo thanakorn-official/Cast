@@ -82,10 +82,12 @@ impl Saved {
     /// Leaves out whatever cannot be read.
     fn parse(text: &str) -> Saved {
         let mut saved = Saved::default();
+        let mut knows_deck = false;
         for line in text.lines() {
             let (name, value) = line.split_once(' ').unwrap_or((line, ""));
             match name {
                 "on" => saved.on = true,
+                "knows-deck" => knows_deck = true,
                 "id" => saved.id = read_id(value),
                 "key" => saved.key = Some(value.into()),
                 "address" => saved.addresses.push(value.into()),
@@ -105,6 +107,11 @@ impl Saved {
                 _ => {}
             }
         }
+        // Until 0.15 nobody could choose it. Who may use the keyboard here can press a button as well.
+        if !knows_deck {
+            let all = (saved.allowed.each.values_mut()).chain([&mut saved.allowed.usual]);
+            all.for_each(|rights| rights.deck = rights.steer);
+        }
         saved
     }
 
@@ -123,6 +130,7 @@ impl Saved {
             text += &format!("address {address}\n");
         }
         text += &format!("layout {}\n", hex(&self.layout.message().encode()));
+        text += "knows-deck\n";
         text += &format!("usual {}\n", self.allowed.usual.bits());
         let mut each: Vec<_> = self.allowed.each.iter().collect();
         each.sort_by_key(|(id, _)| id.0);
@@ -683,7 +691,7 @@ impl Shared {
     fn receive(self: &Arc<Self>, visitor: Visitor, door: Option<&Arc<Door>>) {
         let (id, name) = (visitor.id, self.name_of(visitor.id));
         match visitor.to {
-            Place::Projects => {
+            Place::Projects | Place::Deck => {
                 if let Some(door) = door.cloned() {
                     thread::spawn(move || door.receive(visitor, &name));
                 } else {
@@ -927,6 +935,11 @@ mod tests {
         let odd = Saved::parse("id xy\nlayout zz\nrights 1\nrights ab 300\nusual x\nwhat\n");
         assert_eq!(odd, Saved::default());
         assert!(!odd.allowed.usual.see && odd.allowed.usual.steer);
+        // From before Deck could be used from another PC.
+        let old = Saved::parse(&format!("usual 0\nrights {} 2\n", hex(&ID.0)));
+        assert!(!old.allowed.usual.deck && old.allowed.to(ID).deck);
+        let new = Saved::parse("knows-deck\nusual 2\n");
+        assert!(!new.allowed.usual.deck);
     }
 
     #[test]
@@ -1054,7 +1067,12 @@ mod tests {
         let (sender, heard) = channel();
         let on_change = move |around: Option<Around>| _ = sender.send(around);
         let castnoah = folder.0.join("CastNoah");
-        let _visits = castnoah_share::door::Visits::start(castnoah.clone(), on_change, |_| {});
+        let _visits = castnoah_share::door::Visits::start(
+            castnoah.clone(),
+            Place::Projects,
+            on_change,
+            |_| {},
+        );
         let start = Instant::now();
         loop {
             let next = heard.recv_timeout(Duration::from_secs(5)).unwrap();

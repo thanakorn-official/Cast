@@ -643,7 +643,7 @@ mod tests {
                     Event::Visited(visitor) => {
                         match visitor.to {
                             Place::Screen => echo(visitor.welcome().unwrap()),
-                            Place::Projects => visitor.refuse(Closed::NotAllowed),
+                            Place::Projects | Place::Deck => visitor.refuse(Closed::NotAllowed),
                         }
                         return;
                     }

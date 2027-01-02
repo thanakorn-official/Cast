@@ -61,13 +61,15 @@ pub struct Rights {
     pub copy: bool,
     /// Ask its AI Workspace about the projects that are shared there.
     pub projects: bool,
+    /// Press and look at what its Deck has on its panel.
+    pub deck: bool,
 }
 
 impl Rights {
     pub const NONE: Rights = Rights::of(0);
 
     pub fn bits(self) -> u8 {
-        let bits = [self.see, self.steer, self.copy, self.projects];
+        let bits = [self.see, self.steer, self.copy, self.projects, self.deck];
         bits.iter()
             .rev()
             .fold(0, |all, on| all << 1 | u8::from(*on))
@@ -80,6 +82,7 @@ impl Rights {
             steer: bits & 2 != 0,
             copy: bits & 4 != 0,
             projects: bits & 8 != 0,
+            deck: bits & 16 != 0,
         }
     }
 }
@@ -99,6 +102,11 @@ impl Default for Rights {
 pub enum Place {
     Screen,
     Projects,
+    Deck,
+}
+
+impl Place {
+    const ALL: [Place; 3] = [Place::Screen, Place::Projects, Place::Deck];
 }
 
 /// Why a visitor does not get in.
@@ -204,6 +212,12 @@ pub enum Message {
     /// Where the sender takes visits.
     Listens {
         port: u16,
+    },
+    /// From another program of the same PC: it takes visits to that place. With `Listens`, which is older, it takes those
+    /// to the projects.
+    ListensFor {
+        port: u16,
+        to: Place,
     },
     /// What the sender lets the receiver do. Older programs never say it, and know no visits.
     Lets(Rights),
@@ -312,6 +326,11 @@ impl Message {
                 out.push(11);
                 out.extend(port.to_be_bytes());
             }
+            Message::ListensFor { port, to } => {
+                out.push(21);
+                out.extend(port.to_be_bytes());
+                out.push(*to as u8);
+            }
             Message::Lets(rights) => out.extend([12, rights.bits()]),
             Message::Visit { id, to, ticket } => {
                 out.push(13);
@@ -417,7 +436,7 @@ impl Message {
             12 => Message::Lets(Rights::of(rest.byte()?)),
             13 => Message::Visit {
                 id: rest.id()?,
-                to: *[Place::Screen, Place::Projects].get(usize::from(rest.byte()?))?,
+                to: *Place::ALL.get(usize::from(rest.byte()?))?,
                 ticket: rest.take()?,
             },
             14 => Message::Welcome,
@@ -474,6 +493,10 @@ impl Message {
                 start: rest.flag()?,
             },
             20 => Message::Kept,
+            21 => Message::ListensFor {
+                port: rest.short()?,
+                to: *Place::ALL.get(usize::from(rest.byte()?))?,
+            },
             _ => return None,
         };
         rest.0.is_empty().then_some(message)
@@ -588,6 +611,10 @@ mod tests {
                 last: true,
             },
             Message::Listens { port: 45_991 },
+            Message::ListensFor {
+                port: 45_991,
+                to: Place::Deck,
+            },
             Message::Lets(Rights::default()),
             Message::Visit {
                 id: Id([3; 16]),
@@ -662,10 +689,10 @@ mod tests {
     #[test]
     fn looking_is_off_at_first_and_the_rest_is_not() {
         let usual = Rights::default();
-        assert!(!usual.see && usual.steer && usual.copy && usual.projects);
-        for bits in 0..16 {
+        assert!(!usual.see && usual.steer && usual.copy && usual.projects && usual.deck);
+        for bits in 0..32 {
             assert_eq!(Rights::of(bits).bits(), bits);
         }
-        assert_eq!(Rights::of(0xf0), Rights::NONE);
+        assert_eq!(Rights::of(0xe0), Rights::NONE);
     }
 }

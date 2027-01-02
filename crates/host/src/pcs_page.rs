@@ -28,8 +28,8 @@ const SEE: Words = Words("ดูจอ", "See the screen");
 const SEEING: Words = Words("ดูอยู่", "Seeing it");
 const SHARE: Words = Words("เชื่อมกับคอมเครื่องอื่น", "Connect to other PCs");
 const SHARE_MEANS: Words = Words(
-    "ดูจอกัน ใช้เมาส์และคีย์บอร์ดร่วมกัน และให้ AI Workspace ใช้โปรเจกต์ข้ามเครื่องได้",
-    "See each other's screens, share the mouse and keyboard, and let AI Workspace use projects across them",
+    "ดูจอกัน ใช้เมาส์และคีย์บอร์ดร่วมกัน ให้ AI Workspace ใช้โปรเจกต์ข้ามเครื่อง และสั่งอีกเครื่องจากแผง Deck ได้",
+    "See each other's screens, share the mouse and keyboard, let AI Workspace use projects across them, and use them from a Deck panel",
 );
 const TOGETHER: Words = Words("ใช้คอมหลายเครื่องด้วยกัน", "Use several PCs together");
 const WHAT: Words = Words(
@@ -145,7 +145,7 @@ struct Right {
     get: fn(&mut Rights) -> &mut bool,
 }
 
-const RIGHTS: [Right; 4] = [
+const RIGHTS: [Right; 5] = [
     Right {
         name: Words("ดูจอเครื่องนี้", "See this screen"),
         short: Words("ดูจอ", "screen"),
@@ -181,6 +181,15 @@ const RIGHTS: [Right; 4] = [
             "You choose which ones are shared in AI Workspace",
         )),
         get: |rights| &mut rights.projects,
+    },
+    Right {
+        name: Words("ใช้เครื่องนี้ผ่านแผง Deck", "Use this PC from a Deck panel"),
+        short: Words("แผง Deck", "Deck panel"),
+        means: Some(Words(
+            "กดปุ่มและดูข้อมูลที่แผงของเครื่องนี้มี ถ้าจะให้ดูวิดีโอ เปิด “ดูจอเครื่องนี้” ด้วย",
+            "Press and see what this PC has on its panel. For video, also turn on “See this screen”",
+        )),
+        get: |rights| &mut rights.deck,
     },
 ];
 

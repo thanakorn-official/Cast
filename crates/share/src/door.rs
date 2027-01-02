@@ -49,6 +49,8 @@ pub trait House: Send + Sync + 'static {
 /// A program that wants to know who is there, and where it takes visits.
 struct Watcher {
     port: u16,
+    /// Which ones.
+    to: Place,
     /// To say that there is something new.
     news: Sender<()>,
 }
@@ -102,6 +104,7 @@ impl Door {
     pub fn receive(&self, visitor: Visitor, name: &str) {
         let ports: Vec<_> = lock(&self.shared.watchers)
             .iter()
+            .filter(|watcher| watcher.to == visitor.to)
             .map(|watcher| watcher.port)
             .collect();
         // The one that came last, if one of them was not closed properly.
@@ -140,7 +143,8 @@ fn answer(shared: &Shared, stream: TcpStream) -> io::Result<()> {
     stream.set_nonblocking(false)?;
     let (mut reader, mut writer) = link::open(stream.try_clone()?, &shared.key, false)?;
     match reader.read()? {
-        Message::Listens { port } => watch(shared, port, &mut writer),
+        Message::Listens { port } => watch(shared, port, Place::Projects, &mut writer),
+        Message::ListensFor { port, to } => watch(shared, port, to, &mut writer),
         Message::Visit { id, to, .. } => match shared.house.enter(id, to) {
             Ok(within) => {
                 writer.write(&[Message::Welcome])?;
@@ -153,10 +157,10 @@ fn answer(shared: &Shared, stream: TcpStream) -> io::Result<()> {
 }
 
 /// Until the program is gone, or Cast ends.
-fn watch(shared: &Shared, port: u16, writer: &mut Writer) -> io::Result<()> {
+fn watch(shared: &Shared, port: u16, to: Place, writer: &mut Writer) -> io::Result<()> {
     let (news, heard) = channel();
     _ = news.send(());
-    lock(&shared.watchers).push(Watcher { port, news });
+    lock(&shared.watchers).push(Watcher { port, to, news });
     loop {
         match heard.recv_timeout(ALIVE_EVERY) {
             Ok(()) => {
@@ -237,10 +241,12 @@ pub struct Visits {
 }
 
 impl Visits {
-    /// `on_change` gets `None` when Cast is not open, first of all if that is so. Both are called on other
+    /// Takes the visits to `to`. `on_change` gets `None` when Cast is not open, first of all if that is so, or too old to
+    /// know that place. Both are called on other
     /// threads, `on_call` on a new one each time.
     pub fn start(
         folder: PathBuf,
+        to: Place,
         on_change: impl Fn(Option<Around>) + Send + 'static,
         on_call: impl Fn(Caller) + Send + Sync + 'static,
     ) -> io::Result<Visits> {
@@ -272,7 +278,7 @@ impl Visits {
                 let mut was_there = true;
                 while !over.load(SeqCst) {
                     let mut hears = false;
-                    _ = follow(&folder, port, &stream, |around| {
+                    _ = follow(&folder, (port, to), &stream, |around| {
                         hears = true;
                         on_change(Some(around));
                     });
@@ -307,13 +313,17 @@ impl Drop for Visits {
 
 fn follow(
     folder: &Path,
-    port: u16,
+    (port, to): (u16, Place),
     held: &Mutex<Option<TcpStream>>,
     mut on_change: impl FnMut(Around),
 ) -> io::Result<()> {
     let (stream, mut reader, mut writer) = enter(folder)?;
     *lock(held) = Some(stream);
-    writer.write(&[Message::Listens { port }])?;
+    writer.write(&[match to {
+        // Cast from before there was another place knows this one.
+        Place::Projects => Message::Listens { port },
+        to => Message::ListensFor { port, to },
+    }])?;
     loop {
         if let Message::Around(around) = reader.read()? {
             on_change(around);
@@ -401,6 +411,7 @@ mod tests {
         let (them, seen) = channel();
         let _at_a = Visits::start(
             a.folder.clone(),
+            Place::Projects,
             move |around| _ = them.send(around),
             |_| {},
         );
@@ -420,13 +431,23 @@ mod tests {
             assert_eq!(&asked, b"hello");
             stream.write_all(b"and hello to you").unwrap();
         };
-        let at_b = Visits::start(b.folder.clone(), |_| {}, answers).unwrap();
+        let at_b = Visits::start(b.folder.clone(), Place::Projects, |_| {}, answers).unwrap();
+        // Another program there, which is not for those who come for the projects.
+        let deck = |caller: Caller| {
+            let mut stream = caller.stream;
+            stream.write_all(b"this is deck").unwrap();
+        };
+        let _deck_at_b = Visits::start(b.folder.clone(), Place::Deck, |_| {}, deck).unwrap();
         let mut stream = None;
         wait_until("the program at b is found", || {
             lock(&b.door)
                 .as_ref()
-                .is_some_and(|door| !lock(&door.shared.watchers).is_empty())
+                .is_some_and(|door| lock(&door.shared.watchers).len() == 2)
         });
+        let mut heard = String::new();
+        let mut deck = visit(&a.folder, id, Place::Deck).unwrap();
+        deck.read_to_string(&mut heard).unwrap();
+        assert_eq!(heard, "this is deck");
         stream.replace(visit(&a.folder, id, Place::Projects).unwrap());
         let mut stream = stream.unwrap();
         stream.write_all(b"hello").unwrap();
@@ -438,6 +459,8 @@ mod tests {
             .handle()
             .with(|steer| steer.allow(Id([1; 16]), Rights::of(7)));
         let refused = visit(&a.folder, id, Place::Projects).err();
+        assert_eq!(refused, Some(Closed::NotAllowed));
+        let refused = visit(&a.folder, id, Place::Deck).err();
         assert_eq!(refused, Some(Closed::NotAllowed));
         drop(at_b);
         // Cast ends, and the programs hear of it.

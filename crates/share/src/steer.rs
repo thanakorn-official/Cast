@@ -434,6 +434,7 @@ impl Steer {
             | Message::Press { .. } => {}
             // Not about the mouse.
             Message::Listens { .. }
+            | Message::ListensFor { .. }
             | Message::Visit { .. }
             | Message::Welcome
             | Message::Refused(_)
